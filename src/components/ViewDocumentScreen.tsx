@@ -22,7 +22,9 @@ import {
   Download, 
   CheckCircle2, 
   Clock, 
-  ShieldCheck 
+  ShieldCheck,
+  Sparkles,
+  Loader2
 } from 'lucide-react';
 
 interface ViewDocumentScreenProps {
@@ -78,6 +80,38 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
   const hasUploadedStamp = Boolean(order.stampData?.verified && (order.stampData?.scanUrl || order.stampData?.eStampPaperUrl));
   const [preferOverlay, setPreferOverlay] = useState<boolean>(true);
   const activeOverlay = hasUploadedStamp && preferOverlay;
+  const [isAiFormatting, setIsAiFormatting] = useState(false);
+  const [aiFormatStatus, setAiFormatStatus] = useState<string | null>(null);
+
+  const handleRunAiLegalFormat = async () => {
+    if (!onUpdateOrder) return;
+    setIsAiFormatting(true);
+    setAiFormatStatus(null);
+    try {
+      const res = await fetch('/api/ai/draft-legal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ order, forceRegenerate: true })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'AI formatting unavailable');
+      }
+      onUpdateOrder({
+        ...order,
+        legalData: {
+          ...(order.legalData || ({} as any)),
+          ...data.legalData
+        },
+        updatedAt: new Date().toISOString()
+      });
+      setAiFormatStatus(`AI Legal Format applied (${data.draftMeta?.clausesCount || 0} clauses • ${data.draftMeta?.statutoryArticle || 'Indian Legal Standard'})`);
+    } catch (err: any) {
+      setAiFormatStatus(err?.message || 'Unable to apply AI legal format.');
+    } finally {
+      setIsAiFormatting(false);
+    }
+  };
 
   return (
     <div className="space-y-6 pb-24 max-w-5xl mx-auto">
@@ -128,6 +162,19 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
               <span>{order.stampData?.pdfUrl ? 'Open / Download PDF' : 'Download PDF'}</span>
             </button>
 
+            {isLegal && onUpdateOrder && (
+              <button
+                type="button"
+                disabled={isAiFormatting}
+                onClick={handleRunAiLegalFormat}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 shadow-sm transition-all disabled:opacity-60 cursor-pointer"
+                title="Inspect order data with Gemini AI & verify legal draft format"
+              >
+                {isAiFormatting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                <span>{isAiFormatting ? 'Formatting...' : 'AI Legal Format'}</span>
+              </button>
+            )}
+
             <button
               onClick={handlePrint}
               className="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white shadow-sm transition-all active:scale-95 cursor-pointer"
@@ -138,6 +185,12 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
           </div>
 
         </div>
+
+        {aiFormatStatus && (
+          <div className="rounded-lg bg-indigo-50 border border-indigo-200 px-3 py-2 text-xs text-indigo-900 font-medium">
+            {aiFormatStatus}
+          </div>
+        )}
 
         {/* Top: Form Name + Green Tick Attached / Pending */}
         <div className="border-t border-gray-100 pt-3">

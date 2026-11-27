@@ -12,6 +12,12 @@
  */
 
 import crypto from 'crypto';
+import {
+  extractAndSeparateConsentProof,
+  saveConsentProofToSecondSupabase,
+  resolveProofSupabaseCredentials
+} from './_consentProof.js';
+import { structureLegalDraftWithGemini } from './_aiLegalDraft.js';
 
 function deriveCandidate32ByteKeys(passphrase) {
   const trimmed = String(passphrase).trim();
@@ -533,8 +539,33 @@ export default async function handler(req, res) {
       isDecrypted = false;
     }
 
-    // Step 1 Requirement: Log full received & decrypted payload immediately
-    console.log('--- RECEIVED & DECRYPTED PAYLOAD ---', decryptedData);
+    const clientIpHeader = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '';
+    const clientIp = Array.isArray(clientIpHeader) ? clientIpHeader[0] : String(clientIpHeader || '');
+    const userAgent = String(req.headers['user-agent'] || '');
+
+    // Separate consent checkboxes + consentProof from main order/agreement/debit payload
+    const { consentProof, sanitizedOrderData } = extractAndSeparateConsentProof(decryptedData, {
+      clientIp,
+      userAgent
+    });
+    decryptedData = sanitizedOrderData;
+
+    // Optionally enrich & structure legal draft format using Gemini AI when GEMINI_API_KEY is configured
+    let aiFormatted = false;
+    if (process.env.GEMINI_API_KEY?.trim()) {
+      try {
+        const aiDraft = await structureLegalDraftWithGemini(decryptedData);
+        if (aiDraft.aiFormatted) {
+          decryptedData = aiDraft.orderData;
+          aiFormatted = true;
+        }
+      } catch (aiErr) {
+        console.warn('Gemini legal format enrichment skipped:', aiErr?.message || aiErr);
+      }
+    }
+
+    // Step 1 Requirement: Log full received & decrypted payload immediately (sanitized order)
+    console.log('--- RECEIVED & DECRYPTED PAYLOAD (ORDER SANITIZED) ---', decryptedData);
 
     // 3. Extract & Normalize Fields
     const orderId = (decryptedData.orderId || decryptedData.id || decryptedData.docketId || '').toString().trim() ||
@@ -706,6 +737,25 @@ export default async function handler(req, res) {
 
     console.log('[Supabase] Order saved successfully:', orderId);
 
+    // 5b. Store Extracted Consent Proof in SECOND Supabase DB (Append-Only, strictly separate from orders)
+    let consentProofSaveRes = { saved: false, error: null };
+    if (consentProof) {
+      consentProof.orderId = orderId;
+      if (!consentProof.documentId) consentProof.documentId = orderId;
+      if (!consentProof.customerName || consentProof.customerName === 'Client') {
+        consentProof.customerName = clientName;
+      }
+      if (consentProof.rawProof) {
+        consentProof.rawProof.documentId = consentProof.documentId;
+        consentProof.rawProof.customerName = consentProof.customerName;
+      }
+      consentProofSaveRes = await saveConsentProofToSecondSupabase(consentProof);
+      const { cleanUrl: proofUrl, key: proofKey } = resolveProofSupabaseCredentials();
+      if (proofUrl && proofKey && !consentProofSaveRes.saved) {
+        console.error('PROOF SUPABASE INSERT ERROR:', consentProofSaveRes.error);
+      }
+    }
+
     // 6. Instant Telegram Notification with try-catch
     const botToken = process.env.TELEGRAM_BOT_TOKEN;
     const tgChatId = process.env.TELEGRAM_CHAT_ID;
@@ -753,6 +803,12 @@ export default async function handler(req, res) {
       telegramNotification: telegramStatus,
       hmacVerified,
       isDecrypted,
+      consentProofDetected: Boolean(consentProof),
+      consentProofSaved: consentProofSaveRes.saved,
+      consentId: consentProof?.consentId || null,
+      draftReferenceId: consentProof?.draftReferenceId || null,
+      consentProofError: consentProofSaveRes.error || null,
+      aiFormatted,
       order: dbResult.data?.[0] || completePayloadObject,
       processedAt: nowIso
     });

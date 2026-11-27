@@ -248,7 +248,11 @@ const SKIP_SYSTEM_KEYS = new Set([
   'checkboxes', 'declarations', 'consents', 'amenities', 'selectedcheckboxes', 'formcheckboxes',
   'party1', 'party2', 'propertydetails', 'affidavitdetails', 'witnesses', 'clauses',
   'bankdetails', 'vehicledetails', 'documentchecklist', 'firstparty', 'secondparty',
-  'clientname', 'clientphone', 'clientemail'
+  'clientname', 'clientphone', 'clientemail',
+  'consentproof', 'consent_proof', 'consentdata', 'consentlog', 'consentmetadata',
+  'consentcheckboxes', 'consentid', 'noticeversion', 'actionevent', 'clienttimestamp',
+  'servertimestamputc', 'servertimestampist', 'draftreferenceid', 'useragent', 'ipaddress',
+  'checkbox1', 'checkbox2', 'checkbox3', 'checkbox4', 'checkbox5', 'allaccepted'
 ].map(normalizeKey));
 
 function extractAllCheckboxes(order: Order, scopes: Record<string, any>[]): ExtractedCheckboxItem[] {
@@ -314,7 +318,8 @@ function extractAllCheckboxes(order: Order, scopes: Record<string, any>[]): Extr
 
   // 2. Scan ALL boolean fields inside scopes, party1, party2, propertyDetails, etc.
   const ignoredBooleanKeys = new Set([
-    'hmacverified', 'isdecrypted', 'signatureverified', 'verified', 'party1signed', 'party2signed'
+    'hmacverified', 'isdecrypted', 'signatureverified', 'verified', 'party1signed', 'party2signed',
+    'checkbox1', 'checkbox2', 'checkbox3', 'checkbox4', 'checkbox5', 'allaccepted'
   ]);
 
   const walkForBooleans = (obj: any, groupName?: string, depth = 0) => {

@@ -291,6 +291,7 @@ export async function generateLegalAgreementPdf(
       // Sub-heading with full category, state, duty, mode, paidBy, purpose
       const subParts = [
         documentCategory || null,
+        order.legalData?.statutoryArticle || null,
         `Jurisdiction: ${state}`,
         `Stamp Duty: ₹${duty}/-`,
         stampDutyPaidBy ? `Paid By: ${stampDutyPaidBy}` : null,
@@ -398,9 +399,33 @@ export async function generateLegalAgreementPdf(
         doc.moveDown(0.7);
       }
 
+      // AI-structured recital & format particulars if present
+      if (order.legalData?.recital) {
+        ensurePageSpace(70);
+        doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text('WHEREAS:');
+        doc.font('Times-Roman').fontSize(9.5).fillColor('#334155').text(String(order.legalData.recital), { align: 'justify' });
+        doc.moveDown(0.65);
+      }
+
+      if (Array.isArray(order.legalData?.keyParticulars) && order.legalData.keyParticulars.length > 0) {
+        ensurePageSpace(80);
+        doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text('KEY INSTRUMENT PARTICULARS:');
+        doc.font('Times-Roman').fontSize(9).fillColor('#334155');
+        order.legalData.keyParticulars.forEach((kp: any) => {
+          if (kp?.label && kp?.value) {
+            ensurePageSpace(24);
+            doc.font('Times-Bold').text(`• ${kp.label}: `, 50, doc.y, { continued: true });
+            doc.font('Times-Roman').text(String(kp.value));
+          }
+        });
+        doc.moveDown(0.65);
+      }
+
       // Operative Part & Terms
       ensurePageSpace(70);
-      doc.font('Times-Bold').fontSize(10.5).fillColor('#0f172a').text('NOW THIS AGREEMENT WITNESSETH AS UNDER:');
+      doc.font('Times-Bold').fontSize(10.5).fillColor('#0f172a').text(
+        order.legalData?.operativeHeading || 'NOW THIS AGREEMENT WITNESSETH AS UNDER:'
+      );
       doc.moveDown(0.5);
 
       const defaultClauses = [

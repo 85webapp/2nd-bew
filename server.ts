@@ -20,6 +20,16 @@ import {
   uploadMediaToCloudinary, 
   processOrderMedia 
 } from './src/server/legalPdfService.ts';
+import {
+  ConsentProofRecord,
+  extractAndSeparateConsentProof,
+  saveConsentProofToSecondSupabase,
+  fetchConsentProofsFromSecondSupabase,
+  filterConsentProofs,
+  generateConsentProofPdf,
+  resolveProofSupabaseCredentials
+} from './src/server/consentProofService.ts';
+import { structureLegalDraftWithGemini } from './src/server/aiLegalDraftService.ts';
 
 dotenv.config();
 
@@ -395,8 +405,9 @@ function resolveSupabaseUrl(): string | null {
   return null;
 }
 
-// In-Memory store: Permanent cache for orders, notifications, and audit trail
+// In-Memory store: Permanent cache for orders, notifications, consent proofs, and audit trail
 const activeOrdersStore: any[] = [];
+const consentProofsStore: ConsentProofRecord[] = [];
 const notificationsLog: any[] = [];
 const systemAuditTrail: any[] = [];
 const sseClients = new Set<Response>();
@@ -536,7 +547,7 @@ Identify:
 3. Where the usable blank space ends near the bottom margin (blankEndPercent, typically 93 to 96).
 4. Any visible notice/divider text, Certificate No / UIN, Stamp Duty Amount, State, Article/Purpose, First Party, and Second Party.`;
 
-    const modelsToTry = ['gemini-4-hydrogen', 'gemini-3.8-flash'];
+    const modelsToTry = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
     let response: any = null;
     let lastModelErr: any = null;
     for (const modelName of modelsToTry) {
@@ -606,6 +617,60 @@ Identify:
     return res.status(500).json({
       success: false,
       error: err?.message || 'Failed to analyze e-Stamp paper with Gemini AI'
+    });
+  }
+});
+
+// AI Legal Draft & Format Structuring Endpoint (Gemini 4 Hydrogen via GEMINI_API_KEY)
+app.post('/api/ai/draft-legal', async (req: Request, res: Response) => {
+  if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
+    return res.status(503).json({
+      success: false,
+      error: 'GEMINI_API_KEY is not configured in server environment.'
+    });
+  }
+
+  try {
+    const body = req.body || {};
+    const order = body.order || body;
+    if (!order || typeof order !== 'object') {
+      return res.status(400).json({ success: false, error: 'Order payload is required.' });
+    }
+
+    const result = await structureLegalDraftWithGemini(order, {
+      forceRegenerate: body.forceRegenerate !== false
+    });
+
+    if (!result.aiFormatted) {
+      return res.status(502).json({
+        success: false,
+        error: result.error || 'Gemini AI legal drafting failed.'
+      });
+    }
+
+    const targetId = order.id || order.orderId;
+    if (targetId) {
+      const idx = activeOrdersStore.findIndex((o) => o.id === targetId);
+      if (idx >= 0) {
+        activeOrdersStore[idx] = {
+          ...activeOrdersStore[idx],
+          legalData: result.orderData.legalData,
+          updatedAt: new Date().toISOString()
+        };
+      }
+    }
+
+    return res.json({
+      success: true,
+      model: result.model,
+      legalData: result.orderData.legalData,
+      draftMeta: result.draftMeta
+    });
+  } catch (err: any) {
+    console.error('Gemini legal drafting error:', err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to format legal draft with Gemini AI'
     });
   }
 });
@@ -975,8 +1040,8 @@ async function handleReceiveOrder(req: Request, res: Response) {
     });
   }
 
-  const orderData = decryptResult.data;
-  if (!orderData || typeof orderData !== 'object') {
+  const rawDecryptedData = decryptResult.data;
+  if (!rawDecryptedData || typeof rawDecryptedData !== 'object') {
     return res.status(422).json({
       success: false,
       hmacVerified: hmacCheck.hmacVerified,
@@ -984,7 +1049,28 @@ async function handleReceiveOrder(req: Request, res: Response) {
     });
   }
 
-  console.log('--- RECEIVED & DECRYPTED PAYLOAD ---', orderData);
+  // Separate consent checkboxes + consentProof from main order/agreement/debit payload
+  const { consentProof, sanitizedOrderData: baseOrderData } = extractAndSeparateConsentProof(rawDecryptedData, {
+    clientIp: Array.isArray(clientIp) ? clientIp[0] : String(clientIp || ''),
+    userAgent: String(req.headers['user-agent'] || '')
+  });
+
+  // Optionally enrich & structure the legal draft format using Gemini AI when GEMINI_API_KEY is configured
+  let orderData = baseOrderData;
+  let aiFormatted = false;
+  if (process.env.GEMINI_API_KEY?.trim()) {
+    try {
+      const aiDraft = await structureLegalDraftWithGemini(baseOrderData);
+      if (aiDraft.aiFormatted) {
+        orderData = aiDraft.orderData;
+        aiFormatted = true;
+      }
+    } catch (aiErr: any) {
+      console.warn('Gemini legal format enrichment skipped:', aiErr?.message || aiErr);
+    }
+  }
+
+  console.log('--- RECEIVED & DECRYPTED PAYLOAD (ORDER SANITIZED) ---', orderData);
 
   // 3. Extract & Preserve Order Identifiers and Core Fields
   const incomingOrderId = orderData.orderId || orderData.id || orderData.order_id;
@@ -1213,7 +1299,30 @@ async function handleReceiveOrder(req: Request, res: Response) {
   }
   broadcastNewOrderSSE(completeOrderRecord);
 
-  // 8. Await Permanent Storage in Supabase Database (NEVER swallow errors if configured)
+  // 8b. Store Extracted Consent Proof in SECOND Supabase DB (Append-Only, strictly separate from orders)
+  let consentProofSaveResult: { saved: boolean; error?: any; tableName?: string } = { saved: false };
+  if (consentProof) {
+    consentProof.orderId = orderId;
+    if (!consentProof.documentId) {
+      consentProof.documentId = orderId;
+    }
+    if (!consentProof.customerName || consentProof.customerName === 'Client') {
+      consentProof.customerName = clientName;
+    }
+    if (consentProof.rawProof) {
+      consentProof.rawProof.documentId = consentProof.documentId;
+      consentProof.rawProof.customerName = consentProof.customerName;
+    }
+
+    consentProofsStore.unshift(consentProof);
+    consentProofSaveResult = await saveConsentProofToSecondSupabase(consentProof);
+    const { cleanUrl: proofUrl, key: proofKey } = resolveProofSupabaseCredentials();
+    if (proofUrl && proofKey && !consentProofSaveResult.saved) {
+      console.error('PROOF SUPABASE INSERT ERROR:', consentProofSaveResult.error);
+    }
+  }
+
+  // 8. Await Permanent Storage in Primary Supabase Database (NEVER swallow errors if configured)
   const supabaseResult = await saveOrderToSupabase(completeOrderRecord);
   const resolvedSupabase = resolveSupabaseUrl();
   const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
@@ -1312,6 +1421,12 @@ async function handleReceiveOrder(req: Request, res: Response) {
     hmacVerified: hmacCheck.hmacVerified,
     supabaseSaved: supabaseResult.saved,
     supabaseError: supabaseResult.error || null,
+    consentProofDetected: Boolean(consentProof),
+    consentProofSaved: consentProofSaveResult.saved,
+    consentId: consentProof?.consentId || null,
+    draftReferenceId: consentProof?.draftReferenceId || null,
+    consentProofError: consentProofSaveResult.error || null,
+    aiFormatted,
     order: completeOrderRecord,
     processedAt: new Date().toISOString()
   });
@@ -1527,7 +1642,7 @@ app.post('/api/documents/overlay-stamp', async (req: Request, res: Response) => 
 });
 
 // Webhook endpoint: Receives secure inbound payloads from Website A
-app.post('/api/webhook/website-a', (req: Request, res: Response) => {
+app.post('/api/webhook/website-a', async (req: Request, res: Response) => {
   const { payload, signature, source } = req.body;
   const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
 
@@ -1540,10 +1655,32 @@ app.post('/api/webhook/website-a', (req: Request, res: Response) => {
     return res.status(401).json({ error: 'Decryption failed: Unauthorized or corrupted key' });
   }
 
-  const orderData = decryptResult.data;
+  const rawOrderData = decryptResult.data;
+  const { consentProof, sanitizedOrderData: baseOrderData } = extractAndSeparateConsentProof(rawOrderData, {
+    clientIp: Array.isArray(clientIp) ? clientIp[0] : String(clientIp || ''),
+    userAgent: String(req.headers['user-agent'] || '')
+  });
+  let orderData = baseOrderData;
+  if (process.env.GEMINI_API_KEY?.trim()) {
+    try {
+      const aiDraft = await structureLegalDraftWithGemini(baseOrderData);
+      if (aiDraft.aiFormatted) {
+        orderData = aiDraft.orderData;
+      }
+    } catch {}
+  }
   const orderId = (orderData.id && String(orderData.id).startsWith('CTC-2026-')) 
     ? orderData.id 
     : `CTC-2026-${Math.floor(2012 + (systemAuditTrail.length || 0))}`;
+
+  if (consentProof) {
+    consentProof.orderId = orderId;
+    if (!consentProof.documentId) consentProof.documentId = orderId;
+    consentProofsStore.unshift(consentProof);
+    saveConsentProofToSecondSupabase(consentProof).catch((err) => {
+      console.error('PROOF SUPABASE INSERT ERROR (webhook):', err);
+    });
+  }
 
   const auditEntry = {
     id: `log-${Date.now()}`,
@@ -1629,6 +1766,136 @@ app.post('/api/webhook/website-a', (req: Request, res: Response) => {
     decryptedData: orderData
   });
 });
+
+// ======================== CONSENT PROOF ROUTES (SECOND SUPABASE DB) ======================== //
+
+// List & search append-only consent proofs from Second Supabase + in-memory store
+app.get('/api/proofs', async (req: Request, res: Response) => {
+  const q = String(req.query.q || req.query.search || '').trim();
+  const { cleanUrl, key, tableName } = resolveProofSupabaseCredentials();
+  const remote = await fetchConsentProofsFromSecondSupabase();
+
+  const mergedMap = new Map<string, ConsentProofRecord>();
+  // Put remote DB rows first (authoritative), then merge any local in-memory rows not yet in remote
+  for (const r of remote.records) {
+    const k = r.id || `${r.consentId}:${r.serverTimestampUTC}`;
+    mergedMap.set(k, r);
+  }
+  for (const local of consentProofsStore) {
+    const k = local.id || `${local.consentId}:${local.serverTimestampUTC}`;
+    const alreadyExists = Array.from(mergedMap.values()).some(
+      (m) => m.id === local.id || (m.consentId && m.consentId === local.consentId && m.serverTimestampUTC === local.serverTimestampUTC)
+    );
+    if (!alreadyExists) {
+      mergedMap.set(k, {
+        ...local,
+        storageProvider: local.storageProvider || (cleanUrl && key ? 'Second Supabase DB' : 'Server Memory Cache')
+      });
+    }
+  }
+
+  const allProofs = Array.from(mergedMap.values()).sort((a, b) => {
+    const ta = new Date(a.serverTimestampUTC || a.createdAt || 0).getTime();
+    const tb = new Date(b.serverTimestampUTC || b.createdAt || 0).getTime();
+    return tb - ta;
+  });
+
+  const filtered = filterConsentProofs(allProofs, q);
+  return res.json({
+    success: true,
+    configured: Boolean(cleanUrl && key) && remote.configured,
+    tableName,
+    count: filtered.length,
+    proofs: filtered,
+    error: remote.error || null
+  });
+});
+
+// Append-only endpoint for storing consent proof extracted from client-side URL/modal decryption
+app.post('/api/proofs', async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+    const candidate = body.consentProof ? body : { consentProof: body };
+
+    const { consentProof } = extractAndSeparateConsentProof(candidate, {
+      clientIp: Array.isArray(clientIp) ? clientIp[0] : String(clientIp || ''),
+      userAgent: String(req.headers['user-agent'] || '')
+    });
+
+    if (!consentProof) {
+      return res.status(400).json({ success: false, error: 'Valid consentProof data is required' });
+    }
+
+    consentProofsStore.unshift(consentProof);
+    const saveRes = await saveConsentProofToSecondSupabase(consentProof);
+
+    return res.json({
+      success: true,
+      proof: consentProof,
+      savedToSecondSupabase: saveRes.saved,
+      error: saveRes.error || null
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to save consent proof' });
+  }
+});
+
+// Generate and download clean PDF containing full stored proof data for a record
+async function handleProofPdfRequest(req: Request, res: Response) {
+  try {
+    let proofRecord: ConsentProofRecord | null = null;
+    const idQuery = String(req.query.id || req.query.consentId || req.query.draftReferenceId || '').trim();
+
+    if (req.method === 'POST' && req.body && typeof req.body === 'object') {
+      const candidate = req.body.proof || (req.body.consentId || req.body.checkboxes ? req.body : null);
+      if (candidate) {
+        proofRecord = candidate as ConsentProofRecord;
+      }
+    }
+
+    if (!proofRecord && idQuery) {
+      proofRecord =
+        consentProofsStore.find(
+          (r) =>
+            r.id === idQuery ||
+            r.consentId === idQuery ||
+            r.draftReferenceId === idQuery ||
+            r.documentId === idQuery
+        ) || null;
+
+      if (!proofRecord) {
+        const remote = await fetchConsentProofsFromSecondSupabase();
+        proofRecord =
+          remote.records.find(
+            (r) =>
+              r.id === idQuery ||
+              r.consentId === idQuery ||
+              r.draftReferenceId === idQuery ||
+              r.documentId === idQuery
+          ) || null;
+      }
+    }
+
+    if (!proofRecord) {
+      return res.status(404).json({ success: false, error: 'Consent proof record not found for PDF generation' });
+    }
+
+    const pdfBuffer = await generateConsentProofPdf(proofRecord);
+    const safeRef = String(proofRecord.draftReferenceId || proofRecord.consentId || proofRecord.id || 'record')
+      .replace(/[^a-zA-Z0-9_-]/g, '_');
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="Consent_Proof_${safeRef}.pdf"`);
+    return res.send(pdfBuffer);
+  } catch (err: any) {
+    console.error('Consent proof PDF generation error:', err);
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to generate consent proof PDF' });
+  }
+}
+
+app.get('/api/proofs/pdf', handleProofPdfRequest);
+app.post('/api/proofs/pdf', handleProofPdfRequest);
 
 // Telegram Notification Stream endpoint
 app.post('/api/notify', async (req: Request, res: Response) => {

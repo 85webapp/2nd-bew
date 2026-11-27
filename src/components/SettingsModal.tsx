@@ -20,6 +20,7 @@ import React, { useState } from 'react';
 import { Order } from '../types';
 import { formatDateStandard } from '../utils/dateTime';
 import { DocumentRenderer } from './DocumentRenderer';
+import { ConsentProofView } from './ConsentProofView';
 import { 
   X, 
   Layers, 
@@ -34,7 +35,8 @@ import {
   Server, 
   Database, 
   Sparkles,
-  Inbox
+  Inbox,
+  FileCheck2
 } from 'lucide-react';
 
 interface SettingsModalProps {
@@ -50,6 +52,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   orders = [],
   onClearAllOrders
 }) => {
+  // Active tab in Settings: Final Documents & System vs Consent Proof
+  const [activeSettingsTab, setActiveSettingsTab] = useState<'documents' | 'proof'>('documents');
   // Active order being matched/viewed as Final Document
   const [matchedOrder, setMatchedOrder] = useState<Order | null>(null);
 
@@ -105,6 +109,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
+        {/* Settings Sub-Navigation Tabs (Final Documents vs Proof) */}
+        {!matchedOrder && (
+          <div className="no-print px-4 sm:px-6 pt-3 border-b border-gray-200 bg-white flex items-center gap-4">
+            <button
+              onClick={() => setActiveSettingsTab('documents')}
+              className={`pb-2.5 px-1 text-xs font-bold border-b-2 transition-colors flex items-center gap-1.5 cursor-pointer ${
+                activeSettingsTab === 'documents'
+                  ? 'border-blue-600 text-blue-600'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Final Documents & System</span>
+            </button>
+            <button
+              onClick={() => setActiveSettingsTab('proof')}
+              className={`pb-2.5 px-1 text-xs font-bold border-b-2 transition-colors flex items-center gap-1.5 cursor-pointer ${
+                activeSettingsTab === 'proof'
+                  ? 'border-blue-600 text-blue-600'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <FileCheck2 className="w-3.5 h-3.5" />
+              <span>Proof</span>
+            </button>
+          </div>
+        )}
+
         {/* Modal Body */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
           
@@ -154,6 +186,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <DocumentRenderer order={matchedOrder} hideRibbon={true} showEStampOverlay={true} />
               </div>
             </div>
+          ) : activeSettingsTab === 'proof' ? (
+            /* ================= PROOF TAB: CONSENT PROOF SEARCH, DETAILS & PDF DOWNLOAD ================= */
+            <ConsentProofView />
           ) : (
             /* ================= DEFAULT VIEW: "FINAL DOCUMENT" SECTION ON TOP ================= */
             <div className="space-y-6">
@@ -278,7 +313,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>Zero Hard-Coding Discipline Active</span>
                   </div>
                   <p className="text-[11px] text-slate-600 leading-relaxed">
-                    All sensitive API keys, HMAC secrets (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">WEBSITE_SECRET_KEY</code>), private decryption keys (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">PRIVATE_KEY</code>), Supabase credentials, and Cloudinary settings are strictly loaded from Vercel Serverless environment variables.
+                    All sensitive API keys, HMAC secrets (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">WEBSITE_SECRET_KEY</code>), private decryption keys (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">PRIVATE_KEY</code>), primary Supabase credentials, second Supabase credentials (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">SECOND_SUPABASE_URL</code>, <code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">SECOND_SUPABASE_SERVICE_ROLE_KEY</code>), Cloudinary, Telegram, and Google AI Studio (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">GEMINI_API_KEY</code>) are strictly loaded from Vercel Serverless environment variables.
                   </p>
                   <p className="text-[11px] text-slate-600 leading-relaxed">
                     <strong>Zero PDF Storage:</strong> PDFs are dynamically rendered in-memory on demand when downloaded or printed. Only raw JSON data is permanently stored in the Supabase database to ensure zero storage bloat.

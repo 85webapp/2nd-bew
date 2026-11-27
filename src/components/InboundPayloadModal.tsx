@@ -22,6 +22,10 @@ import {
   AlertCircle 
 } from 'lucide-react';
 import { decryptPayload } from '../utils/crypto';
+import {
+  separateConsentProofFromDecryptedPayload,
+  postConsentProofToServer
+} from '../utils/consentProofClient';
 import { Order } from '../types';
 
 interface InboundPayloadModalProps {
@@ -72,10 +76,18 @@ export const InboundPayloadModal: React.FC<InboundPayloadModalProps> = ({
         throw new Error(res.error || 'Decryption failed: Key mismatch or invalid payload.');
       }
 
-      const orderData = res.data;
+      const { sanitizedData: orderData, extractedConsentPayload } = separateConsentProofFromDecryptedPayload(res.data);
       const orderId = (orderData.id && String(orderData.id).startsWith('CTC-2026-'))
         ? orderData.id
         : `CTC-2026-${Math.floor(2020 + Math.random() * 8000)}`;
+
+      if (extractedConsentPayload) {
+        postConsentProofToServer({
+          ...extractedConsentPayload,
+          documentId: extractedConsentPayload.documentId || orderId,
+          customerName: extractedConsentPayload.customerName || orderData.clientName || orderData.party1?.fullName || 'Client'
+        });
+      }
 
       const newOrder: Order = {
         id: orderId,

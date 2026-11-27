@@ -4,6 +4,12 @@
  */
 
 import crypto from 'crypto';
+import {
+  extractAndSeparateConsentProof,
+  saveConsentProofToSecondSupabase,
+  resolveProofSupabaseCredentials
+} from '../../../api/_consentProof.js';
+import { structureLegalDraftWithGemini } from '../../../api/_aiLegalDraft.js';
 
 function deriveCandidate32ByteKeys(passphrase) {
   const trimmed = String(passphrase).trim();
@@ -314,7 +320,24 @@ export async function POST(request) {
       decryptedData = (typeof payload === 'object' && payload !== null) ? payload : { rawInput: payload };
     }
 
-    console.log('--- RECEIVED & DECRYPTED PAYLOAD ---', decryptedData);
+    const { consentProof, sanitizedOrderData } = extractAndSeparateConsentProof(decryptedData, {
+      clientIp: request.headers.get('x-forwarded-for') || '',
+      userAgent: request.headers.get('user-agent') || ''
+    });
+    decryptedData = sanitizedOrderData;
+
+    let aiFormatted = false;
+    if (process.env.GEMINI_API_KEY?.trim()) {
+      try {
+        const aiDraft = await structureLegalDraftWithGemini(decryptedData);
+        if (aiDraft.aiFormatted) {
+          decryptedData = aiDraft.orderData;
+          aiFormatted = true;
+        }
+      } catch {}
+    }
+
+    console.log('--- RECEIVED & DECRYPTED PAYLOAD (ORDER SANITIZED) ---', decryptedData);
 
     const orderId = (decryptedData.orderId || decryptedData.id || decryptedData.docketId || '').toString().trim() ||
       `CTC-2026-${Math.floor(2020 + Math.random() * 8000)}`;
@@ -390,6 +413,20 @@ export async function POST(request) {
       }
     }
 
+    let consentProofSaveRes = { saved: false, error: null };
+    if (consentProof) {
+      consentProof.orderId = orderId;
+      if (!consentProof.documentId) consentProof.documentId = orderId;
+      if (!consentProof.customerName || consentProof.customerName === 'Client') {
+        consentProof.customerName = clientName;
+      }
+      consentProofSaveRes = await saveConsentProofToSecondSupabase(consentProof);
+      const { cleanUrl: proofUrl, key: proofKey } = resolveProofSupabaseCredentials();
+      if (proofUrl && proofKey && !consentProofSaveRes.saved) {
+        console.error('PROOF SUPABASE INSERT ERROR:', consentProofSaveRes.error);
+      }
+    }
+
     return new Response(JSON.stringify({
       success: true,
       status: 'PROCESSED_AND_STORED',
@@ -397,7 +434,12 @@ export async function POST(request) {
       clientName,
       formName,
       supabaseSaved: true,
-      rawPayloadSaved: true
+      rawPayloadSaved: true,
+      consentProofDetected: Boolean(consentProof),
+      consentProofSaved: consentProofSaveRes.saved,
+      consentId: consentProof?.consentId || null,
+      draftReferenceId: consentProof?.draftReferenceId || null,
+      aiFormatted
     }), {
       status: 200,
       headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }

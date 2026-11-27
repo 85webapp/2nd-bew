@@ -202,7 +202,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
   const raw = useMemo(() => safeObj(order?.rawPayload), [order?.rawPayload]);
 
-  const legalData = useMemo(() => {
+  const legalData = useMemo<Record<string, any>>(() => {
     const existingLegal = safeObj(order?.legalData);
     if (Object.keys(existingLegal).length > 0) {
       return {
@@ -218,7 +218,11 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         propertyDetails: existingLegal.propertyDetails || raw.propertyDetails ? safeObj(existingLegal.propertyDetails || raw.propertyDetails) : undefined,
         affidavitDetails: existingLegal.affidavitDetails || raw.affidavitDetails ? safeObj(existingLegal.affidavitDetails || raw.affidavitDetails) : undefined,
         clauses: existingLegal.clauses ?? raw.clauses,
-        witnesses: existingLegal.witnesses ?? raw.witnesses
+        witnesses: existingLegal.witnesses ?? raw.witnesses,
+        statutoryArticle: existingLegal.statutoryArticle,
+        recital: existingLegal.recital,
+        operativeHeading: existingLegal.operativeHeading,
+        keyParticulars: existingLegal.keyParticulars
       };
     }
 
@@ -234,7 +238,11 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       propertyDetails: raw.propertyDetails ? safeObj(raw.propertyDetails) : undefined,
       affidavitDetails: raw.affidavitDetails ? safeObj(raw.affidavitDetails) : undefined,
       clauses: raw.clauses,
-      witnesses: raw.witnesses
+      witnesses: raw.witnesses,
+      statutoryArticle: undefined,
+      recital: undefined,
+      operativeHeading: undefined,
+      keyParticulars: undefined
     };
   }, [order, raw]);
 
@@ -496,6 +504,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
           </div>
           <div className="text-[11px] text-slate-600 uppercase tracking-widest mt-1.5">
             {documentCategory ? `${documentCategory} • ` : ''}
+            {legalData.statutoryArticle ? `${legalData.statutoryArticle} • ` : ''}
             Executed at {safeStr(legalData.executionPlace || legalData.state, 'New Delhi')}, {safeStr(legalData.state, 'Delhi')} on {safeStr(legalData.executionDate, new Date().toISOString().split('T')[0])}
           </div>
           {(stampPaperMode || stampDutyPaidBy || purposeOfTenancy) && (
@@ -645,6 +654,16 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
           )
         });
       });
+    } else if (legalData.recital) {
+      list.push({
+        id: 'recital_ai',
+        estHeight: Math.max(48, Math.ceil(safeStr(legalData.recital).length / 85) * 18 + 20),
+        node: (
+          <p className="text-justify pb-2.5 whitespace-pre-line">
+            {safeStr(legalData.recital)}
+          </p>
+        )
+      });
     } else {
       list.push({
         id: 'recital_generic',
@@ -657,12 +676,34 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       });
     }
 
+    if (Array.isArray(legalData.keyParticulars) && legalData.keyParticulars.length > 0 && !prop) {
+      const kpChunks = chunkArray(legalData.keyParticulars.filter((k: any) => k?.label && k?.value), 4);
+      kpChunks.forEach((kpRow, idx) => {
+        list.push({
+          id: `ai_particulars_row_${idx}`,
+          estHeight: 54,
+          node: (
+            <div className="mb-2 bg-slate-50/90 p-2 rounded border border-slate-200 text-xs">
+              <div className="grid grid-cols-2 gap-2">
+                {kpRow.map((m: any, mIdx: number) => (
+                  <div key={mIdx}>
+                    <span className="text-slate-500 block">{safeStr(m.label)}:</span>
+                    <strong className="text-slate-900 break-words">{safeStr(m.value)}</strong>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )
+        });
+      });
+    }
+
     list.push({
       id: 'witnesseth_header',
       estHeight: 34,
       node: (
         <h4 className="font-bold text-xs uppercase tracking-wider text-slate-900 mb-2 border-b border-slate-300 pb-1">
-          NOW THEREFORE THIS AGREEMENT WITNESSETH AND IT IS HEREBY MUTUALLY AGREED AS UNDER:
+          {safeStr(legalData.operativeHeading, 'NOW THEREFORE THIS AGREEMENT WITNESSETH AND IT IS HEREBY MUTUALLY AGREED AS UNDER:')}
         </h4>
       )
     });

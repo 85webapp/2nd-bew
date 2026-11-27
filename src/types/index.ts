@@ -130,6 +130,20 @@ export interface LegalOrderData {
 
   // Additional dynamic key-values submitted by Website A
   extraFields?: Record<string, any>;
+
+  // AI Legal Format & Drafting Metadata (Gemini 4 Hydrogen)
+  statutoryArticle?: string;
+  recital?: string;
+  operativeHeading?: string;
+  keyParticulars?: Array<{ label: string; value: string }>;
+  omittedSections?: string[];
+  formattingNotes?: string;
+  includeSecondParty?: boolean;
+  includePropertySchedule?: boolean;
+  includeWitnesses?: boolean;
+  aiFormatted?: boolean;
+  aiModel?: string;
+  aiFormattedAt?: string;
 }
 
 export interface RegistrationDocumentChecklist {
@@ -283,3 +297,35 @@ export interface LegalFormatTemplate {
   isRequestOnly?: boolean;
 }
 
+export interface ConsentCheckboxes {
+  checkbox1: boolean;
+  checkbox2: boolean;
+  checkbox3: boolean;
+  checkbox4: boolean;
+  checkbox5: boolean;
+  allAccepted: boolean;
+  labels?: Record<string, string>;
+}
+
+export interface ConsentProofRecord {
+  id: string;
+  consentId: string;
+  draftReferenceId: string;
+  documentId: string;
+  documentType: string;
+  orderId?: string;
+  customerName: string;
+  checkboxes: ConsentCheckboxes;
+  noticeVersion: string;
+  actionEvent: string;
+  clientTimestamp: string;
+  serverTimestampUTC: string;
+  serverTimestampIST: string;
+  receivedTimestampUTC: string;
+  receivedTimestampIST: string;
+  userAgent: string;
+  ipAddress: string;
+  rawProof?: Record<string, any>;
+  createdAt: string;
+  storageProvider?: string;
+}

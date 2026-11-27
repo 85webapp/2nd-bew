@@ -31,7 +31,9 @@ import {
   ShieldCheck,
   Building2,
   Users,
-  Layers
+  Layers,
+  Sparkles,
+  Loader2
 } from 'lucide-react';
 
 interface EditViewProps {
@@ -411,6 +413,8 @@ export const EditView: React.FC<EditViewProps> = ({
   // Add custom field / checkbox inline inputs
   const [newExtraKey, setNewExtraKey] = useState('');
   const [newExtraVal, setNewExtraVal] = useState('');
+  const [isAiDrafting, setIsAiDrafting] = useState(false);
+  const [aiDraftFeedback, setAiDraftFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [newCheckboxLabel, setNewCheckboxLabel] = useState('');
 
   const filteredOrders = editableOrders
@@ -696,7 +700,109 @@ export const EditView: React.FC<EditViewProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              disabled={isAiDrafting}
+              onClick={async () => {
+                setIsAiDrafting(true);
+                setAiDraftFeedback(null);
+                try {
+                  const res = await fetch('/api/ai/draft-legal', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      forceRegenerate: true,
+                      order: {
+                        ...activeEditingOrder,
+                        formName: draft.formName,
+                        state: draft.state,
+                        stampDutyValue: Number(draft.stampDutyAmount) || activeEditingOrder.stampDutyValue,
+                        legalData: {
+                          ...(activeEditingOrder.legalData || {}),
+                          documentTitle: draft.documentTitle || draft.formName,
+                          state: draft.state,
+                          executionDate: draft.executionDate,
+                          executionPlace: draft.executionPlace,
+                          party1: {
+                            fullName: draft.p1FullName,
+                            relationshipType: draft.p1RelationshipType,
+                            relativeName: draft.p1RelativeName,
+                            age: draft.p1Age,
+                            phone: draft.p1Phone,
+                            email: draft.p1Email,
+                            pan: draft.p1Pan,
+                            aadhaarLast4: draft.p1Aadhaar,
+                            address: draft.p1Address,
+                            pincode: draft.p1Pincode,
+                          },
+                          ...(draft.hasParty2 ? {
+                            party2: {
+                              fullName: draft.p2FullName,
+                              relationshipType: draft.p2RelationshipType,
+                              relativeName: draft.p2RelativeName,
+                              age: draft.p2Age,
+                              phone: draft.p2Phone,
+                              email: draft.p2Email,
+                              pan: draft.p2Pan,
+                              aadhaarLast4: draft.p2Aadhaar,
+                              address: draft.p2Address,
+                              pincode: draft.p2Pincode,
+                            }
+                          } : {})
+                        }
+                      }
+                    })
+                  });
+                  const data = await res.json();
+                  if (!res.ok || !data.success) {
+                    throw new Error(data.error || 'AI legal format generation failed');
+                  }
+                  const aiLegal = data.legalData || {};
+                  const aiClauses = Array.isArray(aiLegal.clauses)
+                    ? aiLegal.clauses.map((c: any, idx: number) => ({
+                        id: c.id || `ai-${idx + 1}`,
+                        title: c.title || `Clause ${idx + 1}`,
+                        body: c.body || ''
+                      }))
+                    : draft.clauses;
+
+                  setDraft((prev) => prev ? {
+                    ...prev,
+                    documentTitle: aiLegal.documentTitle || prev.documentTitle,
+                    clauses: aiClauses
+                  } : prev);
+
+                  const updatedWithAi: Order = {
+                    ...activeEditingOrder,
+                    legalData: {
+                      ...(activeEditingOrder.legalData || ({} as any)),
+                      ...aiLegal
+                    },
+                    updatedAt: new Date().toISOString()
+                  };
+                  setActiveEditingOrder(updatedWithAi);
+                  onSaveOrder(updatedWithAi);
+                  setAiDraftFeedback({
+                    type: 'success',
+                    text: `AI structured "${aiLegal.documentTitle || draft.formName}" (${aiClauses.length} legal clauses • ${aiLegal.statutoryArticle || 'Indian Legal Format'}).`
+                  });
+                } catch (err: any) {
+                  setAiDraftFeedback({
+                    type: 'error',
+                    text: err?.message || 'Unable to run AI legal format check.'
+                  });
+                } finally {
+                  setIsAiDrafting(false);
+                }
+              }}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition-all shadow-sm disabled:opacity-60 cursor-pointer"
+              title="Use Gemini AI (GEMINI_API_KEY) to check what belongs in this legal format & draft structured clauses"
+            >
+              {isAiDrafting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+              <span>{isAiDrafting ? 'Drafting Legal Format...' : 'AI Legal Format Check'}</span>
+            </button>
+
             <button
               onClick={() => setDraft(buildInitialDraft(activeEditingOrder))}
               className="p-2 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg border border-gray-200 transition-colors"
@@ -716,6 +822,16 @@ export const EditView: React.FC<EditViewProps> = ({
             </button>
           </div>
         </div>
+
+        {aiDraftFeedback && (
+          <div className={`rounded-xl px-4 py-2.5 text-xs font-medium border ${
+            aiDraftFeedback.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-amber-50 border-amber-200 text-amber-900'
+          }`}>
+            {aiDraftFeedback.text}
+          </div>
+        )}
 
         {/* SECTION 1: DOCUMENT CATEGORY, STATE & STAMP CONFIGURATION */}
         <div className="bg-white rounded-2xl border border-gray-200 p-5 sm:p-6 shadow-xs space-y-4">

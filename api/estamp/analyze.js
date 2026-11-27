@@ -65,7 +65,7 @@ Identify:
 3. Where the usable blank space ends near the bottom margin (blankEndPercent, typically 93 to 96).
 4. Any visible notice/divider text, Certificate No / UIN, Stamp Duty Amount, State, Article/Purpose, First Party, and Second Party.`;
 
-    const modelsToTry = ['gemini-4-hydrogen', 'gemini-3.8-flash'];
+    const modelsToTry = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
     let response = null;
     let lastModelErr = null;
     for (const modelName of modelsToTry) {

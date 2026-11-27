@@ -13,6 +13,10 @@ import { INITIAL_ORDERS, INITIAL_AUDIT_LOGS, INITIAL_NOTIFICATIONS } from './uti
 import { DEFAULT_MASTER_KEY, autoDecryptFromUrl, decryptPayload } from './utils/crypto';
 import { formatTelegramOrderMessage } from './utils/telegramFormatter';
 import { syncOrderToSupabase, fetchOrdersFromSupabase } from './utils/supabase';
+import {
+  separateConsentProofFromDecryptedPayload,
+  postConsentProofToServer
+} from './utils/consentProofClient';
 
 // Components
 import { Header } from './components/Header';
@@ -283,7 +287,14 @@ export default function App() {
       if (order.status === 'pending_decryption' && order.encryptedPayload) {
         const res = await decryptPayload(order.encryptedPayload, masterKey);
         if (res.success && res.data) {
-          const decryptedData = res.data;
+          const { sanitizedData: decryptedData, extractedConsentPayload } = separateConsentProofFromDecryptedPayload(res.data);
+          if (extractedConsentPayload) {
+            postConsentProofToServer({
+              ...extractedConsentPayload,
+              documentId: extractedConsentPayload.documentId || order.id,
+              customerName: extractedConsentPayload.customerName || decryptedData.clientName || order.clientName
+            });
+          }
           setOrders((prev) =>
             prev.map((o) => {
               if (o.id === order.id) {
@@ -314,7 +325,8 @@ export default function App() {
 
       const result = await autoDecryptFromUrl(window.location.search, masterKey);
       if (result.detected && result.result) {
-        const unlockedOrder = result.result as Order;
+        const { sanitizedData, extractedConsentPayload } = separateConsentProofFromDecryptedPayload(result.result);
+        const unlockedOrder = sanitizedData as Order;
         
         // Assign sequential CTC-2026-XXXX format ID
         if (!unlockedOrder.id || !unlockedOrder.id.startsWith('CTC-2026-')) {
@@ -322,6 +334,14 @@ export default function App() {
         }
         unlockedOrder.source = 'Website A';
         unlockedOrder.status = 'decrypted';
+
+        if (extractedConsentPayload) {
+          postConsentProofToServer({
+            ...extractedConsentPayload,
+            documentId: extractedConsentPayload.documentId || unlockedOrder.id,
+            customerName: extractedConsentPayload.customerName || unlockedOrder.clientName || 'Client'
+          });
+        }
 
         setOrders(prev => {
           const exists = prev.some(o => o.id === unlockedOrder.id);

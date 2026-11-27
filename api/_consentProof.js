@@ -1,0 +1,863 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Vercel Serverless Shared Helper for Consent Proof Extraction, Separation,
+ * Second-Supabase Append-Only Persistence & PDF Generation.
+ */
+
+import crypto from 'crypto';
+import PDFDocument from 'pdfkit';
+
+const CONSENT_STRIP_KEYS = new Set([
+  'consentproof',
+  'consent_proof',
+  'proof',
+  'proofdata',
+  'proof_data',
+  'consentdata',
+  'consent_data',
+  'consentlog',
+  'consent_log',
+  'consentmetadata',
+  'consent_metadata',
+  'consentcheckboxes',
+  'consent_checkboxes',
+  'consentid',
+  'consent_id',
+  'noticeversion',
+  'notice_version',
+  'actionevent',
+  'action_event',
+  'clienttimestamp',
+  'client_timestamp',
+  'servertimestamputc',
+  'server_timestamp_utc',
+  'servertimestampist',
+  'server_timestamp_ist',
+  'draftreferenceid',
+  'draft_reference_id',
+  'checkbox1',
+  'checkbox2',
+  'checkbox3',
+  'checkbox4',
+  'checkbox5',
+  'allaccepted',
+  'all_accepted'
+]);
+
+const CHECKBOX_SUB_KEYS = new Set([
+  'checkbox1',
+  'checkbox2',
+  'checkbox3',
+  'checkbox4',
+  'checkbox5',
+  'cb1',
+  'cb2',
+  'cb3',
+  'cb4',
+  'cb5',
+  'allaccepted',
+  'all_accepted'
+]);
+
+function normKey(k) {
+  return String(k || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+}
+
+export function formatTimestampIST(isoOrDate) {
+  try {
+    const d = isoOrDate ? new Date(isoOrDate) : new Date();
+    if (Number.isNaN(d.getTime())) return '';
+    return (
+      d.toLocaleString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: 'short',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: true
+      }) + ' IST'
+    );
+  } catch {
+    return '';
+  }
+}
+
+function toBool(val) {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val !== 0;
+  if (typeof val === 'string') {
+    const s = val.trim().toLowerCase();
+    return s === 'true' || s === '1' || s === 'yes' || s === 'checked' || s === 'accepted' || s === 'on';
+  }
+  if (val && typeof val === 'object') {
+    return toBool(val.checked ?? val.accepted ?? val.value ?? val.selected ?? val.ticked);
+  }
+  return false;
+}
+
+function extractLabel(val) {
+  if (val && typeof val === 'object') {
+    const lbl = val.label || val.title || val.text || val.description;
+    if (typeof lbl === 'string' && lbl.trim()) return lbl.trim();
+  }
+  return undefined;
+}
+
+export function stripConsentFromOrderPayload(input) {
+  if (!input || typeof input !== 'object') return input;
+  if (Array.isArray(input)) {
+    return input.map((item) => stripConsentFromOrderPayload(item));
+  }
+
+  const out = {};
+  for (const [k, v] of Object.entries(input)) {
+    const nk = normKey(k);
+    if (CONSENT_STRIP_KEYS.has(nk)) {
+      continue;
+    }
+
+    if (nk === 'checkboxes' && v && typeof v === 'object' && !Array.isArray(v)) {
+      const cleanedBoxes = {};
+      for (const [bk, bv] of Object.entries(v)) {
+        if (!CHECKBOX_SUB_KEYS.has(normKey(bk))) {
+          cleanedBoxes[bk] = bv;
+        }
+      }
+      if (Object.keys(cleanedBoxes).length > 0) {
+        out[k] = cleanedBoxes;
+      }
+      continue;
+    }
+
+    if (v && typeof v === 'object') {
+      out[k] = stripConsentFromOrderPayload(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export function extractAndSeparateConsentProof(decryptedData, context = {}) {
+  if (!decryptedData || typeof decryptedData !== 'object') {
+    return { consentProof: null, sanitizedOrderData: decryptedData };
+  }
+
+  const part1Wrapper =
+    (decryptedData.documentData && typeof decryptedData.documentData === 'object' ? decryptedData.documentData : null) ||
+    (decryptedData.document_data && typeof decryptedData.document_data === 'object' ? decryptedData.document_data : null) ||
+    (decryptedData.orderData && typeof decryptedData.orderData === 'object' ? decryptedData.orderData : null) ||
+    (decryptedData.order_data && typeof decryptedData.order_data === 'object' ? decryptedData.order_data : null) ||
+    (decryptedData.order && typeof decryptedData.order === 'object' ? decryptedData.order : null) ||
+    (decryptedData.part1 && typeof decryptedData.part1 === 'object' && (decryptedData.part2 || decryptedData.consentProof || decryptedData.proof)
+      ? decryptedData.part1
+      : null);
+
+  const orderSource = part1Wrapper
+    ? {
+        ...part1Wrapper,
+        ...(decryptedData.id && !part1Wrapper.id ? { id: decryptedData.id } : {}),
+        ...(decryptedData.orderId && !part1Wrapper.orderId ? { orderId: decryptedData.orderId } : {}),
+        ...(decryptedData.source && !part1Wrapper.source ? { source: decryptedData.source } : {})
+      }
+    : decryptedData;
+
+  const formDataObj =
+    (orderSource.formData && typeof orderSource.formData === 'object' ? orderSource.formData : null) ||
+    (orderSource.fields && typeof orderSource.fields === 'object' ? orderSource.fields : null) ||
+    (orderSource.answers && typeof orderSource.answers === 'object' ? orderSource.answers : null) ||
+    {};
+
+  const rawCp =
+    decryptedData.consentProof ||
+    decryptedData.consent_proof ||
+    decryptedData.proofData ||
+    decryptedData.proof_data ||
+    decryptedData.proof ||
+    decryptedData.consentData ||
+    decryptedData.consent_data ||
+    decryptedData.consentLog ||
+    decryptedData.consent_log ||
+    decryptedData.consentMetadata ||
+    (decryptedData.part2 && typeof decryptedData.part2 === 'object' && !decryptedData.part2.fullName && (decryptedData.part2.checkboxes || decryptedData.part2.checkbox1 !== undefined || decryptedData.part2.consentId || decryptedData.part2.draftReferenceId)
+      ? decryptedData.part2
+      : null) ||
+    formDataObj.consentProof ||
+    formDataObj.consent_proof ||
+    null;
+
+  const cpObj = rawCp && typeof rawCp === 'object' && !Array.isArray(rawCp) ? rawCp : {};
+
+  const cbContainer =
+    cpObj.checkboxes ||
+    cpObj.consentCheckboxes ||
+    decryptedData.consentCheckboxes ||
+    decryptedData.consent_checkboxes ||
+    formDataObj.consentCheckboxes ||
+    (decryptedData.checkboxes && typeof decryptedData.checkboxes === 'object' ? decryptedData.checkboxes : null) ||
+    {};
+
+  const hasConsentSignals = Boolean(
+    rawCp ||
+      decryptedData.consentCheckboxes ||
+      decryptedData.consent_checkboxes ||
+      decryptedData.consentId ||
+      decryptedData.consent_id ||
+      decryptedData.draftReferenceId ||
+      decryptedData.draft_reference_id ||
+      decryptedData.noticeVersion ||
+      decryptedData.notice_version ||
+      decryptedData.actionEvent ||
+      decryptedData.action_event ||
+      decryptedData.checkbox1 !== undefined ||
+      decryptedData.checkbox2 !== undefined ||
+      decryptedData.checkbox3 !== undefined ||
+      decryptedData.checkbox4 !== undefined ||
+      decryptedData.checkbox5 !== undefined ||
+      decryptedData.allAccepted !== undefined ||
+      cbContainer.checkbox1 !== undefined ||
+      cbContainer.allAccepted !== undefined
+  );
+
+  const sanitizedOrderData = stripConsentFromOrderPayload(orderSource);
+  if (sanitizedOrderData && typeof sanitizedOrderData === 'object') {
+    delete sanitizedOrderData.part2;
+  }
+
+  if (!hasConsentSignals) {
+    return { consentProof: null, sanitizedOrderData };
+  }
+
+  const rawCb1 = cbContainer.checkbox1 ?? cbContainer.cb1 ?? cpObj.checkbox1 ?? decryptedData.checkbox1 ?? formDataObj.checkbox1;
+  const rawCb2 = cbContainer.checkbox2 ?? cbContainer.cb2 ?? cpObj.checkbox2 ?? decryptedData.checkbox2 ?? formDataObj.checkbox2;
+  const rawCb3 = cbContainer.checkbox3 ?? cbContainer.cb3 ?? cpObj.checkbox3 ?? decryptedData.checkbox3 ?? formDataObj.checkbox3;
+  const rawCb4 = cbContainer.checkbox4 ?? cbContainer.cb4 ?? cpObj.checkbox4 ?? decryptedData.checkbox4 ?? formDataObj.checkbox4;
+  const rawCb5 = cbContainer.checkbox5 ?? cbContainer.cb5 ?? cpObj.checkbox5 ?? decryptedData.checkbox5 ?? formDataObj.checkbox5;
+  const rawAll =
+    cbContainer.allAccepted ??
+    cbContainer.all_accepted ??
+    cpObj.allAccepted ??
+    cpObj.all_accepted ??
+    decryptedData.allAccepted ??
+    decryptedData.all_accepted ??
+    formDataObj.allAccepted;
+
+  const cb1 = toBool(rawCb1);
+  const cb2 = toBool(rawCb2);
+  const cb3 = toBool(rawCb3);
+  const cb4 = toBool(rawCb4);
+  const cb5 = toBool(rawCb5);
+  const allAccepted = rawAll !== undefined ? toBool(rawAll) : cb1 && cb2 && cb3 && cb4 && cb5;
+
+  const labels = {};
+  for (const [key, src] of [
+    ['checkbox1', rawCb1],
+    ['checkbox2', rawCb2],
+    ['checkbox3', rawCb3],
+    ['checkbox4', rawCb4],
+    ['checkbox5', rawCb5]
+  ]) {
+    const lbl = extractLabel(src) || cpObj.checkboxLabels?.[key] || cpObj.labels?.[key];
+    if (typeof lbl === 'string' && lbl.trim()) {
+      labels[key] = lbl.trim();
+    }
+  }
+
+  const nowUtc = new Date().toISOString();
+  const nowIst = formatTimestampIST(nowUtc);
+
+  const party1 = orderSource.legalData?.party1 || orderSource.party1 || decryptedData.legalData?.party1 || decryptedData.party1 || {};
+  const party2 = orderSource.legalData?.party2 || orderSource.party2 || decryptedData.legalData?.party2 || decryptedData.party2 || {};
+
+  const customerName = String(
+    cpObj.customerName ||
+      cpObj.customer_name ||
+      cpObj.clientName ||
+      cpObj.userName ||
+      context.clientNameHint ||
+      orderSource.clientName ||
+      orderSource.customerName ||
+      decryptedData.clientName ||
+      decryptedData.customerName ||
+      party1.fullName ||
+      party1.name ||
+      orderSource.registrationData?.applicantName ||
+      party2.fullName ||
+      'Client'
+  ).trim();
+
+  const draftReferenceId = String(
+    cpObj.draftReferenceId ||
+      cpObj.draft_reference_id ||
+      decryptedData.draftReferenceId ||
+      decryptedData.draft_reference_id ||
+      formDataObj.draftReferenceId ||
+      ''
+  ).trim();
+
+  const documentId = String(
+    cpObj.documentId ||
+      cpObj.document_id ||
+      decryptedData.documentId ||
+      decryptedData.document_id ||
+      context.orderIdHint ||
+      decryptedData.orderId ||
+      decryptedData.id ||
+      ''
+  ).trim();
+
+  const documentType = String(
+    cpObj.documentType ||
+      cpObj.document_type ||
+      decryptedData.documentType ||
+      decryptedData.formType ||
+      decryptedData.legalData?.documentType ||
+      context.formNameHint ||
+      decryptedData.formName ||
+      'Legal Document'
+  ).trim();
+
+  const consentId = String(
+    cpObj.consentId ||
+      cpObj.consent_id ||
+      cpObj.id ||
+      decryptedData.consentId ||
+      decryptedData.consent_id ||
+      `CP-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`
+  ).trim();
+
+  const serverTimestampUTC = String(
+    cpObj.serverTimestampUTC ||
+      cpObj.server_timestamp_utc ||
+      decryptedData.serverTimestampUTC ||
+      decryptedData.server_timestamp_utc ||
+      nowUtc
+  ).trim();
+
+  const serverTimestampIST = String(
+    cpObj.serverTimestampIST ||
+      cpObj.server_timestamp_ist ||
+      decryptedData.serverTimestampIST ||
+      decryptedData.server_timestamp_ist ||
+      formatTimestampIST(serverTimestampUTC) ||
+      nowIst
+  ).trim();
+
+  const clientTimestamp = String(
+    cpObj.clientTimestamp ||
+      cpObj.client_timestamp ||
+      decryptedData.clientTimestamp ||
+      decryptedData.client_timestamp ||
+      ''
+  ).trim();
+
+  const noticeVersion = String(
+    cpObj.noticeVersion ||
+      cpObj.notice_version ||
+      decryptedData.noticeVersion ||
+      decryptedData.notice_version ||
+      'v1.0'
+  ).trim();
+
+  const actionEvent = String(
+    cpObj.actionEvent ||
+      cpObj.action_event ||
+      decryptedData.actionEvent ||
+      decryptedData.action_event ||
+      'I Agree & Submit'
+  ).trim();
+
+  const userAgent = String(
+    cpObj.userAgent ||
+      cpObj.user_agent ||
+      decryptedData.userAgent ||
+      decryptedData.user_agent ||
+      context.userAgent ||
+      ''
+  ).trim();
+
+  const ipAddress = String(
+    cpObj.ipAddress ||
+      cpObj.ip_address ||
+      decryptedData.ipAddress ||
+      decryptedData.ip_address ||
+      context.clientIp ||
+      ''
+  ).trim();
+
+  const recordId = `proof_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+
+  const consentProof = {
+    id: recordId,
+    consentId,
+    draftReferenceId,
+    documentId,
+    documentType,
+    orderId: context.orderIdHint || decryptedData.orderId || decryptedData.id || documentId || undefined,
+    customerName,
+    checkboxes: {
+      checkbox1: cb1,
+      checkbox2: cb2,
+      checkbox3: cb3,
+      checkbox4: cb4,
+      checkbox5: cb5,
+      allAccepted,
+      ...(Object.keys(labels).length > 0 ? { labels } : {})
+    },
+    noticeVersion,
+    actionEvent,
+    clientTimestamp,
+    serverTimestampUTC,
+    serverTimestampIST,
+    receivedTimestampUTC: nowUtc,
+    receivedTimestampIST: nowIst,
+    userAgent,
+    ipAddress,
+    rawProof: {
+      ...cpObj,
+      consentId,
+      draftReferenceId,
+      documentId,
+      documentType,
+      customerName,
+      checkboxes: {
+        checkbox1: cb1,
+        checkbox2: cb2,
+        checkbox3: cb3,
+        checkbox4: cb4,
+        checkbox5: cb5,
+        allAccepted,
+        ...(Object.keys(labels).length > 0 ? { labels } : {})
+      },
+      noticeVersion,
+      actionEvent,
+      clientTimestamp,
+      serverTimestampUTC,
+      serverTimestampIST,
+      receivedTimestampUTC: nowUtc,
+      receivedTimestampIST: nowIst,
+      userAgent,
+      ipAddress
+    },
+    createdAt: serverTimestampUTC || nowUtc
+  };
+
+  return { consentProof, sanitizedOrderData };
+}
+
+export function resolveProofSupabaseCredentials() {
+  const rawUrl =
+    process.env.SECOND_SUPABASE_URL ||
+    process.env.PROOF_SUPABASE_URL ||
+    process.env.CONSENT_SUPABASE_URL ||
+    process.env.SUPABASE_PROOF_URL ||
+    process.env.SECOND_SUPABASE_CONNECTION_STRING ||
+    process.env.PROOF_SUPABASE_CONNECTION_STRING ||
+    process.env.CONSENT_SUPABASE_CONNECTION_STRING ||
+    process.env.SECOND_DATABASE_URL ||
+    process.env.PROOF_DATABASE_URL ||
+    '';
+
+  const key =
+    process.env.SECOND_SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SECOND_SUPABASE_ANON_KEY ||
+    process.env.SECOND_SUPABASE_KEY ||
+    process.env.PROOF_SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.CONSENT_SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.PROOF_SUPABASE_ANON_KEY ||
+    process.env.CONSENT_SUPABASE_ANON_KEY ||
+    process.env.SUPABASE_PROOF_ANON_KEY ||
+    '';
+
+  const tableName = (process.env.SECOND_SUPABASE_TABLE || process.env.PROOF_SUPABASE_TABLE || 'consent_proof_logs').trim();
+
+  let cleanUrl = rawUrl.trim();
+  if (cleanUrl && !cleanUrl.startsWith('http://') && !cleanUrl.startsWith('https://')) {
+    const match = cleanUrl.match(/db\.([a-z0-9-]+)\.supabase\.co/i);
+    if (match && match[1]) {
+      cleanUrl = `https://${match[1]}.supabase.co`;
+    }
+  }
+  if (cleanUrl) cleanUrl = cleanUrl.replace(/\/+$/, '');
+
+  return { cleanUrl, key: key.trim(), tableName };
+}
+
+async function getProofTableColumns(cleanUrl, key, tableName) {
+  try {
+    const res = await fetch(`${cleanUrl}/rest/v1/`, {
+      method: 'GET',
+      headers: {
+        apikey: key,
+        Authorization: `Bearer ${key}`,
+        Accept: 'application/openapi+json'
+      }
+    });
+    if (!res.ok) return null;
+    const spec = await res.json();
+    const props =
+      spec?.definitions?.[tableName]?.properties ||
+      spec?.components?.schemas?.[tableName]?.properties;
+    if (props && typeof props === 'object') return new Set(Object.keys(props));
+  } catch {}
+  return null;
+}
+
+export async function saveConsentProofToSecondSupabase(proof) {
+  const { cleanUrl, key, tableName } = resolveProofSupabaseCredentials();
+  if (!cleanUrl || !key) {
+    return {
+      saved: false,
+      tableName,
+      error: { message: 'Second Supabase credentials (SECOND_SUPABASE_URL / SECOND_SUPABASE_SERVICE_ROLE_KEY or SECOND_SUPABASE_ANON_KEY) not configured.' }
+    };
+  }
+
+  const fullFieldMap = {
+    id: proof.id,
+    consent_id: proof.consentId,
+    draft_reference_id: proof.draftReferenceId,
+    document_id: proof.documentId,
+    document_type: proof.documentType,
+    order_id: proof.orderId || proof.documentId || null,
+    customer_name: proof.customerName,
+    checkbox1: proof.checkboxes.checkbox1,
+    checkbox2: proof.checkboxes.checkbox2,
+    checkbox3: proof.checkboxes.checkbox3,
+    checkbox4: proof.checkboxes.checkbox4,
+    checkbox5: proof.checkboxes.checkbox5,
+    all_accepted: proof.checkboxes.allAccepted,
+    checkboxes: proof.checkboxes,
+    notice_version: proof.noticeVersion,
+    action_event: proof.actionEvent,
+    client_timestamp: proof.clientTimestamp || null,
+    server_timestamp_utc: proof.serverTimestampUTC,
+    server_timestamp_ist: proof.serverTimestampIST,
+    received_timestamp_utc: proof.receivedTimestampUTC,
+    received_timestamp_ist: proof.receivedTimestampIST,
+    user_agent: proof.userAgent || null,
+    ip_address: proof.ipAddress || null,
+    proof_data: proof.rawProof || proof,
+    payload: proof.rawProof || proof,
+    data: proof.rawProof || proof,
+    created_at: proof.createdAt || proof.receivedTimestampUTC
+  };
+
+  const existingCols = await getProofTableColumns(cleanUrl, key, tableName);
+  let rowPayload;
+  if (existingCols && existingCols.size > 0) {
+    rowPayload = {};
+    for (const [col, val] of Object.entries(fullFieldMap)) {
+      if (existingCols.has(col) && val !== undefined) rowPayload[col] = val;
+    }
+    for (const jsonCol of ['proof_data', 'payload', 'data']) {
+      if (existingCols.has(jsonCol) && !rowPayload[jsonCol]) rowPayload[jsonCol] = proof.rawProof || proof;
+    }
+  } else {
+    rowPayload = { ...fullFieldMap };
+  }
+
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      const supaRes = await fetch(`${cleanUrl}/rest/v1/${encodeURIComponent(tableName)}`, {
+        method: 'POST',
+        headers: {
+          apikey: key,
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+          Prefer: 'return=representation'
+        },
+        body: JSON.stringify(rowPayload)
+      });
+
+      if (supaRes.ok) {
+        return { saved: true, tableName };
+      }
+
+      const errText = await supaRes.text();
+      let parsedErr;
+      try { parsedErr = JSON.parse(errText); } catch { parsedErr = { message: errText, status: supaRes.status }; }
+      const msg = parsedErr?.message || errText;
+
+      const colMatch =
+        msg.match(/Could not find the '([^']+)' column/i) ||
+        msg.match(/column "([^"]+)" of relation "[^"]+" does not exist/i);
+      if (colMatch && colMatch[1] && colMatch[1] in rowPayload) {
+        const next = { ...rowPayload };
+        delete next[colMatch[1]];
+        rowPayload = next;
+        if (Object.keys(rowPayload).length === 0) return { saved: false, tableName, error: parsedErr };
+        continue;
+      }
+
+      if ((parsedErr?.code === '22P02' || /invalid input syntax/i.test(msg)) && 'id' in rowPayload) {
+        const next = { ...rowPayload };
+        delete next.id;
+        rowPayload = next;
+        continue;
+      }
+
+      return { saved: false, tableName, error: parsedErr };
+    } catch (err) {
+      return { saved: false, tableName, error: { message: err?.message || 'Second Supabase network error' } };
+    }
+  }
+
+  return { saved: false, tableName, error: { message: 'Second Supabase insert failed after column retries' } };
+}
+
+function mapSupabaseProofRow(r) {
+  const safeJson = (v) => {
+    if (!v) return null;
+    if (typeof v === 'object') return v;
+    if (typeof v === 'string' && (v.trim().startsWith('{') || v.trim().startsWith('['))) {
+      try { return JSON.parse(v); } catch {}
+    }
+    return null;
+  };
+
+  const p = safeJson(r.proof_data) || safeJson(r.payload) || safeJson(r.data) || {};
+  const cb = safeJson(r.checkboxes) || safeJson(p.checkboxes) || {};
+
+  const cb1 = Boolean(r.checkbox1 ?? cb.checkbox1 ?? p.checkbox1);
+  const cb2 = Boolean(r.checkbox2 ?? cb.checkbox2 ?? p.checkbox2);
+  const cb3 = Boolean(r.checkbox3 ?? cb.checkbox3 ?? p.checkbox3);
+  const cb4 = Boolean(r.checkbox4 ?? cb.checkbox4 ?? p.checkbox4);
+  const cb5 = Boolean(r.checkbox5 ?? cb.checkbox5 ?? p.checkbox5);
+  const allAccepted = Boolean(r.all_accepted ?? cb.allAccepted ?? p.allAccepted ?? (cb1 && cb2 && cb3 && cb4 && cb5));
+
+  const serverUtc = String(r.server_timestamp_utc || p.serverTimestampUTC || r.created_at || '');
+  const serverIst = String(r.server_timestamp_ist || p.serverTimestampIST || (serverUtc ? formatTimestampIST(serverUtc) : ''));
+  const recvUtc = String(r.received_timestamp_utc || p.receivedTimestampUTC || r.created_at || serverUtc || '');
+  const recvIst = String(r.received_timestamp_ist || p.receivedTimestampIST || (recvUtc ? formatTimestampIST(recvUtc) : ''));
+
+  return {
+    id: String(r.id || p.id || r.consent_id || `proof_${Date.now()}`),
+    consentId: String(r.consent_id || p.consentId || r.id || ''),
+    draftReferenceId: String(r.draft_reference_id || p.draftReferenceId || ''),
+    documentId: String(r.document_id || p.documentId || r.order_id || ''),
+    documentType: String(r.document_type || p.documentType || 'Legal Document'),
+    orderId: r.order_id || p.orderId || r.document_id || undefined,
+    customerName: String(r.customer_name || p.customerName || 'Client'),
+    checkboxes: {
+      checkbox1: cb1,
+      checkbox2: cb2,
+      checkbox3: cb3,
+      checkbox4: cb4,
+      checkbox5: cb5,
+      allAccepted,
+      ...(cb.labels ? { labels: cb.labels } : {})
+    },
+    noticeVersion: String(r.notice_version || p.noticeVersion || 'v1.0'),
+    actionEvent: String(r.action_event || p.actionEvent || 'I Agree & Submit'),
+    clientTimestamp: String(r.client_timestamp || p.clientTimestamp || ''),
+    serverTimestampUTC: serverUtc,
+    serverTimestampIST: serverIst,
+    receivedTimestampUTC: recvUtc,
+    receivedTimestampIST: recvIst,
+    userAgent: String(r.user_agent || p.userAgent || ''),
+    ipAddress: String(r.ip_address || p.ipAddress || ''),
+    rawProof: Object.keys(p).length > 0 ? p : r,
+    createdAt: String(r.created_at || serverUtc || recvUtc || new Date().toISOString()),
+    storageProvider: 'Second Supabase DB'
+  };
+}
+
+export async function fetchConsentProofsFromSecondSupabase() {
+  const { cleanUrl, key, tableName } = resolveProofSupabaseCredentials();
+  if (!cleanUrl || !key) {
+    return { records: [], configured: false };
+  }
+
+  try {
+    const res = await fetch(
+      `${cleanUrl}/rest/v1/${encodeURIComponent(tableName)}?select=*&order=created_at.desc&limit=500`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: key,
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json'
+        }
+      }
+    );
+
+    if (!res.ok) {
+      return { records: [], configured: true, error: await res.text() };
+    }
+
+    const rows = await res.json();
+    return { records: (Array.isArray(rows) ? rows : []).map(mapSupabaseProofRow), configured: true };
+  } catch (err) {
+    return { records: [], configured: true, error: err?.message || 'Failed to fetch from second Supabase' };
+  }
+}
+
+export function filterConsentProofs(records, searchQuery) {
+  const q = String(searchQuery || '').trim().toLowerCase();
+  if (!q) return records;
+  return records.filter((r) => (
+    (r.consentId || '').toLowerCase().includes(q) ||
+    (r.draftReferenceId || '').toLowerCase().includes(q) ||
+    (r.documentId || '').toLowerCase().includes(q) ||
+    (r.orderId || '').toLowerCase().includes(q) ||
+    (r.customerName || '').toLowerCase().includes(q) ||
+    (r.documentType || '').toLowerCase().includes(q)
+  ));
+}
+
+export async function generateConsentProofPdf(proof) {
+  return new Promise((resolve, reject) => {
+    try {
+      const doc = new PDFDocument({
+        size: 'A4',
+        margins: { top: 45, bottom: 45, left: 48, right: 48 },
+        autoFirstPage: true,
+        bufferPages: true
+      });
+
+      const buffers = [];
+      doc.on('data', buffers.push.bind(buffers));
+      doc.on('end', () => resolve(Buffer.concat(buffers)));
+
+      const pageW = 595.28 - 96;
+
+      doc.rect(48, 42, pageW, 56).fill('#0f172a');
+      doc.font('Helvetica-Bold').fontSize(14).fillColor('#ffffff').text(
+        'DIGITAL CONSENT & AUDIT PROOF CERTIFICATE',
+        62,
+        54,
+        { width: pageW - 28 }
+      );
+      doc.font('Helvetica').fontSize(8.5).fillColor('#cbd5e1').text(
+        `Append-Only Legal Compliance Verification Log  •  Notice ${proof.noticeVersion || 'v1.0'}  •  Event: ${proof.actionEvent || 'I Agree & Submit'}`,
+        62,
+        74,
+        { width: pageW - 28 }
+      );
+
+      doc.y = 116;
+
+      const drawSectionHeader = (title) => {
+        if (doc.y > 720) doc.addPage();
+        doc.moveDown(0.4);
+        doc.font('Helvetica-Bold').fontSize(9.5).fillColor('#1e40af').text(title.toUpperCase(), 48, doc.y);
+        doc.moveTo(48, doc.y + 3).lineTo(547, doc.y + 3).lineWidth(0.75).stroke('#cbd5e1');
+        doc.y += 10;
+      };
+
+      const drawKeyValueRow = (label, value) => {
+        if (doc.y > 745) doc.addPage();
+        const startY = doc.y;
+        doc.font('Helvetica-Bold').fontSize(8.5).fillColor('#475569').text(label, 52, startY, { width: 155 });
+        doc.font('Helvetica').fontSize(9).fillColor('#0f172a').text(value || '—', 212, startY, { width: 332 });
+        doc.y = Math.max(doc.y, startY + 14) + 3;
+      };
+
+      drawSectionHeader('1. Customer & Reference Identifiers');
+      drawKeyValueRow('Customer Name', proof.customerName || 'Client');
+      drawKeyValueRow('Consent ID', proof.consentId || proof.id || '—');
+      drawKeyValueRow('Draft Reference ID', proof.draftReferenceId || '—');
+      drawKeyValueRow('Document ID', proof.documentId || '—');
+      drawKeyValueRow('Document Type', proof.documentType || '—');
+      drawKeyValueRow('Notice Version', proof.noticeVersion || 'v1.0');
+      drawKeyValueRow('Action Event', proof.actionEvent || 'I Agree & Submit');
+
+      drawSectionHeader('2. Recorded Consent Checkboxes');
+      const cbRows = [
+        ['Checkbox 1', proof.checkboxes?.checkbox1, proof.checkboxes?.labels?.checkbox1],
+        ['Checkbox 2', proof.checkboxes?.checkbox2, proof.checkboxes?.labels?.checkbox2],
+        ['Checkbox 3', proof.checkboxes?.checkbox3, proof.checkboxes?.labels?.checkbox3],
+        ['Checkbox 4', proof.checkboxes?.checkbox4, proof.checkboxes?.labels?.checkbox4],
+        ['Checkbox 5', proof.checkboxes?.checkbox5, proof.checkboxes?.labels?.checkbox5],
+        ['All Accepted', proof.checkboxes?.allAccepted, 'Combined acceptance confirmation across all consent declarations']
+      ];
+
+      cbRows.forEach(([keyLabel, checked, desc]) => {
+        if (doc.y > 740) doc.addPage();
+        const rowY = doc.y;
+        const badgeColor = checked ? '#059669' : '#dc2626';
+        const badgeText = checked ? 'ACCEPTED' : 'NOT ACCEPTED';
+
+        doc.font('Helvetica-Bold').fontSize(8.5).fillColor('#0f172a').text(keyLabel, 52, rowY, { width: 95 });
+        doc.font('Helvetica-Bold').fontSize(8).fillColor(badgeColor).text(`[${badgeText}]`, 150, rowY, { width: 85 });
+        doc.font('Helvetica').fontSize(8.3).fillColor('#334155').text(desc || 'Consent declaration recorded', 238, rowY, { width: 306 });
+        doc.y = Math.max(doc.y, rowY + 14) + 3;
+      });
+
+      drawSectionHeader('3. Chronological Timestamps');
+      drawKeyValueRow('Client Timestamp', proof.clientTimestamp || '—');
+      drawKeyValueRow('Server Timestamp (UTC)', proof.serverTimestampUTC || '—');
+      drawKeyValueRow('Server Timestamp (IST)', proof.serverTimestampIST || '—');
+      drawKeyValueRow('Received Timestamp (UTC)', proof.receivedTimestampUTC || '—');
+      drawKeyValueRow('Received Timestamp (IST)', proof.receivedTimestampIST || '—');
+
+      drawSectionHeader('4. Client Environment & Network Metadata');
+      drawKeyValueRow('IP Address', proof.ipAddress || '—');
+      drawKeyValueRow('User Agent', proof.userAgent || '—');
+      drawKeyValueRow('Storage Provider', proof.storageProvider || 'Second Supabase DB (Append-Only)');
+
+      const coreProofKeys = new Set([
+        'id', 'consentId', 'consent_id', 'draftReferenceId', 'draft_reference_id',
+        'documentId', 'document_id', 'documentType', 'document_type', 'orderId',
+        'customerName', 'customer_name', 'clientName', 'checkboxes', 'checkboxLabels', 'labels',
+        'checkbox1', 'checkbox2', 'checkbox3', 'checkbox4', 'checkbox5', 'allAccepted',
+        'noticeVersion', 'notice_version', 'actionEvent', 'action_event',
+        'clientTimestamp', 'client_timestamp', 'serverTimestampUTC', 'server_timestamp_utc',
+        'serverTimestampIST', 'server_timestamp_ist', 'receivedTimestampUTC', 'receivedTimestampIST',
+        'userAgent', 'user_agent', 'ipAddress', 'ip_address'
+      ]);
+      const extraEntries = Object.entries(proof.rawProof || {}).filter(
+        ([k, v]) => !coreProofKeys.has(k) && v !== undefined && v !== null && v !== ''
+      );
+
+      if (extraEntries.length > 0) {
+        drawSectionHeader('5. Additional Consent & Checkbox Details');
+        extraEntries.forEach(([k, v]) => {
+          const valStr = typeof v === 'object' ? JSON.stringify(v) : String(v);
+          drawKeyValueRow(k, valStr);
+        });
+      }
+
+      const canonicalJson = JSON.stringify({
+        consentId: proof.consentId,
+        draftReferenceId: proof.draftReferenceId,
+        documentId: proof.documentId,
+        customerName: proof.customerName,
+        checkboxes: proof.checkboxes,
+        noticeVersion: proof.noticeVersion,
+        actionEvent: proof.actionEvent,
+        clientTimestamp: proof.clientTimestamp,
+        serverTimestampUTC: proof.serverTimestampUTC,
+        ipAddress: proof.ipAddress
+      });
+      const digest = crypto.createHash('sha256').update(canonicalJson).digest('hex');
+
+      drawSectionHeader(extraEntries.length > 0 ? '6. Verification Digest' : '5. Verification Digest');
+      drawKeyValueRow('Record SHA-256 Digest', digest);
+
+      const range = doc.bufferedPageRange();
+      for (let i = range.start; i < range.start + range.count; i++) {
+        doc.switchToPage(i);
+        const savedBottom = doc.page.margins.bottom;
+        doc.page.margins.bottom = 0;
+        doc.moveTo(48, 795).lineTo(547, 795).lineWidth(0.5).stroke('#cbd5e1');
+        doc.font('Helvetica').fontSize(7.5).fillColor('#64748b').text(
+          `Consent Proof Certificate • ID: ${proof.consentId} • Ref: ${proof.draftReferenceId || 'N/A'} • Page ${i + 1} of ${range.count}`,
+          48,
+          803,
+          { align: 'center', width: pageW, lineBreak: false }
+        );
+        doc.page.margins.bottom = savedBottom;
+      }
+
+      doc.end();
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
