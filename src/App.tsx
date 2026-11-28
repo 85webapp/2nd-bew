@@ -28,6 +28,7 @@ import { FormatsView } from './components/FormatsView';
 import { DocumentErrorBoundary } from './components/DocumentRenderer';
 import { ViewDocumentScreen } from './components/ViewDocumentScreen';
 import { SettingsModal } from './components/SettingsModal';
+import { DeleteDataView } from './components/DeleteDataView';
 import { ProfileDrawerModal } from './components/ProfileDrawerModal';
 import { InboundPayloadModal } from './components/InboundPayloadModal';
 
@@ -91,8 +92,9 @@ export default function App() {
   // Dedicated Full-Page View Screen Order
   const [viewingOrder, setViewingOrder] = useState<Order | null>(null);
 
-  // Modals state
+  // Modals & dedicated full-page states
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isDeletePageOpen, setIsDeletePageOpen] = useState(false);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
   const [isUnlockerOpen, setIsUnlockerOpen] = useState(false);
   const [autoDecryptNotice, setAutoDecryptNotice] = useState<string | null>(null);
@@ -549,6 +551,33 @@ export default function App() {
     });
   };
 
+  // Handle permanent deletion from DeleteDataView (updates state + localStorage)
+  const handleSupabaseDeletionComplete = (mode: 'all' | 'selected', deletedIds: string[]) => {
+    if (mode === 'all') {
+      handleClearAllData();
+      return;
+    }
+    const idSet = new Set(deletedIds);
+    setOrders((prev) => {
+      const remaining = prev.filter((o) => !idSet.has(o.id));
+      try {
+        localStorage.setItem(STORAGE_ORDERS_KEY, JSON.stringify(remaining));
+      } catch {}
+      return remaining;
+    });
+    if (selectedOrder && idSet.has(selectedOrder.id)) {
+      setSelectedOrder(null);
+    }
+    if (viewingOrder && idSet.has(viewingOrder.id)) {
+      setViewingOrder(null);
+    }
+    addAuditLog({
+      type: 'system_event',
+      message: `Permanently deleted ${deletedIds.length} record(s) from Supabase.`,
+      status: 'success'
+    });
+  };
+
   const pendingStampsCount = orders.filter(
     o => o.category === 'legal' && !o.stampData?.verified
   ).length;
@@ -583,9 +612,15 @@ export default function App() {
 
       {/* 2. Main Content Container */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5">
-        <DocumentErrorBoundary onBack={() => { setViewingOrder(null); setActiveTab('orders'); }} backLabel="Return to Orders">
-          {/* DEDICATED FULL-PAGE VIEW SCREEN (When user clicks "View" from an order) */}
-          {viewingOrder ? (
+        <DocumentErrorBoundary onBack={() => { setViewingOrder(null); setIsDeletePageOpen(false); setActiveTab('orders'); }} backLabel="Return to Orders">
+          {/* DEDICATED FULL-PAGE DELETE DATA SCREEN (Opened from Settings -> Delete) */}
+          {isDeletePageOpen ? (
+            <DeleteDataView
+              orders={orders}
+              onBack={() => setIsDeletePageOpen(false)}
+              onDeletionComplete={handleSupabaseDeletionComplete}
+            />
+          ) : viewingOrder ? (
             <ViewDocumentScreen
               order={orders.find(o => o.id === viewingOrder.id) || viewingOrder}
               onBack={() => setViewingOrder(null)}
@@ -644,7 +679,7 @@ export default function App() {
       </main>
 
       {/* 3. Bottom Navigation: Exactly 4 Fixed Tabs (Orders, Edit, Upload, Formats) */}
-      {!viewingOrder && (
+      {!viewingOrder && !isDeletePageOpen && (
         <BottomNav
           activeTab={activeTab}
           onTabChange={setActiveTab}
@@ -676,6 +711,10 @@ export default function App() {
         onClose={() => setIsSettingsOpen(false)}
         orders={orders}
         onClearAllOrders={handleClearAllData}
+        onOpenDeletePage={() => {
+          setViewingOrder(null);
+          setIsDeletePageOpen(true);
+        }}
       />
 
       {/* Profile & Order Management Drawer Modal */}

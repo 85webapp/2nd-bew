@@ -8,7 +8,7 @@
 
 import { GoogleGenAI, Type } from '@google/genai';
 
-const GEMINI_TIMEOUT_MS = 16000;
+const DEFAULT_GEMINI_TIMEOUT_MS = 12000;
 
 let cachedAiClient = null;
 let cachedKey = '';
@@ -49,7 +49,7 @@ function sanitizePayloadForAi(input, depth = 0) {
     const out = {};
     for (const [k, v] of Object.entries(input)) {
       if (v === undefined || v === null || v === '') continue;
-      if (['consentProof', 'consent_proof', 'encryptedPayload', 'signature'].includes(k)) continue;
+      if (['consentProof', 'consent_proof', 'proofOfDocument', 'proof_of_document', 'Proof of Document', 'encryptedPayload', 'signature'].includes(k)) continue;
       out[k] = sanitizePayloadForAi(v, depth + 1);
     }
     return out;
@@ -95,12 +95,19 @@ Rules:
 
   const prompt = `Analyze this incoming Website A order payload and generate the exact structured Indian legal draft format in JSON:\n\n${JSON.stringify(sanitizedInput, null, 2)}`;
 
-  const modelsToTry = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+  const timeoutMs = Math.max(1500, Number(options.timeoutMs) || DEFAULT_GEMINI_TIMEOUT_MS);
+  const modelsToTry = options.singleAttempt ? ['gemini-4-hydrogen'] : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+  const overallDeadline = Date.now() + timeoutMs;
   let response = null;
   let usedModel = '';
   let lastError = '';
 
   for (const modelName of modelsToTry) {
+    const remainingMs = overallDeadline - Date.now();
+    if (remainingMs <= 400) {
+      lastError = `Gemini legal drafting skipped/timed out after ${timeoutMs}ms budget`;
+      break;
+    }
     try {
       const apiPromise = ai.models.generateContent({
         model: modelName,
@@ -151,11 +158,12 @@ Rules:
         },
       });
 
-      const timeoutPromise = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error(`Gemini legal drafting timed out after ${GEMINI_TIMEOUT_MS}ms`)), GEMINI_TIMEOUT_MS)
-      );
+      let timer;
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Gemini legal drafting timed out after ${remainingMs}ms`)), remainingMs);
+      });
 
-      response = await Promise.race([apiPromise, timeoutPromise]);
+      response = await Promise.race([apiPromise, timeoutPromise]).finally(() => clearTimeout(timer));
       usedModel = modelName;
       break;
     } catch (err) {

@@ -253,7 +253,7 @@ async function uploadMedia(mediaData, publicId) {
     formData.append('signature', signature);
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 9000);
+    const timer = setTimeout(() => controller.abort(), 3000);
     const res = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/auto/upload`, {
       method: 'POST',
       body: formData,
@@ -441,21 +441,106 @@ export default async function handler(req, res) {
     });
     decryptedData = sanitizedOrderData;
 
-    // Optionally enrich & structure legal draft format using Gemini AI when GEMINI_API_KEY is configured
-    let aiFormatted = false;
-    if (process.env.GEMINI_API_KEY?.trim()) {
-      try {
-        const aiDraft = await structureLegalDraftWithGemini(decryptedData);
-        if (aiDraft.aiFormatted) {
-          decryptedData = aiDraft.orderData;
-          aiFormatted = true;
-        }
-      } catch (aiErr) {
-        console.warn('Gemini legal format enrichment skipped:', aiErr?.message || aiErr);
+    // Extract initial hints & identifiers up front so AI formatting, Second Supabase proof storage, and media uploads run in parallel
+    const initialHints = extractMainDocumentBlockHints(decryptedData);
+    const initialParty1 = decryptedData.legalData?.party1 || decryptedData.party1 || {};
+    const initialOrderId = (
+      decryptedData.orderId ||
+      decryptedData.id ||
+      decryptedData.docketId ||
+      initialHints.orderid ||
+      consentProof?.documentId ||
+      consentProof?.draftReferenceId ||
+      ''
+    ).toString().trim() || `CTC-2026-${Math.floor(2020 + Math.random() * 8000)}`;
+    const initialClientName =
+      decryptedData.clientName ||
+      decryptedData.customerName ||
+      initialParty1.fullName ||
+      initialParty1.name ||
+      decryptedData.firstParty ||
+      initialHints.clientname ||
+      initialHints.customername ||
+      initialHints.firstparty ||
+      decryptedData.registrationData?.applicantName ||
+      'N/A';
+
+    if (consentProof) {
+      consentProof.orderId = initialOrderId;
+      if (!consentProof.documentId) consentProof.documentId = initialOrderId;
+      if (!consentProof.customerName || consentProof.customerName === 'Client') {
+        consentProof.customerName = initialClientName;
+      }
+      if (consentProof.rawProof) {
+        consentProof.rawProof.documentId = consentProof.documentId;
+        consentProof.rawProof.customerName = consentProof.customerName;
       }
     }
 
-    // Step 1 Requirement: Log full received & decrypted payload immediately (sanitized order)
+    // Prepare attachment upload tasks to execute concurrently with Gemini & Second Supabase
+    const rawPhoto = decryptedData.photo || decryptedData.applicantPhoto || initialParty1.photo || decryptedData.photoUrl;
+    const attachmentItems = [];
+    let fileIdx = 0;
+    for (const list of [
+      decryptedData.attachments,
+      decryptedData.files,
+      decryptedData.documents,
+      decryptedData.uploadedFiles,
+      decryptedData.mediaUrls
+    ]) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (!item) continue;
+        const rawSrc = typeof item === 'string'
+          ? item
+          : (item.url || item.data || item.base64 || item.content || item.fileData || '');
+        if (!rawSrc || typeof rawSrc !== 'string') continue;
+        const fileName = (typeof item === 'object' && (item.name || item.fileName || item.filename)) || `attachment_${++fileIdx}`;
+        const mimeType = (typeof item === 'object' && (item.type || item.mimeType)) ||
+          (rawSrc.startsWith('data:application/pdf') || /\.pdf(\?|$)/i.test(fileName) ? 'application/pdf' : 'image/png');
+        attachmentItems.push({ rawSrc, fileName, mimeType, idx: fileIdx });
+      }
+    }
+
+    // Run Gemini AI formatting (3.5s fast webhook cap), Second Supabase consent proof insert, and Media uploads IN PARALLEL
+    const [aiSettled, proofSettled, photoSettled, filesSettled] = await Promise.allSettled([
+      process.env.GEMINI_API_KEY?.trim()
+        ? structureLegalDraftWithGemini(decryptedData, { timeoutMs: 3500, singleAttempt: true })
+        : Promise.resolve({ aiFormatted: false, orderData: decryptedData }),
+      consentProof
+        ? saveConsentProofToSecondSupabase(consentProof)
+        : Promise.resolve({ saved: false, error: null }),
+      rawPhoto
+        ? uploadMedia(rawPhoto, `ctc_photo_${initialOrderId}`)
+        : Promise.resolve(null),
+      Promise.all(
+        attachmentItems.map(async (att) => {
+          const uploadedUrl = (await uploadMedia(att.rawSrc, `ctc_file_${initialOrderId}_${att.idx}`)) ||
+            (att.rawSrc.startsWith('http') ? att.rawSrc : null);
+          return { ...att, uploadedUrl };
+        })
+      )
+    ]);
+
+    let aiFormatted = false;
+    if (aiSettled.status === 'fulfilled' && aiSettled.value?.aiFormatted) {
+      decryptedData = aiSettled.value.orderData;
+      aiFormatted = true;
+    } else if (aiSettled.status === 'rejected') {
+      console.warn('Gemini legal format enrichment skipped:', aiSettled.reason?.message || aiSettled.reason);
+    }
+
+    const consentProofSaveRes = proofSettled.status === 'fulfilled'
+      ? (proofSettled.value || { saved: false, error: null })
+      : { saved: false, error: { message: proofSettled.reason?.message || 'Consent proof insert failed' } };
+    if (consentProof) {
+      const { cleanUrl: proofUrl, key: proofKey } = resolveProofSupabaseCredentials();
+      if (proofUrl && proofKey && !consentProofSaveRes.saved) {
+        console.error('PROOF SUPABASE INSERT ERROR:', consentProofSaveRes.error);
+      }
+    }
+
+    // Log full received & decrypted payload immediately (sanitized order)
     console.log('--- RECEIVED & DECRYPTED PAYLOAD (ORDER SANITIZED) ---', decryptedData);
 
     // 3. Extract & Normalize Fields (including documentSections Main Document + structuredBlocks hints)
@@ -465,10 +550,8 @@ export default async function handler(req, res) {
       decryptedData.id ||
       decryptedData.docketId ||
       blockHints.orderid ||
-      consentProof?.documentId ||
-      consentProof?.draftReferenceId ||
-      ''
-    ).toString().trim() || `CTC-2026-${Math.floor(2020 + Math.random() * 8000)}`;
+      initialOrderId
+    ).toString().trim();
 
     const docketId = decryptedData.docketId || decryptedData.docket_id || decryptedData.id || orderId;
     const party1 = decryptedData.legalData?.party1 || decryptedData.party1 || {};
@@ -484,7 +567,7 @@ export default async function handler(req, res) {
       blockHints.customername ||
       blockHints.firstparty ||
       decryptedData.registrationData?.applicantName ||
-      'N/A';
+      initialClientName;
     const formName =
       decryptedData.formName ||
       decryptedData.documentTitle ||
@@ -511,54 +594,30 @@ export default async function handler(req, res) {
     const duty = Number(decryptedData.stampDutyValue ?? decryptedData.stampDutyAmount ?? decryptedData.legalData?.stampDutyAmount ?? blockHints.stampdutyvalue ?? blockHints.stampdutyamount ?? 500) || 0;
     const category = decryptedData.category || (decryptedData.registrationData && !decryptedData.legalData ? 'registration' : 'legal');
 
-    // 4. Media / File / PDF Uploads
-    let photoUrl = null;
-    const rawPhoto = decryptedData.photo || decryptedData.applicantPhoto || party1.photo || decryptedData.photoUrl;
-    if (rawPhoto) {
-      photoUrl = await uploadMedia(rawPhoto, `ctc_photo_${orderId}`) || (typeof rawPhoto === 'string' && rawPhoto.startsWith('http') ? rawPhoto : null);
-    }
+    // Collect resolved Media / File / PDF Uploads
+    const photoUrl = (photoSettled.status === 'fulfilled' ? photoSettled.value : null) ||
+      (typeof rawPhoto === 'string' && rawPhoto.startsWith('http') ? rawPhoto : null);
 
     const mediaUrls = [];
     const uploadedFiles = [];
     if (photoUrl) mediaUrls.push(photoUrl);
 
-    const candidateAttachmentLists = [
-      decryptedData.attachments,
-      decryptedData.files,
-      decryptedData.documents,
-      decryptedData.uploadedFiles,
-      decryptedData.mediaUrls
-    ];
-    let fileIdx = 0;
-    for (const list of candidateAttachmentLists) {
-      if (!Array.isArray(list)) continue;
-      for (const item of list) {
-        if (!item) continue;
-        const rawSrc = typeof item === 'string'
-          ? item
-          : (item.url || item.data || item.base64 || item.content || item.fileData || '');
-        if (!rawSrc || typeof rawSrc !== 'string') continue;
-
-        const fileName = (typeof item === 'object' && (item.name || item.fileName || item.filename)) || `attachment_${++fileIdx}`;
-        const mimeType = (typeof item === 'object' && (item.type || item.mimeType)) ||
-          (rawSrc.startsWith('data:application/pdf') || /\.pdf(\?|$)/i.test(fileName) ? 'application/pdf' : 'image/png');
-        const uploadedUrl = await uploadMedia(rawSrc, `ctc_file_${orderId}_${fileIdx}`) ||
-          (rawSrc.startsWith('http') ? rawSrc : null);
-
-        if (uploadedUrl) {
-          if (!mediaUrls.includes(uploadedUrl)) mediaUrls.push(uploadedUrl);
+    if (filesSettled.status === 'fulfilled' && Array.isArray(filesSettled.value)) {
+      for (const att of filesSettled.value) {
+        if (att.uploadedUrl) {
+          if (!mediaUrls.includes(att.uploadedUrl)) mediaUrls.push(att.uploadedUrl);
           uploadedFiles.push({
-            name: fileName,
-            type: mimeType,
-            url: uploadedUrl,
-            category: mimeType.includes('pdf') ? 'pdf' : 'image'
+            name: att.fileName,
+            type: att.mimeType,
+            url: att.uploadedUrl,
+            category: att.mimeType.includes('pdf') ? 'pdf' : 'image'
           });
-        } else if (rawSrc.startsWith('data:')) {
+        } else if (att.rawSrc.startsWith('data:')) {
           uploadedFiles.push({
-            name: fileName,
-            type: mimeType,
-            url: rawSrc,
-            category: mimeType.includes('pdf') ? 'pdf' : 'image'
+            name: att.fileName,
+            type: att.mimeType,
+            url: att.rawSrc,
+            category: att.mimeType.includes('pdf') ? 'pdf' : 'image'
           });
         }
       }
@@ -655,51 +714,16 @@ export default async function handler(req, res) {
       source: fullFieldMap.source
     };
 
-    // 5. Store Extracted Consent Proof in SECOND Supabase DB first/independently (Append-Only)
-    let consentProofSaveRes = { saved: false, error: null };
-    if (consentProof) {
-      consentProof.orderId = orderId;
-      if (!consentProof.documentId) consentProof.documentId = orderId;
-      if (!consentProof.customerName || consentProof.customerName === 'Client') {
-        consentProof.customerName = clientName;
-      }
-      if (consentProof.rawProof) {
-        consentProof.rawProof.documentId = consentProof.documentId;
-        consentProof.rawProof.customerName = consentProof.customerName;
-      }
-      consentProofSaveRes = await saveConsentProofToSecondSupabase(consentProof);
-      const { cleanUrl: proofUrl, key: proofKey } = resolveProofSupabaseCredentials();
-      if (proofUrl && proofKey && !consentProofSaveRes.saved) {
-        console.error('PROOF SUPABASE INSERT ERROR:', consentProofSaveRes.error);
-      }
-    }
-
-    // 5b. Save Main Document Order in Primary Supabase cleanly (with DNS/ENOTFOUND fallback — never crashes with 500)
-    const dbResult = await insertIntoPrimarySupabaseOrders(fullFieldMap, fallbackFlexibleMap);
-    const supabaseSaved = Boolean(dbResult.ok);
-    let supabaseError = null;
-
-    if (!dbResult.ok) {
-      supabaseError = dbResult.error || { message: 'Supabase insert failed' };
-      if (dbResult.networkError || !dbResult.configured) {
-        console.warn('[Supabase] Primary DB unreachable or unconfigured; returning graceful response:', supabaseError);
-      } else {
-        console.error('[Supabase] Primary DB insert returned error; returning graceful response:', supabaseError);
-      }
-    } else {
-      console.log('[Supabase] Order saved successfully:', orderId);
-    }
-
-    // 6. Instant Telegram Notification with try-catch & timeout
+    // 5. Run Primary Supabase save & Instant Telegram Notification IN PARALLEL with strict timeouts
     const botToken = process.env.TELEGRAM_BOT_TOKEN;
     const tgChatId = process.env.TELEGRAM_CHAT_ID;
-    let telegramStatus = 'Skipped (Not Configured)';
 
-    if (botToken && tgChatId) {
+    const sendTelegramPromise = (async () => {
+      if (!botToken || !tgChatId) return 'Skipped (Not Configured)';
       try {
-        const msg = `🔔 *नया ऑर्डर आ चुका है!*\n\n• *ऑर्डर आईडी:* \`${orderId}\`\n• *ग्राहक का नाम:* *${clientName}*\n• *सेवा / फॉर्म:* ${formName}\n• *मोबाइल नंबर:* ${clientPhone}\n• *राज्य:* ${state}\n• *स्टाम्प ड्यूटी:* ₹${duty}/-\n• *स्रोत:* वेबसाइट A\n\n_${supabaseSaved ? '✓ सारा डेटा Supabase डेटाबेस में सेव हो चुका है' : '⚠️ ऑर्डर प्राप्त हुआ (Primary DB अस्थायी रूप से अनुपलब्ध है)'}_`;
+        const msg = `🔔 *नया ऑर्डर आ चुका है!*\n\n• *ऑर्डर आईडी:* \`${orderId}\`\n• *ग्राहक का नाम:* *${clientName}*\n• *सेवा / फॉर्म:* ${formName}\n• *मोबाइल नंबर:* ${clientPhone}\n• *राज्य:* ${state}\n• *स्टाम्प ड्यूटी:* ₹${duty}/-\n• *स्रोत:* वेबसाइट A\n\n_✓ सारा डेटा प्रोसेस कर दिया गया है_`;
         const tgCtrl = new AbortController();
-        const tgTimer = setTimeout(() => tgCtrl.abort(), 7000);
+        const tgTimer = setTimeout(() => tgCtrl.abort(), 2500);
         const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -713,14 +737,37 @@ export default async function handler(req, res) {
         if (!tgRes.ok) {
           const tgErrText = await tgRes.text();
           console.error('TELEGRAM NOTIFICATION ERROR (API Response):', tgErrText);
-          telegramStatus = 'Error';
-        } else {
-          telegramStatus = 'Delivered';
+          return 'Error';
         }
+        return 'Delivered';
       } catch (tgErr) {
         console.error('TELEGRAM NOTIFICATION ERROR:', tgErr);
-        telegramStatus = 'Error';
+        return 'Error';
       }
+    })();
+
+    const [primaryDbSettled, tgSettled] = await Promise.allSettled([
+      insertIntoPrimarySupabaseOrders(fullFieldMap, fallbackFlexibleMap),
+      sendTelegramPromise
+    ]);
+
+    const dbResult = primaryDbSettled.status === 'fulfilled'
+      ? primaryDbSettled.value
+      : { ok: false, networkError: true, error: { message: primaryDbSettled.reason?.message || 'Supabase insert error' } };
+    const telegramStatus = tgSettled.status === 'fulfilled' ? tgSettled.value : 'Error';
+
+    const supabaseSaved = Boolean(dbResult.ok);
+    let supabaseError = null;
+
+    if (!dbResult.ok) {
+      supabaseError = dbResult.error || { message: 'Supabase insert failed' };
+      if (dbResult.networkError || !dbResult.configured) {
+        console.warn('[Supabase] Primary DB unreachable or unconfigured; returning graceful response:', supabaseError);
+      } else {
+        console.error('[Supabase] Primary DB insert returned error; returning graceful response:', supabaseError);
+      }
+    } else {
+      console.log('[Supabase] Order saved successfully:', orderId);
     }
 
     return res.status(200).json({

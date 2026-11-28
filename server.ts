@@ -27,7 +27,8 @@ import {
   fetchConsentProofsFromSecondSupabase,
   filterConsentProofs,
   generateConsentProofPdf,
-  resolveProofSupabaseCredentials
+  resolveProofSupabaseCredentials,
+  deleteProofsFromSecondSupabase
 } from './src/server/consentProofService.ts';
 import { structureLegalDraftWithGemini } from './src/server/aiLegalDraftService.ts';
 
@@ -418,14 +419,31 @@ function formatSupabaseNetworkError(err: any) {
   return { message, code: code || undefined, hostname: hostname || undefined, isNetworkError };
 }
 
-async function safeSupabaseFetch(url: string, options: RequestInit = {}, timeoutMs = 9000): Promise<{ ok: true; response: globalThis.Response } | { ok: false; network: ReturnType<typeof formatSupabaseNetworkError> }> {
+const PRIMARY_DEAD_HOST_CACHE = new Map<string, { until: number; network: any }>();
+const PRIMARY_DEAD_HOST_TTL_MS = 60_000;
+
+async function safeSupabaseFetch(url: string, options: RequestInit = {}, timeoutMs = 3200): Promise<{ ok: true; response: globalThis.Response } | { ok: false; network: ReturnType<typeof formatSupabaseNetworkError> }> {
+  let origin = '';
+  try {
+    origin = new URL(url).origin;
+    const cached = PRIMARY_DEAD_HOST_CACHE.get(origin);
+    if (cached && Date.now() <= cached.until) {
+      return { ok: false, network: cached.network };
+    }
+    if (cached) PRIMARY_DEAD_HOST_CACHE.delete(origin);
+  } catch {}
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, { ...options, signal: controller.signal });
     return { ok: true, response };
   } catch (err: any) {
-    return { ok: false, network: formatSupabaseNetworkError(err) };
+    const network = formatSupabaseNetworkError(err);
+    if (origin && /ENOTFOUND|EAI_AGAIN|ECONNREFUSED/i.test(`${network.code || ''} ${network.message || ''}`)) {
+      PRIMARY_DEAD_HOST_CACHE.set(origin, { until: Date.now() + PRIMARY_DEAD_HOST_TTL_MS, network });
+    }
+    return { ok: false, network };
   } finally {
     clearTimeout(timer);
   }
@@ -887,7 +905,7 @@ async function getOrdersTableColumns(resolvedSupabase: string, supabaseKey: stri
       Authorization: `Bearer ${supabaseKey}`,
       Accept: 'application/openapi+json'
     }
-  });
+  }, 2200);
   if (!fetchWrap.ok) {
     return { columns: null, networkError: fetchWrap.network };
   }
@@ -992,8 +1010,12 @@ async function saveOrderToSupabase(orderRecord: any): Promise<{ saved: boolean; 
       conflictTarget = 'id';
     }
 
+    const loopDeadline = Date.now() + 4500;
     let hostNetworkFailed = false;
-    for (let attempt = 0; attempt < 20; attempt++) {
+    for (let attempt = 0; attempt < 15; attempt++) {
+      if (Date.now() > loopDeadline) {
+        return { saved: false, networkError: true, error: { message: 'Supabase insert deadline exceeded (4.5s)' } };
+      }
       const endpoint = conflictTarget
         ? `${cleanUrl}/rest/v1/orders?on_conflict=${encodeURIComponent(conflictTarget)}`
         : `${cleanUrl}/rest/v1/orders`;
@@ -1054,6 +1076,109 @@ async function saveOrderToSupabase(orderRecord: any): Promise<{ saved: boolean; 
   }
 
   return lastFailure || { saved: false, networkError: true, error: { message: 'Primary Supabase unreachable across all candidates' } };
+}
+
+async function deleteOrdersFromPrimarySupabaseServer(params: {
+  mode: 'all' | 'selected';
+  ids?: string[];
+}): Promise<{ ok: boolean; configured: boolean; deletedCount: number; error?: any }> {
+  const candidates = resolvePrimarySupabaseCandidates();
+  if (candidates.length === 0) {
+    return { ok: false, configured: false, deletedCount: 0, error: { message: 'Primary Supabase credentials not configured.' } };
+  }
+
+  let lastFailure: any = null;
+  for (const { cleanUrl, key } of candidates) {
+    if (params.mode === 'all') {
+      let deletedCount = 0;
+      let succeeded = false;
+      for (const filter of ['id=not.is.null', 'created_at=not.is.null']) {
+        const resWrap = await safeSupabaseFetch(
+          `${cleanUrl}/rest/v1/orders?${filter}`,
+          {
+            method: 'DELETE',
+            headers: {
+              apikey: key,
+              Authorization: `Bearer ${key}`,
+              Prefer: 'return=representation'
+            }
+          },
+          5000
+        );
+        if (!resWrap.ok) {
+          lastFailure = { ok: false, configured: true, networkError: true, deletedCount: 0, error: resWrap.network };
+          break;
+        }
+        if (resWrap.response.ok) {
+          const rows = await resWrap.response.json().catch(() => []);
+          deletedCount = Array.isArray(rows) ? rows.length : 0;
+          succeeded = true;
+          break;
+        }
+        const errText = await resWrap.response.text().catch(() => '');
+        let parsedErr: any;
+        try { parsedErr = JSON.parse(errText); } catch { parsedErr = { message: errText, status: resWrap.response.status }; }
+        lastFailure = { ok: false, configured: true, deletedCount: 0, error: parsedErr };
+        if (parsedErr?.code === '42501' || resWrap.response.status === 401 || resWrap.response.status === 403) break;
+      }
+      if (succeeded) return { ok: true, configured: true, deletedCount };
+      if (lastFailure?.networkError) continue;
+      return lastFailure;
+    }
+
+    if (params.mode === 'selected') {
+      const cleaned = Array.from(
+        new Set(
+          (params.ids || [])
+            .map((v) => String(v || '').trim())
+            .filter((s) => s.length > 0 && s.length <= 160)
+            .map((s) => `"${s.replace(/["\\]/g, '')}"`)
+        )
+      ).slice(0, 200);
+      if (cleaned.length === 0) return { ok: false, configured: true, deletedCount: 0, error: { message: 'No valid record IDs provided.' } };
+      const inList = `(${cleaned.join(',')})`;
+      let totalDeleted = 0;
+      let anyOk = false;
+      let netErr = false;
+      for (const col of ['id', 'docket_id', 'reference_code']) {
+        const resWrap = await safeSupabaseFetch(
+          `${cleanUrl}/rest/v1/orders?${col}=in.${encodeURIComponent(inList)}`,
+          {
+            method: 'DELETE',
+            headers: {
+              apikey: key,
+              Authorization: `Bearer ${key}`,
+              Prefer: 'return=representation'
+            }
+          },
+          5000
+        );
+        if (!resWrap.ok) {
+          netErr = true;
+          lastFailure = { ok: false, configured: true, networkError: true, deletedCount: 0, error: resWrap.network };
+          break;
+        }
+        if (resWrap.response.ok) {
+          anyOk = true;
+          const rows = await resWrap.response.json().catch(() => []);
+          if (Array.isArray(rows)) totalDeleted += rows.length;
+        } else {
+          const errText = await resWrap.response.text().catch(() => '');
+          let parsedErr: any;
+          try { parsedErr = JSON.parse(errText); } catch { parsedErr = { message: errText, status: resWrap.response.status }; }
+          lastFailure = { ok: false, configured: true, deletedCount: totalDeleted, error: parsedErr };
+          if (parsedErr?.code === '42501' || resWrap.response.status === 401 || resWrap.response.status === 403) {
+            return lastFailure;
+          }
+        }
+      }
+      if (netErr) continue;
+      if (anyOk) return { ok: true, configured: true, deletedCount: totalDeleted };
+      return lastFailure || { ok: false, configured: true, deletedCount: 0, error: { message: 'Failed to delete selected orders.' } };
+    }
+  }
+
+  return lastFailure || { ok: false, configured: true, deletedCount: 0, error: { message: 'Primary Supabase delete failed.' } };
 }
 
 function extractMainDocumentBlockHints(data: any): Record<string, any> {
@@ -1164,18 +1289,67 @@ async function handleReceiveOrder(req: Request, res: Response) {
     userAgent: String(req.headers['user-agent'] || '')
   });
 
-  // Optionally enrich & structure the legal draft format using Gemini AI when GEMINI_API_KEY is configured
+  const initialHints = extractMainDocumentBlockHints(baseOrderData);
+  const initialParty1 = baseOrderData.legalData?.party1 || baseOrderData.party1 || {};
+  const initialOrderId = (
+    baseOrderData.orderId ||
+    baseOrderData.id ||
+    baseOrderData.order_id ||
+    initialHints.orderid ||
+    consentProof?.documentId ||
+    consentProof?.draftReferenceId ||
+    ''
+  ).toString().trim() || `CTC-2026-${Math.floor(2020 + (systemAuditTrail.length || 0) + (activeOrdersStore.length || 0))}`;
+  const initialClientName =
+    baseOrderData.clientName ||
+    baseOrderData.customerName ||
+    initialParty1.fullName ||
+    initialParty1.name ||
+    initialHints.clientname ||
+    initialHints.customername ||
+    initialHints.firstparty ||
+    baseOrderData.registrationData?.applicantName ||
+    'Client';
+
+  if (consentProof) {
+    consentProof.orderId = initialOrderId;
+    if (!consentProof.documentId) consentProof.documentId = initialOrderId;
+    if (!consentProof.customerName || consentProof.customerName === 'Client') {
+      consentProof.customerName = initialClientName;
+    }
+    if (consentProof.rawProof) {
+      consentProof.rawProof.documentId = consentProof.documentId;
+      consentProof.rawProof.customerName = consentProof.customerName;
+    }
+    consentProofsStore.unshift(consentProof);
+  }
+
+  // Run Gemini AI formatting (3.5s cap), Second Supabase consent proof write, and Media upload IN PARALLEL
+  const [aiSettled, proofSettled, mediaSettled] = await Promise.allSettled([
+    process.env.GEMINI_API_KEY?.trim()
+      ? structureLegalDraftWithGemini(baseOrderData, { timeoutMs: 3500, singleAttempt: true })
+      : Promise.resolve({ aiFormatted: false, orderData: baseOrderData }),
+    consentProof
+      ? saveConsentProofToSecondSupabase(consentProof)
+      : Promise.resolve({ saved: false }),
+    processOrderMedia(baseOrderData, initialOrderId)
+  ]);
+
   let orderData = baseOrderData;
   let aiFormatted = false;
-  if (process.env.GEMINI_API_KEY?.trim()) {
-    try {
-      const aiDraft = await structureLegalDraftWithGemini(baseOrderData);
-      if (aiDraft.aiFormatted) {
-        orderData = aiDraft.orderData;
-        aiFormatted = true;
-      }
-    } catch (aiErr: any) {
-      console.warn('Gemini legal format enrichment skipped:', aiErr?.message || aiErr);
+  if (aiSettled.status === 'fulfilled' && aiSettled.value?.aiFormatted) {
+    orderData = aiSettled.value.orderData;
+    aiFormatted = true;
+  } else if (aiSettled.status === 'rejected') {
+    console.warn('Gemini legal format enrichment skipped:', aiSettled.reason?.message || aiSettled.reason);
+  }
+
+  const consentProofSaveResult: { saved: boolean; error?: any; tableName?: string } =
+    proofSettled.status === 'fulfilled' ? proofSettled.value : { saved: false, error: proofSettled.reason };
+  if (consentProof) {
+    const { cleanUrl: proofUrl, key: proofKey } = resolveProofSupabaseCredentials();
+    if (proofUrl && proofKey && !consentProofSaveResult.saved) {
+      console.error('PROOF SUPABASE INSERT ERROR:', consentProofSaveResult.error);
     }
   }
 
@@ -1188,11 +1362,8 @@ async function handleReceiveOrder(req: Request, res: Response) {
     orderData.id ||
     orderData.order_id ||
     blockHints.orderid ||
-    consentProof?.documentId ||
-    consentProof?.draftReferenceId;
-  const orderId = (incomingOrderId && String(incomingOrderId).trim().length > 0)
-    ? String(incomingOrderId).trim()
-    : `CTC-2026-${Math.floor(2020 + (systemAuditTrail.length || 0) + (activeOrdersStore.length || 0))}`;
+    initialOrderId;
+  const orderId = String(incomingOrderId).trim();
 
   const inferredCategory: 'legal' | 'registration' =
     orderData.category === 'registration' || (orderData.registrationData && !orderData.legalData)
@@ -1267,8 +1438,9 @@ async function handleReceiveOrder(req: Request, res: Response) {
     party2Obj?.email ||
     '';
 
-  // 4. Upload All Photos, PDFs, & File Attachments to Cloudinary / Local Store
-  const mediaResult = await processOrderMedia(orderData, orderId);
+  const mediaResult = mediaSettled.status === 'fulfilled'
+    ? mediaSettled.value
+    : await processOrderMedia(orderData, orderId);
 
   const structuredBlocks =
     orderData.structuredBlocks ||
@@ -1437,36 +1609,7 @@ async function handleReceiveOrder(req: Request, res: Response) {
   }
   broadcastNewOrderSSE(completeOrderRecord);
 
-  // 8b. Store Extracted Consent Proof in SECOND Supabase DB (Append-Only, strictly separate from orders)
-  let consentProofSaveResult: { saved: boolean; error?: any; tableName?: string } = { saved: false };
-  if (consentProof) {
-    consentProof.orderId = orderId;
-    if (!consentProof.documentId) {
-      consentProof.documentId = orderId;
-    }
-    if (!consentProof.customerName || consentProof.customerName === 'Client') {
-      consentProof.customerName = clientName;
-    }
-    if (consentProof.rawProof) {
-      consentProof.rawProof.documentId = consentProof.documentId;
-      consentProof.rawProof.customerName = consentProof.customerName;
-    }
-
-    consentProofsStore.unshift(consentProof);
-    consentProofSaveResult = await saveConsentProofToSecondSupabase(consentProof);
-    const { cleanUrl: proofUrl, key: proofKey } = resolveProofSupabaseCredentials();
-    if (proofUrl && proofKey && !consentProofSaveResult.saved) {
-      console.error('PROOF SUPABASE INSERT ERROR:', consentProofSaveResult.error);
-    }
-  }
-
-  // 8. Save in Primary Supabase Database cleanly (never crash with 500 on ENOTFOUND / unreachable DB)
-  const supabaseResult = await saveOrderToSupabase(completeOrderRecord);
-  if (!supabaseResult.saved && supabaseResult.error) {
-    console.warn('[Supabase] Primary DB save did not succeed; kept in server store & continuing gracefully:', supabaseResult.error);
-  }
-
-  // 9. Dispatch Instant Telegram Alert to Admin (try-catch with console.error)
+  // 8 & 9. Save in Primary Supabase & dispatch Telegram Alert IN PARALLEL
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
   const tgChatId = process.env.TELEGRAM_CHAT_ID || '@Quadtrix_Ops_Alerts';
   const telegramMessage = `🔔 *नया ऑर्डर आ चुका है!*
@@ -1496,8 +1639,11 @@ async function handleReceiveOrder(req: Request, res: Response) {
   };
   notificationsLog.unshift(notificationEntry);
 
-  if (botToken) {
+  const sendTgPromise = (async () => {
+    if (!botToken) return;
     try {
+      const tgCtrl = new AbortController();
+      const tgTimer = setTimeout(() => tgCtrl.abort(), 2500);
       const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1506,8 +1652,9 @@ async function handleReceiveOrder(req: Request, res: Response) {
           text: telegramMessage,
           parse_mode: 'Markdown',
           disable_web_page_preview: false
-        })
-      });
+        }),
+        signal: tgCtrl.signal
+      }).finally(() => clearTimeout(tgTimer));
       if (!tgRes.ok) {
         const tgErrText = await tgRes.text();
         console.error('TELEGRAM NOTIFICATION ERROR (API Response):', tgErrText);
@@ -1517,6 +1664,17 @@ async function handleReceiveOrder(req: Request, res: Response) {
       console.error('TELEGRAM NOTIFICATION ERROR:', tgErr);
       notificationEntry.status = 'Error';
     }
+  })();
+
+  const [supaSettled] = await Promise.allSettled([
+    saveOrderToSupabase(completeOrderRecord),
+    sendTgPromise
+  ]);
+  const supabaseResult = supaSettled.status === 'fulfilled'
+    ? supaSettled.value
+    : { saved: false, error: supaSettled.reason };
+  if (!supabaseResult.saved && supabaseResult.error) {
+    console.warn('[Supabase] Primary DB save did not succeed; kept in server store & continuing gracefully:', supabaseResult.error);
   }
 
   // 10. Record in Audit Trail
@@ -1693,6 +1851,114 @@ app.put('/api/orders/:id', async (req: Request, res: Response) => {
     supabaseSaved: supaRes.saved,
     supabaseError: supaRes.error || null
   });
+});
+
+// Permanent Row Deletion Endpoint (All Data Erase or Selected Data Delete — never drops tables)
+app.post('/api/orders/delete', async (req: Request, res: Response) => {
+  try {
+    const {
+      mode,
+      ids,
+      confirmStep1,
+      confirmStep2,
+      deleteProofsAlso = true
+    } = req.body && typeof req.body === 'object' ? req.body : {};
+
+    if (mode !== 'all' && mode !== 'selected') {
+      return res.status(400).json({ success: false, error: 'Invalid deletion mode. Expected "all" or "selected".' });
+    }
+    if (confirmStep1 !== true || confirmStep2 !== true) {
+      return res.status(400).json({ success: false, error: 'Two-step confirmation is required.' });
+    }
+
+    const sanitizedIds: string[] = Array.isArray(ids)
+      ? Array.from(new Set(ids.map((v: any) => String(v || '').trim()).filter((s) => s.length > 0 && s.length <= 160)))
+      : [];
+
+    if (mode === 'selected' && sanitizedIds.length === 0) {
+      return res.status(400).json({ success: false, error: 'At least one record ID is required for selected deletion.' });
+    }
+
+    // Clear in-memory server stores so /api/orders reflects deletion immediately
+    if (mode === 'all') {
+      activeOrdersStore.length = 0;
+      if (deleteProofsAlso !== false) {
+        consentProofsStore.length = 0;
+      }
+    } else {
+      const idSet = new Set(sanitizedIds);
+      for (let i = activeOrdersStore.length - 1; i >= 0; i--) {
+        const o = activeOrdersStore[i];
+        if (idSet.has(String(o.id)) || idSet.has(String(o.referenceCode || ''))) {
+          activeOrdersStore.splice(i, 1);
+        }
+      }
+      if (deleteProofsAlso !== false) {
+        for (let i = consentProofsStore.length - 1; i >= 0; i--) {
+          const p = consentProofsStore[i];
+          if (
+            idSet.has(String(p.orderId || '')) ||
+            idSet.has(String(p.documentId || '')) ||
+            idSet.has(String(p.draftReferenceId || '')) ||
+            idSet.has(String(p.id || ''))
+          ) {
+            consentProofsStore.splice(i, 1);
+          }
+        }
+      }
+    }
+
+    const [primarySettled, proofSettled] = await Promise.allSettled([
+      deleteOrdersFromPrimarySupabaseServer({ mode, ids: sanitizedIds }),
+      deleteProofsAlso !== false
+        ? deleteProofsFromSecondSupabase({ mode, ids: sanitizedIds })
+        : Promise.resolve({ ok: true, configured: false, deletedCount: 0, tableName: 'consent_proof_logs' })
+    ]);
+
+    const primaryRes: { ok: boolean; configured: boolean; deletedCount: number; error?: any } =
+      primarySettled.status === 'fulfilled'
+        ? primarySettled.value
+        : { ok: false, configured: true, deletedCount: 0, error: { message: primarySettled.reason?.message || 'Primary delete failed' } };
+
+    const proofRes: { ok: boolean; configured: boolean; deletedCount: number; tableName?: string; error?: any } =
+      proofSettled.status === 'fulfilled'
+        ? proofSettled.value
+        : { ok: false, configured: true, deletedCount: 0, error: { message: proofSettled.reason?.message || 'Proof delete failed' } };
+
+    const warnings: string[] = [];
+    if (primaryRes.configured && !primaryRes.ok && primaryRes.error?.message) {
+      warnings.push(`Primary Supabase: ${primaryRes.error.message}`);
+    }
+    if (proofRes.configured && !proofRes.ok && proofRes.error?.message) {
+      warnings.push(`Second Supabase: ${proofRes.error.message}`);
+    }
+
+    systemAuditTrail.unshift({
+      id: `log-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      type: 'supabase_data_deleted',
+      message: mode === 'all'
+        ? `Permanent deletion executed across all Supabase records (orders=${primaryRes.deletedCount}, proofs=${proofRes.deletedCount}). Tables preserved.`
+        : `Permanent deletion executed for ${sanitizedIds.length} selected record(s) (orders=${primaryRes.deletedCount}, proofs=${proofRes.deletedCount}).`,
+      status: 'success'
+    });
+
+    return res.json({
+      success: !primaryRes.configured || Boolean(primaryRes.ok),
+      mode,
+      deletedOrdersCount: primaryRes.deletedCount || 0,
+      deletedProofsCount: proofRes.deletedCount || 0,
+      primaryDeleted: Boolean(primaryRes.ok),
+      primaryConfigured: Boolean(primaryRes.configured),
+      proofDeleted: Boolean(proofRes.ok),
+      proofConfigured: Boolean(proofRes.configured),
+      warnings,
+      primaryError: primaryRes.ok ? null : (primaryRes.error || null),
+      proofError: proofRes.ok ? null : (proofRes.error || null)
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Delete operation failed' });
+  }
 });
 
 // Flexible e-Stamp Paper Overlay & Merging Provision Endpoint

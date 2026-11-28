@@ -591,11 +591,37 @@ function extractProofSupabaseUrl(raw) {
   return cleanUrl.replace(/\/+$/, '');
 }
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = 9000) {
+const DEAD_PROOF_HOST_CACHE = new Map();
+const DEAD_PROOF_HOST_TTL_MS = 60_000;
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 3200) {
+  let origin = '';
+  try {
+    origin = new URL(url).origin;
+    const cached = DEAD_PROOF_HOST_CACHE.get(origin);
+    if (cached && Date.now() <= cached.until) {
+      const err = new Error(cached.message);
+      err.code = cached.code;
+      throw err;
+    }
+  } catch (e) {
+    if (e?.code) throw e;
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    const code = err?.cause?.code || err?.code || '';
+    if (origin && /ENOTFOUND|EAI_AGAIN|ECONNREFUSED/i.test(`${code} ${err?.message || ''}`)) {
+      DEAD_PROOF_HOST_CACHE.set(origin, {
+        until: Date.now() + DEAD_PROOF_HOST_TTL_MS,
+        code,
+        message: err?.message || 'Second Supabase host unreachable'
+      });
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -637,14 +663,18 @@ export function resolveProofSupabaseCredentials() {
 
 async function getProofTableColumns(cleanUrl, key, tableName) {
   try {
-    const res = await fetchWithTimeout(`${cleanUrl}/rest/v1/`, {
-      method: 'GET',
-      headers: {
-        apikey: key,
-        Authorization: `Bearer ${key}`,
-        Accept: 'application/openapi+json'
-      }
-    });
+    const res = await fetchWithTimeout(
+      `${cleanUrl}/rest/v1/`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: key,
+          Authorization: `Bearer ${key}`,
+          Accept: 'application/openapi+json'
+        }
+      },
+      2000
+    );
     if (!res.ok) return null;
     const spec = await res.json();
     const props =
@@ -709,18 +739,26 @@ export async function saveConsentProofToSecondSupabase(proof) {
     rowPayload = { ...fullFieldMap };
   }
 
-  for (let attempt = 0; attempt < 20; attempt++) {
+  const loopDeadline = Date.now() + 4000;
+  for (let attempt = 0; attempt < 15; attempt++) {
+    if (Date.now() > loopDeadline) {
+      return { saved: false, tableName, error: { message: 'Second Supabase insert deadline exceeded (4s)' } };
+    }
     try {
-      const supaRes = await fetchWithTimeout(`${cleanUrl}/rest/v1/${encodeURIComponent(tableName)}`, {
-        method: 'POST',
-        headers: {
-          apikey: key,
-          Authorization: `Bearer ${key}`,
-          'Content-Type': 'application/json',
-          Prefer: 'return=representation'
+      const supaRes = await fetchWithTimeout(
+        `${cleanUrl}/rest/v1/${encodeURIComponent(tableName)}`,
+        {
+          method: 'POST',
+          headers: {
+            apikey: key,
+            Authorization: `Bearer ${key}`,
+            'Content-Type': 'application/json',
+            Prefer: 'return=representation'
+          },
+          body: JSON.stringify(rowPayload)
         },
-        body: JSON.stringify(rowPayload)
-      });
+        3000
+      );
 
       if (supaRes.ok) {
         return { saved: true, tableName };
@@ -730,6 +768,13 @@ export async function saveConsentProofToSecondSupabase(proof) {
       let parsedErr;
       try { parsedErr = JSON.parse(errText); } catch { parsedErr = { message: errText, status: supaRes.status }; }
       const msg = parsedErr?.message || errText;
+
+      if (parsedErr?.code === '42501' || supaRes.status === 401 || supaRes.status === 403) {
+        parsedErr.hint =
+          parsedErr.hint ||
+          `Run in Second Supabase SQL Editor: GRANT USAGE ON SCHEMA public TO service_role, anon; GRANT SELECT, INSERT, DELETE ON public.${tableName} TO service_role;`;
+        return { saved: false, tableName, error: parsedErr };
+      }
 
       const colMatch =
         msg.match(/Could not find the '([^']+)' column/i) ||
@@ -1019,3 +1064,88 @@ export async function generateConsentProofPdf(proof) {
     }
   });
 }
+
+export async function deleteProofsFromSecondSupabase({ mode, ids = [] }) {
+  const { cleanUrl, key, tableName } = resolveProofSupabaseCredentials();
+  if (!cleanUrl || !key) {
+    return { ok: false, configured: false, deletedCount: 0, tableName };
+  }
+
+  try {
+    if (mode === 'all') {
+      for (const filter of ['id=not.is.null', 'created_at=not.is.null']) {
+        const resp = await fetchWithTimeout(
+          `${cleanUrl}/rest/v1/${encodeURIComponent(tableName)}?${filter}`,
+          {
+            method: 'DELETE',
+            headers: {
+              apikey: key,
+              Authorization: `Bearer ${key}`,
+              Prefer: 'return=representation'
+            }
+          },
+          4500
+        );
+        if (resp.ok) {
+          const rows = await resp.json().catch(() => []);
+          return { ok: true, configured: true, tableName, deletedCount: Array.isArray(rows) ? rows.length : 0 };
+        }
+        const errText = await resp.text().catch(() => '');
+        let parsed;
+        try { parsed = JSON.parse(errText); } catch { parsed = { message: errText, status: resp.status }; }
+        if (parsed?.code === '42501' || resp.status === 401 || resp.status === 403) {
+          return { ok: false, configured: true, tableName, deletedCount: 0, error: parsed };
+        }
+      }
+      return { ok: false, configured: true, tableName, deletedCount: 0, error: { message: `Unable to delete all rows from ${tableName}` } };
+    }
+
+    if (mode === 'selected') {
+      const cleaned = Array.from(
+        new Set(
+          (ids || [])
+            .map((v) => String(v || '').trim())
+            .filter((s) => s.length > 0 && s.length <= 160)
+            .map((s) => `"${s.replace(/["\\]/g, '')}"`)
+        )
+      ).slice(0, 200);
+      if (cleaned.length === 0) {
+        return { ok: true, configured: true, tableName, deletedCount: 0 };
+      }
+      const inList = `(${cleaned.join(',')})`;
+      let totalDeleted = 0;
+      let anyOk = false;
+      for (const col of ['order_id', 'document_id', 'draft_reference_id', 'id']) {
+        const resp = await fetchWithTimeout(
+          `${cleanUrl}/rest/v1/${encodeURIComponent(tableName)}?${col}=in.${encodeURIComponent(inList)}`,
+          {
+            method: 'DELETE',
+            headers: {
+              apikey: key,
+              Authorization: `Bearer ${key}`,
+              Prefer: 'return=representation'
+            }
+          },
+          4000
+        );
+        if (resp.ok) {
+          anyOk = true;
+          const rows = await resp.json().catch(() => []);
+          if (Array.isArray(rows)) totalDeleted += rows.length;
+        }
+      }
+      return { ok: anyOk, configured: true, tableName, deletedCount: totalDeleted };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      configured: true,
+      tableName,
+      deletedCount: 0,
+      error: { message: err?.message || 'Second Supabase delete failed' }
+    };
+  }
+
+  return { ok: false, configured: true, tableName, deletedCount: 0 };
+}
+

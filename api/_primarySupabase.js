@@ -13,6 +13,34 @@
  * - Never throws unhandled TypeError: fetch failed / ENOTFOUND errors.
  */
 
+const DEAD_HOST_CACHE = new Map();
+const DEAD_HOST_TTL_MS = 60_000;
+
+export function isHostMarkedDead(cleanUrl) {
+  const entry = DEAD_HOST_CACHE.get(cleanUrl);
+  if (!entry) return null;
+  if (Date.now() > entry.until) {
+    DEAD_HOST_CACHE.delete(cleanUrl);
+    return null;
+  }
+  return entry.network;
+}
+
+export function markHostDeadIfDns(cleanUrl, networkErr) {
+  if (!cleanUrl || !networkErr) return;
+  const sig = `${networkErr.code || ''} ${networkErr.message || ''}`;
+  if (/ENOTFOUND|EAI_AGAIN|ECONNREFUSED/i.test(sig)) {
+    DEAD_HOST_CACHE.set(cleanUrl, {
+      until: Date.now() + DEAD_HOST_TTL_MS,
+      network: networkErr
+    });
+  }
+}
+
+export function clearDeadHostCache() {
+  DEAD_HOST_CACHE.clear();
+}
+
 export function extractSupabaseRestUrl(rawValue) {
   let cleanUrl = String(rawValue || '').trim();
   if (!cleanUrl) return '';
@@ -116,7 +144,16 @@ export function resolvePrimarySupabaseCandidates() {
   };
 }
 
-export async function safeSupabaseFetch(url, options = {}, timeoutMs = 9000) {
+export async function safeSupabaseFetch(url, options = {}, timeoutMs = 3200) {
+  let origin = '';
+  try {
+    origin = new URL(url).origin;
+    const cachedDead = isHostMarkedDead(origin);
+    if (cachedDead) {
+      return { ok: false, network: cachedDead, cached: true };
+    }
+  } catch {}
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -126,21 +163,27 @@ export async function safeSupabaseFetch(url, options = {}, timeoutMs = 9000) {
     });
     return { ok: true, response: resp };
   } catch (err) {
-    return { ok: false, network: formatNetworkError(err) };
+    const network = formatNetworkError(err);
+    if (origin) markHostDeadIfDns(origin, network);
+    return { ok: false, network };
   } finally {
     clearTimeout(timer);
   }
 }
 
 export async function getOrdersTableColumnsSafe(cleanUrl, supabaseKey) {
-  const resWrap = await safeSupabaseFetch(`${cleanUrl}/rest/v1/`, {
-    method: 'GET',
-    headers: {
-      apikey: supabaseKey,
-      Authorization: `Bearer ${supabaseKey}`,
-      Accept: 'application/openapi+json'
-    }
-  });
+  const resWrap = await safeSupabaseFetch(
+    `${cleanUrl}/rest/v1/`,
+    {
+      method: 'GET',
+      headers: {
+        apikey: supabaseKey,
+        Authorization: `Bearer ${supabaseKey}`,
+        Accept: 'application/openapi+json'
+      }
+    },
+    2200
+  );
   if (!resWrap.ok) {
     return { columns: null, networkError: resWrap.network };
   }
@@ -221,8 +264,18 @@ export async function insertIntoPrimarySupabaseOrders(fullFieldMap, fallbackFlex
       if (recordToInsert.id) conflictTarget = 'id';
     }
 
+    const loopDeadline = Date.now() + 4500;
     let hostNetworkFailed = false;
-    for (let attempt = 0; attempt < 20; attempt++) {
+    for (let attempt = 0; attempt < 15; attempt++) {
+      if (Date.now() > loopDeadline) {
+        return {
+          ok: false,
+          configured: true,
+          networkError: true,
+          host: cleanUrl,
+          error: { message: 'Supabase insert deadline exceeded (4.5s)' }
+        };
+      }
       const endpoint = conflictTarget
         ? `${cleanUrl}/rest/v1/orders?on_conflict=${encodeURIComponent(conflictTarget)}`
         : `${cleanUrl}/rest/v1/orders`;
@@ -306,3 +359,145 @@ export async function insertIntoPrimarySupabaseOrders(fullFieldMap, fallbackFlex
     }
   );
 }
+
+function sanitizePostgrestInValues(ids) {
+  const cleaned = [];
+  for (const raw of ids) {
+    const s = String(raw || '').trim();
+    if (!s || s.length > 160) continue;
+    cleaned.push(`"${s.replace(/["\\]/g, '')}"`);
+  }
+  return Array.from(new Set(cleaned)).slice(0, 200);
+}
+
+/**
+ * Permanently deletes stored rows from Primary Supabase `orders` table WITHOUT dropping or modifying the table.
+ * mode: 'all' | 'selected'
+ */
+export async function deleteOrdersFromPrimarySupabase({ mode, ids = [] }) {
+  const { candidates } = resolvePrimarySupabaseCandidates();
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      configured: false,
+      deletedCount: 0,
+      error: { message: 'Primary Supabase credentials not configured.' }
+    };
+  }
+
+  let lastFailure = null;
+
+  for (const { cleanUrl, key } of candidates) {
+    if (mode === 'all') {
+      const filters = ['id=not.is.null', 'created_at=not.is.null'];
+      let deletedCount = 0;
+      let succeeded = false;
+
+      for (const filter of filters) {
+        const resWrap = await safeSupabaseFetch(
+          `${cleanUrl}/rest/v1/orders?${filter}`,
+          {
+            method: 'DELETE',
+            headers: {
+              apikey: key,
+              Authorization: `Bearer ${key}`,
+              Prefer: 'return=representation'
+            }
+          },
+          5000
+        );
+
+        if (!resWrap.ok) {
+          lastFailure = { ok: false, configured: true, networkError: true, host: cleanUrl, error: resWrap.network };
+          break;
+        }
+
+        const resp = resWrap.response;
+        if (resp.ok) {
+          const rows = await resp.json().catch(() => []);
+          deletedCount = Array.isArray(rows) ? rows.length : 0;
+          succeeded = true;
+          break;
+        }
+
+        const errText = await resp.text().catch(() => '');
+        let parsedErr;
+        try { parsedErr = JSON.parse(errText); } catch { parsedErr = { message: errText, status: resp.status }; }
+        lastFailure = { ok: false, configured: true, networkError: false, host: cleanUrl, error: parsedErr };
+        if (parsedErr?.code === '42501' || resp.status === 401 || resp.status === 403) {
+          break;
+        }
+      }
+
+      if (succeeded) {
+        return { ok: true, configured: true, host: cleanUrl, deletedCount };
+      }
+      if (lastFailure?.networkError) continue;
+      return lastFailure;
+    }
+
+    if (mode === 'selected') {
+      const quoted = sanitizePostgrestInValues(ids);
+      if (quoted.length === 0) {
+        return { ok: false, configured: true, deletedCount: 0, error: { message: 'No valid record IDs provided for deletion.' } };
+      }
+      const inList = `(${quoted.join(',')})`;
+      const columnsToTry = ['id', 'docket_id', 'reference_code'];
+      let totalDeleted = 0;
+      let anySucceeded = false;
+      let hostNetworkFailed = false;
+
+      for (const col of columnsToTry) {
+        const resWrap = await safeSupabaseFetch(
+          `${cleanUrl}/rest/v1/orders?${col}=in.${encodeURIComponent(inList)}`,
+          {
+            method: 'DELETE',
+            headers: {
+              apikey: key,
+              Authorization: `Bearer ${key}`,
+              Prefer: 'return=representation'
+            }
+          },
+          5000
+        );
+
+        if (!resWrap.ok) {
+          hostNetworkFailed = true;
+          lastFailure = { ok: false, configured: true, networkError: true, host: cleanUrl, error: resWrap.network };
+          break;
+        }
+
+        const resp = resWrap.response;
+        if (resp.ok) {
+          anySucceeded = true;
+          const rows = await resp.json().catch(() => []);
+          if (Array.isArray(rows)) totalDeleted += rows.length;
+        } else {
+          const errText = await resp.text().catch(() => '');
+          let parsedErr;
+          try { parsedErr = JSON.parse(errText); } catch { parsedErr = { message: errText, status: resp.status }; }
+          lastFailure = { ok: false, configured: true, networkError: false, host: cleanUrl, error: parsedErr };
+          if (parsedErr?.code === '42501' || resp.status === 401 || resp.status === 403) {
+            return lastFailure;
+          }
+        }
+      }
+
+      if (hostNetworkFailed) continue;
+      if (anySucceeded) {
+        return { ok: true, configured: true, host: cleanUrl, deletedCount: totalDeleted };
+      }
+      return lastFailure || { ok: false, configured: true, deletedCount: 0, error: { message: 'Failed to delete selected orders.' } };
+    }
+  }
+
+  return (
+    lastFailure || {
+      ok: false,
+      configured: true,
+      deletedCount: 0,
+      error: { message: 'Primary Supabase delete failed across all configured hosts.' }
+    }
+  );
+}
+

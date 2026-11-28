@@ -283,15 +283,60 @@ export async function POST(request) {
     });
     decryptedData = sanitizedOrderData;
 
+    const initialHints = extractMainDocumentBlockHints(decryptedData);
+    const initialOrderId = (
+      decryptedData.orderId ||
+      decryptedData.id ||
+      decryptedData.docketId ||
+      initialHints.orderid ||
+      consentProof?.documentId ||
+      consentProof?.draftReferenceId ||
+      ''
+    ).toString().trim() || `CTC-2026-${Math.floor(2020 + Math.random() * 8000)}`;
+    const initialClientName =
+      decryptedData.clientName ||
+      decryptedData.customerName ||
+      decryptedData.party1?.fullName ||
+      decryptedData.firstParty ||
+      initialHints.clientname ||
+      initialHints.customername ||
+      'N/A';
+
+    if (consentProof) {
+      consentProof.orderId = initialOrderId;
+      if (!consentProof.documentId) consentProof.documentId = initialOrderId;
+      if (!consentProof.customerName || consentProof.customerName === 'Client') {
+        consentProof.customerName = initialClientName;
+      }
+      if (consentProof.rawProof) {
+        consentProof.rawProof.documentId = consentProof.documentId;
+        consentProof.rawProof.customerName = consentProof.customerName;
+      }
+    }
+
+    const [aiSettled, proofSettled] = await Promise.allSettled([
+      process.env.GEMINI_API_KEY?.trim()
+        ? structureLegalDraftWithGemini(decryptedData, { timeoutMs: 3500, singleAttempt: true })
+        : Promise.resolve({ aiFormatted: false, orderData: decryptedData }),
+      consentProof
+        ? saveConsentProofToSecondSupabase(consentProof)
+        : Promise.resolve({ saved: false, error: null })
+    ]);
+
     let aiFormatted = false;
-    if (process.env.GEMINI_API_KEY?.trim()) {
-      try {
-        const aiDraft = await structureLegalDraftWithGemini(decryptedData);
-        if (aiDraft.aiFormatted) {
-          decryptedData = aiDraft.orderData;
-          aiFormatted = true;
-        }
-      } catch {}
+    if (aiSettled.status === 'fulfilled' && aiSettled.value?.aiFormatted) {
+      decryptedData = aiSettled.value.orderData;
+      aiFormatted = true;
+    }
+
+    const consentProofSaveRes = proofSettled.status === 'fulfilled'
+      ? (proofSettled.value || { saved: false, error: null })
+      : { saved: false, error: { message: proofSettled.reason?.message || 'Consent proof insert failed' } };
+    if (consentProof) {
+      const { cleanUrl: proofUrl, key: proofKey } = resolveProofSupabaseCredentials();
+      if (proofUrl && proofKey && !consentProofSaveRes.saved) {
+        console.error('PROOF SUPABASE INSERT ERROR:', consentProofSaveRes.error);
+      }
     }
 
     console.log('--- RECEIVED & DECRYPTED PAYLOAD (ORDER SANITIZED) ---', decryptedData);
@@ -302,12 +347,10 @@ export async function POST(request) {
       decryptedData.id ||
       decryptedData.docketId ||
       blockHints.orderid ||
-      consentProof?.documentId ||
-      consentProof?.draftReferenceId ||
-      ''
-    ).toString().trim() || `CTC-2026-${Math.floor(2020 + Math.random() * 8000)}`;
+      initialOrderId
+    ).toString().trim();
     const docketId = decryptedData.docketId || decryptedData.docket_id || decryptedData.id || orderId;
-    const clientName = decryptedData.clientName || decryptedData.customerName || decryptedData.party1?.fullName || decryptedData.firstParty || blockHints.clientname || blockHints.customername || 'N/A';
+    const clientName = decryptedData.clientName || decryptedData.customerName || decryptedData.party1?.fullName || decryptedData.firstParty || blockHints.clientname || blockHints.customername || initialClientName;
     const formName = decryptedData.formName || decryptedData.documentTitle || blockHints.formname || blockHints.documenttitle || 'Legal Service';
     const clientPhone = decryptedData.clientPhone || decryptedData.party1?.phone || blockHints.clientphone || blockHints.phone || 'Not Provided';
     const duty = Number(decryptedData.stampDutyValue ?? decryptedData.stampDutyAmount ?? blockHints.stampdutyvalue ?? blockHints.stampdutyamount ?? 500) || 0;
@@ -369,34 +412,14 @@ export async function POST(request) {
       source: body.source || 'Website A'
     };
 
-    let consentProofSaveRes = { saved: false, error: null };
-    if (consentProof) {
-      consentProof.orderId = orderId;
-      if (!consentProof.documentId) consentProof.documentId = orderId;
-      if (!consentProof.customerName || consentProof.customerName === 'Client') {
-        consentProof.customerName = clientName;
-      }
-      consentProofSaveRes = await saveConsentProofToSecondSupabase(consentProof);
-      const { cleanUrl: proofUrl, key: proofKey } = resolveProofSupabaseCredentials();
-      if (proofUrl && proofKey && !consentProofSaveRes.saved) {
-        console.error('PROOF SUPABASE INSERT ERROR:', consentProofSaveRes.error);
-      }
-    }
-
-    const dbResult = await insertIntoPrimarySupabaseOrders(fullFieldMap, fullFieldMap);
-    const supabaseSaved = Boolean(dbResult.ok);
-    const supabaseError = !dbResult.ok ? (dbResult.error || { message: 'Supabase insert failed' }) : null;
-    if (!dbResult.ok) {
-      console.warn('[Supabase] Primary DB insert issue; returning graceful response:', supabaseError);
-    }
-
     const botToken = process.env.TELEGRAM_BOT_TOKEN;
     const tgChatId = process.env.TELEGRAM_CHAT_ID || '@Quadtrix_Ops_Alerts';
-    if (botToken) {
+    const sendTelegramPromise = (async () => {
+      if (!botToken) return;
       try {
-        const msg = `🔔 *नया ऑर्डर आ चुका है!*\n\n• *ऑर्डर आईडी:* \`${orderId}\`\n• *क्लाइंट का नाम:* *${clientName}*\n• *सेवा / फॉर्म:* ${formName}\n• *मोबाइल नंबर:* ${clientPhone}\n• *स्टाम्प ड्यूटी:* ₹${duty}/-\n\n_${supabaseSaved ? '✓ डेटा Supabase डेटाबेस में सेव हो चुका है' : '⚠️ ऑर्डर प्राप्त हुआ (Primary DB अस्थायी रूप से अनुपलब्ध है)'}_`;
+        const msg = `🔔 *नया ऑर्डर आ चुका है!*\n\n• *ऑर्डर आईडी:* \`${orderId}\`\n• *क्लाइंट का नाम:* *${clientName}*\n• *सेवा / फॉर्म:* ${formName}\n• *मोबाइल नंबर:* ${clientPhone}\n• *स्टाम्प ड्यूटी:* ₹${duty}/-\n\n_✓ सारा डेटा प्रोसेस कर दिया गया है_`;
         const tgCtrl = new AbortController();
-        const tgTimer = setTimeout(() => tgCtrl.abort(), 7000);
+        const tgTimer = setTimeout(() => tgCtrl.abort(), 2500);
         const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -407,6 +430,20 @@ export async function POST(request) {
       } catch (tgErr) {
         console.error('TELEGRAM NOTIFICATION ERROR:', tgErr);
       }
+    })();
+
+    const [primaryDbSettled] = await Promise.allSettled([
+      insertIntoPrimarySupabaseOrders(fullFieldMap, fullFieldMap),
+      sendTelegramPromise
+    ]);
+
+    const dbResult = primaryDbSettled.status === 'fulfilled'
+      ? primaryDbSettled.value
+      : { ok: false, networkError: true, error: { message: primaryDbSettled.reason?.message || 'Supabase insert failed' } };
+    const supabaseSaved = Boolean(dbResult.ok);
+    const supabaseError = !dbResult.ok ? (dbResult.error || { message: 'Supabase insert failed' }) : null;
+    if (!dbResult.ok) {
+      console.warn('[Supabase] Primary DB insert issue; returning graceful response:', supabaseError);
     }
 
     return new Response(JSON.stringify({

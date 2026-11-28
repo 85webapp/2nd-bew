@@ -36,7 +36,8 @@ import {
   Database, 
   Sparkles,
   Inbox,
-  FileCheck2
+  FileCheck2,
+  Trash2
 } from 'lucide-react';
 
 interface SettingsModalProps {
@@ -44,13 +45,15 @@ interface SettingsModalProps {
   onClose: () => void;
   orders?: Order[];
   onClearAllOrders?: () => void;
+  onOpenDeletePage?: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   onClose,
   orders = [],
-  onClearAllOrders
+  onClearAllOrders,
+  onOpenDeletePage
 }) => {
   // Active tab in Settings: Final Documents & System vs Consent Proof
   const [activeSettingsTab, setActiveSettingsTab] = useState<'documents' | 'proof'>('documents');
@@ -134,6 +137,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <FileCheck2 className="w-3.5 h-3.5" />
               <span>Proof</span>
             </button>
+            {onOpenDeletePage && (
+              <button
+                onClick={() => {
+                  onClose();
+                  onOpenDeletePage();
+                }}
+                className="pb-2.5 px-1 text-xs font-bold border-b-2 border-transparent text-red-600 hover:text-red-700 hover:border-red-500 transition-colors flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete</span>
+              </button>
+            )}
           </div>
         )}
 
