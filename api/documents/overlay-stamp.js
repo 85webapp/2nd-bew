@@ -8,6 +8,7 @@
  */
 
 import crypto from 'crypto';
+import { resolvePrimarySupabaseCandidates, safeSupabaseFetch } from '../_primarySupabase.js';
 
 function getCloudinaryCredentials() {
   const cloudName = process.env.CLOUDINARY_CLOUD_NAME?.trim();
@@ -24,18 +25,6 @@ function getCloudinaryCredentials() {
     }
   }
   return null;
-}
-
-function resolveSupabaseCredentials() {
-  const rawUrl = process.env.SUPABASE_URL || process.env.SUPABASE_CONNECTION_STRING || '';
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || '';
-  let cleanUrl = rawUrl.trim();
-  if (cleanUrl && cleanUrl.includes('supabase.co') && !cleanUrl.startsWith('http')) {
-    const match = cleanUrl.match(/db\.([a-z0-9-]+)\.supabase\.co/i);
-    cleanUrl = match ? `https://${match[1]}.supabase.co` : cleanUrl;
-  }
-  if (cleanUrl) cleanUrl = cleanUrl.replace(/\/+$/, '');
-  return { cleanUrl, key };
 }
 
 async function uploadToCloudinary(dataUriOrUrl, publicIdPrefix) {
@@ -79,52 +68,62 @@ async function uploadToCloudinary(dataUriOrUrl, publicIdPrefix) {
 }
 
 async function persistStampToSupabase(orderId, orderSnapshot, stampData) {
-  const { cleanUrl, key } = resolveSupabaseCredentials();
-  if (!cleanUrl || !key) return { saved: false };
+  const { candidates } = resolvePrimarySupabaseCandidates();
+  if (candidates.length === 0) return { saved: false };
 
   const basePayload = orderSnapshot?.rawPayload && typeof orderSnapshot.rawPayload === 'object'
     ? { ...orderSnapshot.rawPayload, stampData, status: 'confirmed_stamp_attached' }
     : { ...orderSnapshot, stampData, status: 'confirmed_stamp_attached' };
 
-  let rowPayload = {
-    id: String(orderId),
-    status: 'confirmed_stamp_attached',
-    stamp_data: stampData,
-    raw_payload: basePayload,
-    payload: basePayload,
-    order_data: basePayload,
-    updated_at: new Date().toISOString()
-  };
+  for (const { cleanUrl, key } of candidates) {
+    let rowPayload = {
+      id: String(orderId),
+      status: 'confirmed_stamp_attached',
+      stamp_data: stampData,
+      raw_payload: basePayload,
+      payload: basePayload,
+      order_data: basePayload,
+      updated_at: new Date().toISOString()
+    };
 
-  let conflictTarget = 'id';
-  for (let attempt = 0; attempt < 10; attempt++) {
-    const endpoint = conflictTarget
-      ? `${cleanUrl}/rest/v1/orders?on_conflict=${encodeURIComponent(conflictTarget)}`
-      : `${cleanUrl}/rest/v1/orders?id=eq.${encodeURIComponent(String(orderId))}`;
-    const supaRes = await fetch(endpoint, {
-      method: conflictTarget ? 'POST' : 'PATCH',
-      headers: {
-        'apikey': key,
-        'Authorization': `Bearer ${key}`,
-        'Content-Type': 'application/json',
-        'Prefer': conflictTarget ? 'resolution=merge-duplicates,return=representation' : 'return=representation'
-      },
-      body: JSON.stringify(rowPayload)
-    });
+    let conflictTarget = 'id';
+    let networkFailed = false;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const endpoint = conflictTarget
+        ? `${cleanUrl}/rest/v1/orders?on_conflict=${encodeURIComponent(conflictTarget)}`
+        : `${cleanUrl}/rest/v1/orders?id=eq.${encodeURIComponent(String(orderId))}`;
+      const fetchWrap = await safeSupabaseFetch(endpoint, {
+        method: conflictTarget ? 'POST' : 'PATCH',
+        headers: {
+          apikey: key,
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+          Prefer: conflictTarget ? 'resolution=merge-duplicates,return=representation' : 'return=representation'
+        },
+        body: JSON.stringify(rowPayload)
+      });
 
-    if (supaRes.ok) return { saved: true };
-    const errText = await supaRes.text();
-    const colMatch =
-      errText.match(/Could not find the '([^']+)' column/i) ||
-      errText.match(/column "([^"]+)" of relation "orders" does not exist/i);
-    if (colMatch && colMatch[1] && colMatch[1] in rowPayload) {
-      const next = { ...rowPayload };
-      delete next[colMatch[1]];
-      rowPayload = next;
-      if (colMatch[1] === conflictTarget) conflictTarget = '';
-      continue;
+      if (!fetchWrap.ok) {
+        networkFailed = true;
+        break;
+      }
+
+      const supaRes = fetchWrap.response;
+      if (supaRes.ok) return { saved: true };
+      const errText = await supaRes.text().catch(() => '');
+      const colMatch =
+        errText.match(/Could not find the '([^']+)' column/i) ||
+        errText.match(/column "([^"]+)" of relation "orders" does not exist/i);
+      if (colMatch && colMatch[1] && colMatch[1] in rowPayload) {
+        const next = { ...rowPayload };
+        delete next[colMatch[1]];
+        rowPayload = next;
+        if (colMatch[1] === conflictTarget) conflictTarget = '';
+        continue;
+      }
+      return { saved: false, error: errText };
     }
-    return { saved: false, error: errText };
+    if (networkFailed) continue;
   }
   return { saved: false };
 }

@@ -35,6 +35,9 @@ const CONSENT_STRIP_KEYS = new Set([
   'server_timestamp_ist',
   'draftreferenceid',
   'draft_reference_id',
+  'proofofdocument',
+  'proof_of_document',
+  'proofdocument',
   'checkbox1',
   'checkbox2',
   'checkbox3',
@@ -87,9 +90,41 @@ export function stripConsentKeysFromOrder<T>(input: T): T {
       }
       continue;
     }
+    if (nk === 'documentsections' && Array.isArray(v)) {
+      const keptSections = v
+        .filter((sec) => {
+          if (!sec || typeof sec !== 'object') return true;
+          const secLabel = normKey(sec.title || sec.name || sec.section || sec.type || sec.id || '');
+          return !secLabel.includes('proofofdocument') && secLabel !== 'proofdocument' && !secLabel.includes('consentproof');
+        })
+        .map((sec) => stripConsentKeysFromOrder(sec));
+      if (keptSections.length > 0) {
+        out[k] = keptSections;
+      }
+      continue;
+    }
     out[k] = v && typeof v === 'object' ? stripConsentKeysFromOrder(v) : v;
   }
   return out as T;
+}
+
+function findDocumentSectionClient(sections: any, targets: string[]): Record<string, any> | null {
+  if (!sections || typeof sections !== 'object') return null;
+  if (Array.isArray(sections)) {
+    for (const item of sections) {
+      if (!item || typeof item !== 'object') continue;
+      const label = normKey(item.title || item.name || item.section || item.type || item.id || '');
+      if (targets.some((t) => label === t || label.includes(t))) return item;
+    }
+    return null;
+  }
+  for (const [k, v] of Object.entries(sections)) {
+    const nk = normKey(k);
+    if (targets.some((t) => nk === t || nk.includes(t)) && v && typeof v === 'object') {
+      return v as Record<string, any>;
+    }
+  }
+  return null;
 }
 
 export function separateConsentProofFromDecryptedPayload(rawData: any): {
@@ -100,24 +135,48 @@ export function separateConsentProofFromDecryptedPayload(rawData: any): {
     return { sanitizedData: rawData, extractedConsentPayload: null };
   }
 
+  const rawSections = rawData.documentSections || rawData.document_sections || rawData.sections || null;
+  const mainDocSection = findDocumentSectionClient(rawSections, ['maindocument', 'maindoc', 'document']);
+  const proofDocSection = findDocumentSectionClient(rawSections, ['proofofdocument', 'proofdocument', 'consentproof', 'proof']);
+
   const part1Wrapper =
     (rawData.documentData && typeof rawData.documentData === 'object' ? rawData.documentData : null) ||
     (rawData.document_data && typeof rawData.document_data === 'object' ? rawData.document_data : null) ||
     (rawData.orderData && typeof rawData.orderData === 'object' ? rawData.orderData : null) ||
     (rawData.order_data && typeof rawData.order_data === 'object' ? rawData.order_data : null) ||
     (rawData.order && typeof rawData.order === 'object' ? rawData.order : null) ||
-    (rawData.part1 && typeof rawData.part1 === 'object' && (rawData.part2 || rawData.consentProof || rawData.proof)
+    (rawData.part1 && typeof rawData.part1 === 'object' && (rawData.part2 || rawData.consentProof || rawData.proof || proofDocSection)
       ? rawData.part1
       : null);
 
-  const orderSource = part1Wrapper
+  const mainDocBlocks =
+    mainDocSection?.structuredBlocks ||
+    mainDocSection?.blocks ||
+    rawData.structuredBlocks ||
+    rawData.legalData?.structuredBlocks ||
+    part1Wrapper?.structuredBlocks ||
+    null;
+
+  const orderSourceBase = part1Wrapper
     ? {
         ...part1Wrapper,
         ...(rawData.id && !part1Wrapper.id ? { id: rawData.id } : {}),
         ...(rawData.orderId && !part1Wrapper.orderId ? { orderId: rawData.orderId } : {}),
-        ...(rawData.source && !part1Wrapper.source ? { source: rawData.source } : {})
+        ...(rawData.source && !part1Wrapper.source ? { source: rawData.source } : {}),
+        ...(rawSections && !part1Wrapper.documentSections ? { documentSections: rawSections } : {})
       }
     : rawData;
+
+  const orderSource = mainDocSection && typeof mainDocSection === 'object' && !Array.isArray(mainDocSection)
+    ? {
+        ...mainDocSection,
+        ...orderSourceBase,
+        ...(Array.isArray(mainDocBlocks) ? { structuredBlocks: mainDocBlocks } : {})
+      }
+    : {
+        ...orderSourceBase,
+        ...(Array.isArray(mainDocBlocks) ? { structuredBlocks: mainDocBlocks } : {})
+      };
 
   const formData = (orderSource.formData && typeof orderSource.formData === 'object') ? orderSource.formData : {};
   const rawCp =
@@ -126,6 +185,9 @@ export function separateConsentProofFromDecryptedPayload(rawData: any): {
     rawData.proofData ||
     rawData.proof_data ||
     rawData.proof ||
+    proofDocSection?.consentProof ||
+    proofDocSection?.consent_proof ||
+    proofDocSection ||
     rawData.consentData ||
     rawData.consentLog ||
     (rawData.part2 && typeof rawData.part2 === 'object' && !rawData.part2.fullName && (rawData.part2.checkboxes || rawData.part2.checkbox1 !== undefined || rawData.part2.consentId || rawData.part2.draftReferenceId)
@@ -136,6 +198,7 @@ export function separateConsentProofFromDecryptedPayload(rawData: any): {
 
   const hasConsentSignals = Boolean(
     rawCp ||
+      proofDocSection ||
       rawData.consentCheckboxes ||
       rawData.consent_checkboxes ||
       rawData.consentId ||
@@ -153,6 +216,12 @@ export function separateConsentProofFromDecryptedPayload(rawData: any): {
   const sanitizedData = stripConsentKeysFromOrder(orderSource);
   if (sanitizedData && typeof sanitizedData === 'object') {
     delete sanitizedData.part2;
+    delete sanitizedData.proofOfDocument;
+    delete sanitizedData.proof_of_document;
+    delete sanitizedData['Proof of Document'];
+    if (Array.isArray(mainDocBlocks) && mainDocBlocks.length > 0) {
+      sanitizedData.structuredBlocks = stripConsentKeysFromOrder(mainDocBlocks);
+    }
   }
 
   if (!hasConsentSignals) {

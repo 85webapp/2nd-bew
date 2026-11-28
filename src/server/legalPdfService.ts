@@ -421,6 +421,52 @@ export async function generateLegalAgreementPdf(
         doc.moveDown(0.65);
       }
 
+      const rawSectionsPdf = raw.documentSections && typeof raw.documentSections === 'object' ? raw.documentSections : {};
+      const rawMainDocPdf = rawSectionsPdf['Main Document'] || rawSectionsPdf.mainDocument || rawSectionsPdf.main_document || {};
+      const structuredBlocksPdf = Array.isArray(order.legalData?.structuredBlocks)
+        ? order.legalData.structuredBlocks
+        : (Array.isArray(raw.structuredBlocks)
+            ? raw.structuredBlocks
+            : (Array.isArray(rawMainDocPdf?.structuredBlocks) ? rawMainDocPdf.structuredBlocks : []));
+
+      if (structuredBlocksPdf.length > 0) {
+        structuredBlocksPdf.forEach((blk: any, bIdx: number) => {
+          if (!blk || typeof blk !== 'object') return;
+          const blkTitle = String(blk.title || blk.heading || blk.name || blk.sectionTitle || `Document Section ${bIdx + 1}`);
+          const blkBody = blk.body || blk.content || blk.text || blk.description;
+          const blkFields = blk.fields && typeof blk.fields === 'object' && !Array.isArray(blk.fields)
+            ? Object.entries(blk.fields).filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== '')
+            : [];
+          const blkItems = Array.isArray(blk.items || blk.points || blk.clauses || blk.entries)
+            ? (blk.items || blk.points || blk.clauses || blk.entries)
+            : [];
+          if (!blkBody && blkFields.length === 0 && blkItems.length === 0) return;
+
+          ensurePageSpace(65);
+          doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(`${blkTitle.toUpperCase()}:`);
+          if (blkBody) {
+            doc.font('Times-Roman').fontSize(9).fillColor('#334155').text(String(blkBody), { align: 'justify' });
+          }
+          if (blkFields.length > 0) {
+            blkFields.forEach(([fk, fv]) => {
+              ensurePageSpace(22);
+              const label = fk.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ');
+              const valStr = typeof fv === 'object' ? JSON.stringify(fv) : String(fv);
+              doc.font('Times-Bold').fontSize(8.8).fillColor('#1e293b').text(`• ${label}: `, 50, doc.y, { continued: true });
+              doc.font('Times-Roman').fillColor('#334155').text(valStr);
+            });
+          }
+          if (blkItems.length > 0) {
+            blkItems.forEach((it: any) => {
+              ensurePageSpace(22);
+              const itemText = typeof it === 'object' ? (it.title || it.label || it.text || JSON.stringify(it)) : String(it);
+              doc.font('Times-Roman').fontSize(8.8).fillColor('#334155').text(`• ${itemText}`, 50, doc.y, { align: 'left' });
+            });
+          }
+          doc.moveDown(0.5);
+        });
+      }
+
       // Operative Part & Terms
       ensurePageSpace(70);
       doc.font('Times-Bold').fontSize(10.5).fillColor('#0f172a').text(
@@ -514,7 +560,8 @@ export async function generateLegalAgreementPdf(
         'gapduration', 'educationalinstitution', 'declarationstatements',
         'id', 'orderid', 'docketid', 'referencecode', 'formname', 'formtype', 'documenttitle',
         'documenttype', 'category', 'subcategory', 'status', 'source', 'createdat', 'updatedat',
-        'receivedat', 'hmacverified', 'isdecrypted', 'signatureverified'
+        'receivedat', 'hmacverified', 'isdecrypted', 'signatureverified',
+        'structuredblocks', 'documentsections', 'maindocument', 'proofofdocument'
       ]);
 
       const renderedValuesNorm = new Set<string>();

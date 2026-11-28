@@ -9,6 +9,9 @@ import {
   saveConsentProofToSecondSupabase,
   resolveProofSupabaseCredentials
 } from '../../../api/_consentProof.js';
+import {
+  insertIntoPrimarySupabaseOrders
+} from '../../../api/_primarySupabase.js';
 import { structureLegalDraftWithGemini } from '../../../api/_aiLegalDraft.js';
 
 function deriveCandidate32ByteKeys(passphrase) {
@@ -186,82 +189,36 @@ function decryptPayload(encryptedInput, privateKeyOrPass) {
   throw new Error('Unrecognized encrypted payload format.');
 }
 
-async function getOrdersTableColumns(cleanUrl, supabaseKey) {
-  try {
-    const res = await fetch(`${cleanUrl}/rest/v1/`, {
-      method: 'GET',
-      headers: {
-        'apikey': supabaseKey,
-        'Authorization': `Bearer ${supabaseKey}`,
-        'Accept': 'application/openapi+json'
+function extractMainDocumentBlockHints(data) {
+  const hints = {};
+  const blocks =
+    data?.structuredBlocks ||
+    data?.legalData?.structuredBlocks ||
+    data?.documentSections?.['Main Document']?.structuredBlocks ||
+    data?.documentSections?.mainDocument?.structuredBlocks ||
+    [];
+  if (!Array.isArray(blocks)) return hints;
+  for (const blk of blocks) {
+    if (!blk || typeof blk !== 'object') continue;
+    const sources = [blk.fields, blk.data, blk.values, blk.items, blk.rows];
+    for (const src of sources) {
+      if (!src) continue;
+      if (Array.isArray(src)) {
+        for (const item of src) {
+          if (!item || typeof item !== 'object') continue;
+          const k = String(item.key || item.name || item.label || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+          const v = item.value ?? item.text ?? item.content;
+          if (k && v !== undefined && v !== null && String(v).trim() !== '') hints[k] = v;
+        }
+      } else if (typeof src === 'object') {
+        for (const [rk, rv] of Object.entries(src)) {
+          const k = String(rk).toLowerCase().replace(/[^a-z0-9]/g, '');
+          if (k && rv !== undefined && rv !== null && String(rv).trim() !== '') hints[k] = rv;
+        }
       }
-    });
-    if (!res.ok) return null;
-    const spec = await res.json();
-    const props = spec?.definitions?.orders?.properties || spec?.components?.schemas?.orders?.properties;
-    if (props && typeof props === 'object') return new Set(Object.keys(props));
-  } catch {}
-  return null;
-}
-
-async function insertIntoSupabaseOrders(cleanUrl, supabaseKey, fullFieldMap, fallbackFlexibleMap) {
-  const existingCols = await getOrdersTableColumns(cleanUrl, supabaseKey);
-  let recordToInsert;
-  let conflictTarget = null;
-
-  if (existingCols && existingCols.size > 0) {
-    recordToInsert = {};
-    for (const [col, val] of Object.entries(fullFieldMap)) {
-      if (existingCols.has(col) && val !== undefined) recordToInsert[col] = val;
     }
-    const fullPayloadObj = fullFieldMap.payload || fullFieldMap.raw_payload;
-    for (const jsonCol of ['payload', 'order_data', 'raw_payload', 'data']) {
-      if (existingCols.has(jsonCol) && !recordToInsert[jsonCol]) recordToInsert[jsonCol] = fullPayloadObj;
-    }
-    if (existingCols.has('id') && recordToInsert.id) conflictTarget = 'id';
-  } else {
-    recordToInsert = { ...fallbackFlexibleMap };
   }
-
-  for (let attempt = 0; attempt < 20; attempt++) {
-    const endpoint = conflictTarget
-      ? `${cleanUrl}/rest/v1/orders?on_conflict=${encodeURIComponent(conflictTarget)}`
-      : `${cleanUrl}/rest/v1/orders`;
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'apikey': supabaseKey,
-        'Authorization': `Bearer ${supabaseKey}`,
-        'Content-Type': 'application/json',
-        'Prefer': conflictTarget ? 'resolution=merge-duplicates,return=representation' : 'return=representation'
-      },
-      body: JSON.stringify(recordToInsert)
-    });
-
-    if (resp.ok) {
-      return { ok: true, data: await resp.json().catch(() => null) };
-    }
-
-    const rawText = await resp.text();
-    let parsedErr;
-    try { parsedErr = JSON.parse(rawText); } catch { parsedErr = { message: rawText, status: resp.status }; }
-    const msg = parsedErr?.message || rawText;
-    const colMatch = msg.match(/Could not find the '([^']+)' column/i) ||
-                     msg.match(/column "([^"]+)" of relation "orders" does not exist/i);
-    if (colMatch && colMatch[1] && colMatch[1] in recordToInsert) {
-      delete recordToInsert[colMatch[1]];
-      if (colMatch[1] === conflictTarget) conflictTarget = null;
-      if (Object.keys(recordToInsert).length === 0) return { ok: false, error: parsedErr };
-      continue;
-    }
-    if ((parsedErr?.code === '22P02' || /invalid input syntax/i.test(msg)) && 'id' in recordToInsert) {
-      delete recordToInsert.id;
-      conflictTarget = null;
-      continue;
-    }
-    return { ok: false, error: parsedErr };
-  }
-  return { ok: false, error: { message: 'Supabase insert failed after retries' } };
+  return hints;
 }
 
 export async function OPTIONS() {
@@ -339,14 +296,56 @@ export async function POST(request) {
 
     console.log('--- RECEIVED & DECRYPTED PAYLOAD (ORDER SANITIZED) ---', decryptedData);
 
-    const orderId = (decryptedData.orderId || decryptedData.id || decryptedData.docketId || '').toString().trim() ||
-      `CTC-2026-${Math.floor(2020 + Math.random() * 8000)}`;
+    const blockHints = extractMainDocumentBlockHints(decryptedData);
+    const orderId = (
+      decryptedData.orderId ||
+      decryptedData.id ||
+      decryptedData.docketId ||
+      blockHints.orderid ||
+      consentProof?.documentId ||
+      consentProof?.draftReferenceId ||
+      ''
+    ).toString().trim() || `CTC-2026-${Math.floor(2020 + Math.random() * 8000)}`;
     const docketId = decryptedData.docketId || decryptedData.docket_id || decryptedData.id || orderId;
-    const clientName = decryptedData.clientName || decryptedData.party1?.fullName || decryptedData.firstParty || 'N/A';
-    const formName = decryptedData.formName || decryptedData.documentTitle || 'Legal Service';
-    const clientPhone = decryptedData.clientPhone || decryptedData.party1?.phone || 'Not Provided';
-    const duty = Number(decryptedData.stampDutyValue ?? decryptedData.stampDutyAmount ?? 500);
+    const clientName = decryptedData.clientName || decryptedData.customerName || decryptedData.party1?.fullName || decryptedData.firstParty || blockHints.clientname || blockHints.customername || 'N/A';
+    const formName = decryptedData.formName || decryptedData.documentTitle || blockHints.formname || blockHints.documenttitle || 'Legal Service';
+    const clientPhone = decryptedData.clientPhone || decryptedData.party1?.phone || blockHints.clientphone || blockHints.phone || 'Not Provided';
+    const duty = Number(decryptedData.stampDutyValue ?? decryptedData.stampDutyAmount ?? blockHints.stampdutyvalue ?? blockHints.stampdutyamount ?? 500) || 0;
     const nowIso = new Date().toISOString();
+
+    const structuredBlocks =
+      decryptedData.structuredBlocks ||
+      decryptedData.legalData?.structuredBlocks ||
+      decryptedData.documentSections?.['Main Document']?.structuredBlocks ||
+      decryptedData.documentSections?.mainDocument?.structuredBlocks ||
+      undefined;
+
+    const completePayloadObject = {
+      ...decryptedData,
+      id: orderId,
+      orderId,
+      docketId,
+      clientName,
+      clientPhone,
+      formName,
+      stampDutyAmount: duty,
+      ...(Array.isArray(structuredBlocks) ? { structuredBlocks } : {})
+    };
+
+    const normalizedLegalData = decryptedData.legalData
+      ? {
+          ...decryptedData.legalData,
+          ...(Array.isArray(structuredBlocks) && !decryptedData.legalData.structuredBlocks ? { structuredBlocks } : {})
+        }
+      : {
+          documentTitle: formName,
+          party1: decryptedData.party1,
+          party2: decryptedData.party2,
+          clauses: decryptedData.clauses,
+          propertyDetails: decryptedData.propertyDetails,
+          state: decryptedData.state,
+          ...(Array.isArray(structuredBlocks) ? { structuredBlocks } : {})
+        };
 
     const fullFieldMap = {
       id: orderId,
@@ -360,58 +359,15 @@ export async function POST(request) {
       category: decryptedData.category || 'legal',
       stamp_duty_value: duty,
       status: 'received',
-      legal_data: decryptedData.legalData || { documentTitle: formName, party1: decryptedData.party1, party2: decryptedData.party2, clauses: decryptedData.clauses, propertyDetails: decryptedData.propertyDetails, state: decryptedData.state },
+      legal_data: normalizedLegalData,
       registration_data: decryptedData.registrationData || null,
-      raw_payload: decryptedData,
-      payload: decryptedData,
-      order_data: decryptedData,
+      raw_payload: completePayloadObject,
+      payload: completePayloadObject,
+      order_data: completePayloadObject,
       created_at: decryptedData.createdAt || nowIso,
       updated_at: nowIso,
       source: body.source || 'Website A'
     };
-
-    const supabaseUrl = process.env.SUPABASE_URL || process.env.SUPABASE_CONNECTION_STRING || '';
-    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || '';
-    let cleanUrl = supabaseUrl.trim();
-    if (cleanUrl && cleanUrl.includes('supabase.co') && !cleanUrl.startsWith('http')) {
-      const match = cleanUrl.match(/db\.([a-z0-9-]+)\.supabase\.co/i);
-      cleanUrl = match ? `https://${match[1]}.supabase.co` : cleanUrl;
-    }
-    if (cleanUrl) cleanUrl = cleanUrl.replace(/\/+$/, '');
-
-    if (!cleanUrl || !supabaseKey) {
-      const configErr = { message: 'Supabase credentials missing in environment variables' };
-      console.error('SUPABASE INSERT CRITICAL ERROR:', configErr);
-      return new Response(JSON.stringify({ success: false, error: configErr.message, fullError: configErr }), {
-        status: 500,
-        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }
-      });
-    }
-
-    const dbResult = await insertIntoSupabaseOrders(cleanUrl, supabaseKey, fullFieldMap, fullFieldMap);
-    if (!dbResult.ok) {
-      console.error('SUPABASE INSERT CRITICAL ERROR:', dbResult.error);
-      return new Response(JSON.stringify({ success: false, error: dbResult.error?.message || 'Supabase insert failed', fullError: dbResult.error }), {
-        status: 500,
-        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }
-      });
-    }
-
-    const botToken = process.env.TELEGRAM_BOT_TOKEN;
-    const tgChatId = process.env.TELEGRAM_CHAT_ID || '@Quadtrix_Ops_Alerts';
-    if (botToken) {
-      try {
-        const msg = `🔔 *नया ऑर्डर आ चुका है!*\n\n• *ऑर्डर आईडी:* \`${orderId}\`\n• *क्लाइंट का नाम:* *${clientName}*\n• *सेवा / फॉर्म:* ${formName}\n• *मोबाइल नंबर:* ${clientPhone}\n• *स्टाम्प ड्यूटी:* ₹${duty}/-\n\n_✓ डेटा Supabase डेटाबेस में सेव हो चुका है_`;
-        const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ chat_id: tgChatId, text: msg, parse_mode: 'Markdown' })
-        });
-        if (!tgRes.ok) console.error('TELEGRAM API ERROR:', await tgRes.text());
-      } catch (tgErr) {
-        console.error('TELEGRAM NOTIFICATION ERROR:', tgErr);
-      }
-    }
 
     let consentProofSaveRes = { saved: false, error: null };
     if (consentProof) {
@@ -427,19 +383,49 @@ export async function POST(request) {
       }
     }
 
+    const dbResult = await insertIntoPrimarySupabaseOrders(fullFieldMap, fullFieldMap);
+    const supabaseSaved = Boolean(dbResult.ok);
+    const supabaseError = !dbResult.ok ? (dbResult.error || { message: 'Supabase insert failed' }) : null;
+    if (!dbResult.ok) {
+      console.warn('[Supabase] Primary DB insert issue; returning graceful response:', supabaseError);
+    }
+
+    const botToken = process.env.TELEGRAM_BOT_TOKEN;
+    const tgChatId = process.env.TELEGRAM_CHAT_ID || '@Quadtrix_Ops_Alerts';
+    if (botToken) {
+      try {
+        const msg = `🔔 *नया ऑर्डर आ चुका है!*\n\n• *ऑर्डर आईडी:* \`${orderId}\`\n• *क्लाइंट का नाम:* *${clientName}*\n• *सेवा / फॉर्म:* ${formName}\n• *मोबाइल नंबर:* ${clientPhone}\n• *स्टाम्प ड्यूटी:* ₹${duty}/-\n\n_${supabaseSaved ? '✓ डेटा Supabase डेटाबेस में सेव हो चुका है' : '⚠️ ऑर्डर प्राप्त हुआ (Primary DB अस्थायी रूप से अनुपलब्ध है)'}_`;
+        const tgCtrl = new AbortController();
+        const tgTimer = setTimeout(() => tgCtrl.abort(), 7000);
+        const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: tgChatId, text: msg, parse_mode: 'Markdown' }),
+          signal: tgCtrl.signal
+        }).finally(() => clearTimeout(tgTimer));
+        if (!tgRes.ok) console.error('TELEGRAM API ERROR:', await tgRes.text());
+      } catch (tgErr) {
+        console.error('TELEGRAM NOTIFICATION ERROR:', tgErr);
+      }
+    }
+
     return new Response(JSON.stringify({
       success: true,
-      status: 'PROCESSED_AND_STORED',
+      status: supabaseSaved ? 'PROCESSED_AND_STORED' : 'PROCESSED_DB_UNREACHABLE',
       orderId,
       clientName,
       formName,
-      supabaseSaved: true,
-      rawPayloadSaved: true,
+      supabaseSaved,
+      rawPayloadSaved: supabaseSaved,
+      supabaseWarning: !supabaseSaved ? (supabaseError?.message || 'Primary Supabase host unreachable') : null,
+      supabaseError,
       consentProofDetected: Boolean(consentProof),
       consentProofSaved: consentProofSaveRes.saved,
       consentId: consentProof?.consentId || null,
       draftReferenceId: consentProof?.draftReferenceId || null,
-      aiFormatted
+      consentProofError: consentProofSaveRes.error || null,
+      aiFormatted,
+      order: dbResult.data?.[0] || completePayloadObject
     }), {
       status: 200,
       headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }

@@ -222,7 +222,8 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         statutoryArticle: existingLegal.statutoryArticle,
         recital: existingLegal.recital,
         operativeHeading: existingLegal.operativeHeading,
-        keyParticulars: existingLegal.keyParticulars
+        keyParticulars: existingLegal.keyParticulars,
+        structuredBlocks: existingLegal.structuredBlocks ?? raw.structuredBlocks
       };
     }
 
@@ -242,7 +243,8 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       statutoryArticle: undefined,
       recital: undefined,
       operativeHeading: undefined,
-      keyParticulars: undefined
+      keyParticulars: undefined,
+      structuredBlocks: raw.structuredBlocks
     };
   }, [order, raw]);
 
@@ -698,6 +700,55 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       });
     }
 
+    const rawSections = safeObj(raw.documentSections || legalData.documentSections);
+    const rawMainDoc = safeObj(rawSections['Main Document'] || rawSections.mainDocument || rawSections.main_document);
+    const structuredBlocks = safeArr(legalData.structuredBlocks || raw.structuredBlocks || rawMainDoc.structuredBlocks);
+
+    if (structuredBlocks.length > 0) {
+      structuredBlocks.forEach((blk: any, bIdx: number) => {
+        if (!blk || typeof blk !== 'object') return;
+        const blkTitle = safeStr(blk.title || blk.heading || blk.name || blk.sectionTitle, `Document Section ${bIdx + 1}`);
+        const blkBody = safeStr(blk.body || blk.content || blk.text || blk.description);
+        const blkFields = blk.fields && typeof blk.fields === 'object' && !Array.isArray(blk.fields)
+          ? Object.entries(blk.fields).filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== '')
+          : [];
+        const blkItems = safeArr(blk.items || blk.points || blk.clauses || blk.entries);
+        if (!blkBody && blkFields.length === 0 && blkItems.length === 0) return;
+
+        list.push({
+          id: `structured_block_${bIdx}`,
+          estHeight: Math.max(58, 36 + (blkBody ? Math.ceil(blkBody.length / 80) * 18 : 0) + blkFields.length * 16 + blkItems.length * 20),
+          node: (
+            <div className="mb-2.5 bg-slate-50/80 p-2.5 rounded border border-slate-200 text-xs">
+              <div className="font-bold uppercase tracking-wider text-slate-900 border-b border-slate-200 pb-1 mb-1.5">
+                {blkTitle}
+              </div>
+              {blkBody && (
+                <p className="text-slate-800 text-justify whitespace-pre-line mb-1.5">{blkBody}</p>
+              )}
+              {blkFields.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1">
+                  {blkFields.map(([fk, fv]) => (
+                    <div key={fk} className="border-b border-dotted border-slate-200 pb-0.5">
+                      <span className="text-slate-500">{fk.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ')}: </span>
+                      <strong className="text-slate-900 break-words">{safeStr(fv)}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {blkItems.length > 0 && (
+                <ul className="list-disc pl-4 space-y-0.5 text-slate-800 mt-1">
+                  {blkItems.map((it: any, itIdx: number) => (
+                    <li key={itIdx} className="break-words">{safeStr(it)}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )
+        });
+      });
+    }
+
     list.push({
       id: 'witnesseth_header',
       estHeight: 34,
@@ -825,7 +876,8 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       'gapduration', 'educationalinstitution', 'declarationstatements',
       'id', 'orderid', 'docketid', 'referencecode', 'formname', 'formtype', 'documenttitle',
       'documenttype', 'category', 'subcategory', 'status', 'source', 'createdat', 'updatedat',
-      'receivedat', 'hmacverified', 'isdecrypted', 'signatureverified'
+      'receivedat', 'hmacverified', 'isdecrypted', 'signatureverified',
+      'structuredblocks', 'documentsections', 'maindocument', 'proofofdocument'
     ]);
 
     const renderedValuesNorm = new Set<string>();

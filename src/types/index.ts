@@ -144,6 +144,8 @@ export interface LegalOrderData {
   aiFormatted?: boolean;
   aiModel?: string;
   aiFormattedAt?: string;
+  structuredBlocks?: Array<Record<string, any>>;
+  documentSections?: Record<string, any>;
 }
 
 export interface RegistrationDocumentChecklist {

@@ -37,6 +37,9 @@ const CONSENT_STRIP_KEYS = new Set([
   'server_timestamp_ist',
   'draftreferenceid',
   'draft_reference_id',
+  'proofofdocument',
+  'proof_of_document',
+  'proofdocument',
   'checkbox1',
   'checkbox2',
   'checkbox3',
@@ -133,6 +136,20 @@ export function stripConsentFromOrderPayload(input) {
       continue;
     }
 
+    if (nk === 'documentsections' && Array.isArray(v)) {
+      const keptSections = v
+        .filter((sec) => {
+          if (!sec || typeof sec !== 'object') return true;
+          const secLabel = normKey(sec.title || sec.name || sec.section || sec.type || sec.id || '');
+          return !secLabel.includes('proofofdocument') && secLabel !== 'proofdocument' && !secLabel.includes('consentproof');
+        })
+        .map((sec) => stripConsentFromOrderPayload(sec));
+      if (keptSections.length > 0) {
+        out[k] = keptSections;
+      }
+      continue;
+    }
+
     if (v && typeof v === 'object') {
       out[k] = stripConsentFromOrderPayload(v);
     } else {
@@ -142,10 +159,78 @@ export function stripConsentFromOrderPayload(input) {
   return out;
 }
 
+function findDocumentSection(sections, targets) {
+  if (!sections || typeof sections !== 'object') return null;
+  if (Array.isArray(sections)) {
+    for (const item of sections) {
+      if (!item || typeof item !== 'object') continue;
+      const label = normKey(item.title || item.name || item.section || item.type || item.id || '');
+      if (targets.some((t) => label === t || label.includes(t))) {
+        return item;
+      }
+    }
+    return null;
+  }
+  for (const [k, v] of Object.entries(sections)) {
+    const nk = normKey(k);
+    if (targets.some((t) => nk === t || nk.includes(t)) && v && typeof v === 'object') {
+      return v;
+    }
+  }
+  return null;
+}
+
+function flattenBlockFields(sectionOrBlocks) {
+  const flat = {};
+  const blocks = Array.isArray(sectionOrBlocks)
+    ? sectionOrBlocks
+    : Array.isArray(sectionOrBlocks?.structuredBlocks)
+      ? sectionOrBlocks.structuredBlocks
+      : Array.isArray(sectionOrBlocks?.blocks)
+        ? sectionOrBlocks.blocks
+        : [];
+  for (const blk of blocks) {
+    if (!blk || typeof blk !== 'object') continue;
+    const sources = [blk.fields, blk.data, blk.values, blk.items, blk.rows];
+    for (const src of sources) {
+      if (!src) continue;
+      if (Array.isArray(src)) {
+        for (const entry of src) {
+          if (entry && typeof entry === 'object') {
+            const k = entry.key || entry.name || entry.field || entry.label || entry.title;
+            const v = entry.value ?? entry.checked ?? entry.accepted ?? entry.text ?? entry.content;
+            if (k && v !== undefined) {
+              flat[normKey(k)] = v;
+              flat[String(k)] = v;
+            }
+          }
+        }
+      } else if (typeof src === 'object') {
+        for (const [k, v] of Object.entries(src)) {
+          if (v !== undefined) {
+            flat[normKey(k)] = v;
+            flat[k] = v;
+          }
+        }
+      }
+    }
+  }
+  return flat;
+}
+
 export function extractAndSeparateConsentProof(decryptedData, context = {}) {
   if (!decryptedData || typeof decryptedData !== 'object') {
     return { consentProof: null, sanitizedOrderData: decryptedData };
   }
+
+  const rawSections =
+    decryptedData.documentSections ||
+    decryptedData.document_sections ||
+    decryptedData.sections ||
+    null;
+
+  const mainDocSection = findDocumentSection(rawSections, ['maindocument', 'maindoc', 'document']);
+  const proofDocSection = findDocumentSection(rawSections, ['proofofdocument', 'proofdocument', 'consentproof', 'proof']);
 
   const part1Wrapper =
     (decryptedData.documentData && typeof decryptedData.documentData === 'object' ? decryptedData.documentData : null) ||
@@ -153,18 +238,38 @@ export function extractAndSeparateConsentProof(decryptedData, context = {}) {
     (decryptedData.orderData && typeof decryptedData.orderData === 'object' ? decryptedData.orderData : null) ||
     (decryptedData.order_data && typeof decryptedData.order_data === 'object' ? decryptedData.order_data : null) ||
     (decryptedData.order && typeof decryptedData.order === 'object' ? decryptedData.order : null) ||
-    (decryptedData.part1 && typeof decryptedData.part1 === 'object' && (decryptedData.part2 || decryptedData.consentProof || decryptedData.proof)
+    (decryptedData.part1 && typeof decryptedData.part1 === 'object' && (decryptedData.part2 || decryptedData.consentProof || decryptedData.proof || proofDocSection)
       ? decryptedData.part1
       : null);
 
-  const orderSource = part1Wrapper
+  const mainDocBlocks =
+    mainDocSection?.structuredBlocks ||
+    mainDocSection?.blocks ||
+    decryptedData.structuredBlocks ||
+    decryptedData.legalData?.structuredBlocks ||
+    part1Wrapper?.structuredBlocks ||
+    null;
+
+  const orderSourceBase = part1Wrapper
     ? {
         ...part1Wrapper,
         ...(decryptedData.id && !part1Wrapper.id ? { id: decryptedData.id } : {}),
         ...(decryptedData.orderId && !part1Wrapper.orderId ? { orderId: decryptedData.orderId } : {}),
-        ...(decryptedData.source && !part1Wrapper.source ? { source: decryptedData.source } : {})
+        ...(decryptedData.source && !part1Wrapper.source ? { source: decryptedData.source } : {}),
+        ...(rawSections && !part1Wrapper.documentSections ? { documentSections: rawSections } : {})
       }
     : decryptedData;
+
+  const orderSource = mainDocSection && typeof mainDocSection === 'object' && !Array.isArray(mainDocSection)
+    ? {
+        ...mainDocSection,
+        ...orderSourceBase,
+        ...(Array.isArray(mainDocBlocks) ? { structuredBlocks: mainDocBlocks } : {})
+      }
+    : {
+        ...orderSourceBase,
+        ...(Array.isArray(mainDocBlocks) ? { structuredBlocks: mainDocBlocks } : {})
+      };
 
   const formDataObj =
     (orderSource.formData && typeof orderSource.formData === 'object' ? orderSource.formData : null) ||
@@ -172,12 +277,17 @@ export function extractAndSeparateConsentProof(decryptedData, context = {}) {
     (orderSource.answers && typeof orderSource.answers === 'object' ? orderSource.answers : null) ||
     {};
 
+  const proofDocFlat = proofDocSection ? flattenBlockFields(proofDocSection) : {};
+
   const rawCp =
     decryptedData.consentProof ||
     decryptedData.consent_proof ||
     decryptedData.proofData ||
     decryptedData.proof_data ||
     decryptedData.proof ||
+    proofDocSection?.consentProof ||
+    proofDocSection?.consent_proof ||
+    proofDocSection ||
     decryptedData.consentData ||
     decryptedData.consent_data ||
     decryptedData.consentLog ||
@@ -195,6 +305,8 @@ export function extractAndSeparateConsentProof(decryptedData, context = {}) {
   const cbContainer =
     cpObj.checkboxes ||
     cpObj.consentCheckboxes ||
+    proofDocSection?.checkboxes ||
+    proofDocSection?.consentCheckboxes ||
     decryptedData.consentCheckboxes ||
     decryptedData.consent_checkboxes ||
     formDataObj.consentCheckboxes ||
@@ -203,6 +315,7 @@ export function extractAndSeparateConsentProof(decryptedData, context = {}) {
 
   const hasConsentSignals = Boolean(
     rawCp ||
+      proofDocSection ||
       decryptedData.consentCheckboxes ||
       decryptedData.consent_checkboxes ||
       decryptedData.consentId ||
@@ -220,28 +333,37 @@ export function extractAndSeparateConsentProof(decryptedData, context = {}) {
       decryptedData.checkbox5 !== undefined ||
       decryptedData.allAccepted !== undefined ||
       cbContainer.checkbox1 !== undefined ||
-      cbContainer.allAccepted !== undefined
+      cbContainer.allAccepted !== undefined ||
+      proofDocFlat.checkbox1 !== undefined ||
+      proofDocFlat.allaccepted !== undefined
   );
 
   const sanitizedOrderData = stripConsentFromOrderPayload(orderSource);
   if (sanitizedOrderData && typeof sanitizedOrderData === 'object') {
     delete sanitizedOrderData.part2;
+    delete sanitizedOrderData.proofOfDocument;
+    delete sanitizedOrderData.proof_of_document;
+    delete sanitizedOrderData['Proof of Document'];
+    if (Array.isArray(mainDocBlocks) && mainDocBlocks.length > 0) {
+      sanitizedOrderData.structuredBlocks = stripConsentFromOrderPayload(mainDocBlocks);
+    }
   }
 
   if (!hasConsentSignals) {
     return { consentProof: null, sanitizedOrderData };
   }
 
-  const rawCb1 = cbContainer.checkbox1 ?? cbContainer.cb1 ?? cpObj.checkbox1 ?? decryptedData.checkbox1 ?? formDataObj.checkbox1;
-  const rawCb2 = cbContainer.checkbox2 ?? cbContainer.cb2 ?? cpObj.checkbox2 ?? decryptedData.checkbox2 ?? formDataObj.checkbox2;
-  const rawCb3 = cbContainer.checkbox3 ?? cbContainer.cb3 ?? cpObj.checkbox3 ?? decryptedData.checkbox3 ?? formDataObj.checkbox3;
-  const rawCb4 = cbContainer.checkbox4 ?? cbContainer.cb4 ?? cpObj.checkbox4 ?? decryptedData.checkbox4 ?? formDataObj.checkbox4;
-  const rawCb5 = cbContainer.checkbox5 ?? cbContainer.cb5 ?? cpObj.checkbox5 ?? decryptedData.checkbox5 ?? formDataObj.checkbox5;
+  const rawCb1 = cbContainer.checkbox1 ?? cbContainer.cb1 ?? cpObj.checkbox1 ?? proofDocFlat.checkbox1 ?? decryptedData.checkbox1 ?? formDataObj.checkbox1;
+  const rawCb2 = cbContainer.checkbox2 ?? cbContainer.cb2 ?? cpObj.checkbox2 ?? proofDocFlat.checkbox2 ?? decryptedData.checkbox2 ?? formDataObj.checkbox2;
+  const rawCb3 = cbContainer.checkbox3 ?? cbContainer.cb3 ?? cpObj.checkbox3 ?? proofDocFlat.checkbox3 ?? decryptedData.checkbox3 ?? formDataObj.checkbox3;
+  const rawCb4 = cbContainer.checkbox4 ?? cbContainer.cb4 ?? cpObj.checkbox4 ?? proofDocFlat.checkbox4 ?? decryptedData.checkbox4 ?? formDataObj.checkbox4;
+  const rawCb5 = cbContainer.checkbox5 ?? cbContainer.cb5 ?? cpObj.checkbox5 ?? proofDocFlat.checkbox5 ?? decryptedData.checkbox5 ?? formDataObj.checkbox5;
   const rawAll =
     cbContainer.allAccepted ??
     cbContainer.all_accepted ??
     cpObj.allAccepted ??
     cpObj.all_accepted ??
+    proofDocFlat.allaccepted ??
     decryptedData.allAccepted ??
     decryptedData.all_accepted ??
     formDataObj.allAccepted;
@@ -293,20 +415,24 @@ export function extractAndSeparateConsentProof(decryptedData, context = {}) {
   const draftReferenceId = String(
     cpObj.draftReferenceId ||
       cpObj.draft_reference_id ||
+      proofDocFlat.draftreferenceid ||
       decryptedData.draftReferenceId ||
       decryptedData.draft_reference_id ||
       formDataObj.draftReferenceId ||
+      (String(decryptedData.orderId || decryptedData.id || '').startsWith('cot_') ? (decryptedData.orderId || decryptedData.id) : '') ||
       ''
   ).trim();
 
   const documentId = String(
     cpObj.documentId ||
       cpObj.document_id ||
+      proofDocFlat.documentid ||
       decryptedData.documentId ||
       decryptedData.document_id ||
       context.orderIdHint ||
       decryptedData.orderId ||
       decryptedData.id ||
+      draftReferenceId ||
       ''
   ).trim();
 
@@ -449,10 +575,40 @@ export function extractAndSeparateConsentProof(decryptedData, context = {}) {
   return { consentProof, sanitizedOrderData };
 }
 
+function extractProofSupabaseUrl(raw) {
+  let cleanUrl = String(raw || '').trim();
+  if (!cleanUrl) return '';
+  if ((cleanUrl.startsWith('"') && cleanUrl.endsWith('"')) || (cleanUrl.startsWith("'") && cleanUrl.endsWith("'"))) {
+    cleanUrl = cleanUrl.slice(1, -1).trim();
+  }
+  if (/^postgres(ql)?:\/\//i.test(cleanUrl) || !cleanUrl.startsWith('http')) {
+    const dbMatch = cleanUrl.match(/db\.([a-z0-9-]+)\.supabase\.co/i);
+    if (dbMatch && dbMatch[1]) return `https://${dbMatch[1]}.supabase.co`;
+    const poolerMatch = cleanUrl.match(/postgres\.([a-z0-9]{12,32})[:@]/i);
+    if (poolerMatch && poolerMatch[1]) return `https://${poolerMatch[1]}.supabase.co`;
+    if (/^[a-z0-9-]+\.supabase\.co/i.test(cleanUrl)) cleanUrl = `https://${cleanUrl}`;
+  }
+  return cleanUrl.replace(/\/+$/, '');
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 9000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function resolveProofSupabaseCredentials() {
   const rawUrl =
     process.env.SECOND_SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SECOND_SUPABASE_URL ||
+    process.env.VITE_SECOND_SUPABASE_URL ||
+    process.env.SECOND_SUPABASE_REST_URL ||
     process.env.PROOF_SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_PROOF_SUPABASE_URL ||
     process.env.CONSENT_SUPABASE_URL ||
     process.env.SUPABASE_PROOF_URL ||
     process.env.SECOND_SUPABASE_CONNECTION_STRING ||
@@ -474,22 +630,14 @@ export function resolveProofSupabaseCredentials() {
     '';
 
   const tableName = (process.env.SECOND_SUPABASE_TABLE || process.env.PROOF_SUPABASE_TABLE || 'consent_proof_logs').trim();
-
-  let cleanUrl = rawUrl.trim();
-  if (cleanUrl && !cleanUrl.startsWith('http://') && !cleanUrl.startsWith('https://')) {
-    const match = cleanUrl.match(/db\.([a-z0-9-]+)\.supabase\.co/i);
-    if (match && match[1]) {
-      cleanUrl = `https://${match[1]}.supabase.co`;
-    }
-  }
-  if (cleanUrl) cleanUrl = cleanUrl.replace(/\/+$/, '');
+  const cleanUrl = extractProofSupabaseUrl(rawUrl);
 
   return { cleanUrl, key: key.trim(), tableName };
 }
 
 async function getProofTableColumns(cleanUrl, key, tableName) {
   try {
-    const res = await fetch(`${cleanUrl}/rest/v1/`, {
+    const res = await fetchWithTimeout(`${cleanUrl}/rest/v1/`, {
       method: 'GET',
       headers: {
         apikey: key,
@@ -563,7 +711,7 @@ export async function saveConsentProofToSecondSupabase(proof) {
 
   for (let attempt = 0; attempt < 20; attempt++) {
     try {
-      const supaRes = await fetch(`${cleanUrl}/rest/v1/${encodeURIComponent(tableName)}`, {
+      const supaRes = await fetchWithTimeout(`${cleanUrl}/rest/v1/${encodeURIComponent(tableName)}`, {
         method: 'POST',
         headers: {
           apikey: key,
@@ -603,7 +751,12 @@ export async function saveConsentProofToSecondSupabase(proof) {
 
       return { saved: false, tableName, error: parsedErr };
     } catch (err) {
-      return { saved: false, tableName, error: { message: err?.message || 'Second Supabase network error' } };
+      const code = err?.cause?.code || err?.code || '';
+      const host = err?.cause?.hostname || err?.hostname || '';
+      const msg = [err?.message || 'Second Supabase network error', code ? `code=${code}` : '', host ? `host=${host}` : '']
+        .filter(Boolean)
+        .join(' ');
+      return { saved: false, tableName, error: { message: msg, code: code || undefined } };
     }
   }
 
@@ -674,7 +827,7 @@ export async function fetchConsentProofsFromSecondSupabase() {
   }
 
   try {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `${cleanUrl}/rest/v1/${encodeURIComponent(tableName)}?select=*&order=created_at.desc&limit=500`,
       {
         method: 'GET',
@@ -693,7 +846,12 @@ export async function fetchConsentProofsFromSecondSupabase() {
     const rows = await res.json();
     return { records: (Array.isArray(rows) ? rows : []).map(mapSupabaseProofRow), configured: true };
   } catch (err) {
-    return { records: [], configured: true, error: err?.message || 'Failed to fetch from second Supabase' };
+    const code = err?.cause?.code || err?.code || '';
+    const host = err?.cause?.hostname || err?.hostname || '';
+    const msg = [err?.message || 'Failed to fetch from second Supabase', code ? `code=${code}` : '', host ? `host=${host}` : '']
+      .filter(Boolean)
+      .join(' ');
+    return { records: [], configured: true, error: msg };
   }
 }
 

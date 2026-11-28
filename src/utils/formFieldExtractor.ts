@@ -118,7 +118,22 @@ function buildLookupScopes(order: Order): Record<string, any>[] {
     }
   };
 
+  const rawSections = raw.documentSections || safeObj(order.legalData).documentSections;
+  const mainDocSection = (() => {
+    if (Array.isArray(rawSections)) {
+      const found = rawSections.find((s: any) =>
+        String(s?.sectionName || s?.title || s?.name || s?.key || '').toLowerCase().includes('main')
+      );
+      return safeObj(found);
+    }
+    const secObj = safeObj(rawSections);
+    return safeObj(secObj['Main Document'] || secObj.mainDocument || secObj.main_document);
+  })();
+
   pushIfObj(raw);
+  pushIfObj(mainDocSection);
+  pushIfObj(mainDocSection.formData);
+  pushIfObj(mainDocSection.fields);
   pushIfObj(raw.formData);
   pushIfObj(raw.fields);
   pushIfObj(raw.answers);
@@ -252,7 +267,8 @@ const SKIP_SYSTEM_KEYS = new Set([
   'consentproof', 'consent_proof', 'consentdata', 'consentlog', 'consentmetadata',
   'consentcheckboxes', 'consentid', 'noticeversion', 'actionevent', 'clienttimestamp',
   'servertimestamputc', 'servertimestampist', 'draftreferenceid', 'useragent', 'ipaddress',
-  'checkbox1', 'checkbox2', 'checkbox3', 'checkbox4', 'checkbox5', 'allaccepted'
+  'checkbox1', 'checkbox2', 'checkbox3', 'checkbox4', 'checkbox5', 'allaccepted',
+  'proofofdocument', 'proof_of_document', 'proofdocument'
 ].map(normalizeKey));
 
 function extractAllCheckboxes(order: Order, scopes: Record<string, any>[]): ExtractedCheckboxItem[] {
@@ -349,7 +365,7 @@ function extractAllCheckboxes(order: Order, scopes: Record<string, any>[]): Extr
           const label = subObj.label || subObj.title || humanizeFieldName(k);
           const checked = Boolean(subObj.checked ?? subObj.isChecked ?? subObj.ticked ?? subObj.value);
           addCheckbox(k, String(label), checked, Boolean(subObj.optional), groupName);
-        } else if (!['stampdata', 'esignstatus', 'uploadedfiles'].includes(nk)) {
+        } else if (!['stampdata', 'esignstatus', 'uploadedfiles', 'proofofdocument', 'proofdocument', 'consentproof', 'consentdata'].includes(nk)) {
           const nextGroup = ['party1', 'party2', 'propertydetails', 'affidavitdetails', 'extrafields', 'legaldata', 'registrationdata', 'formdata', 'fields', 'answers'].includes(nk)
             ? humanizeFieldName(k)
             : groupName;
