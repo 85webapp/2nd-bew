@@ -33,7 +33,15 @@ export default async function handler(req, res) {
   const useNeonMainDb = isNeonMainDocConfigured();
   const { candidates } = resolvePrimarySupabaseCandidates();
 
+  const setNoCacheHeaders = () => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Surrogate-Control', 'no-store');
+  };
+
   if (req.method === 'GET') {
+    setNoCacheHeaders();
     if (useNeonMainDb) {
       const neonRes = await fetchMainDocumentOrdersFromNeon();
       if (neonRes.ok) {
@@ -193,6 +201,11 @@ export default async function handler(req, res) {
     }
 
     const sanitizedPayload = stripConsentFromOrderPayload(incoming.rawPayload || incoming);
+    const structuredBlocks =
+      incoming.legalData?.structuredBlocks ||
+      sanitizedPayload?.structuredBlocks ||
+      sanitizedPayload?.legalData?.structuredBlocks ||
+      null;
     const fullFieldMap = {
       id: String(orderId),
       docket_id: incoming.docketId || String(orderId),
@@ -207,6 +220,9 @@ export default async function handler(req, res) {
       state: incoming.state || 'Delhi',
       stamp_duty_value: Number(incoming.stampDutyValue || 0),
       status: incoming.status || 'decrypted',
+      photo_url: incoming.photoUrl || null,
+      media_urls: Array.isArray(incoming.mediaUrls) ? incoming.mediaUrls : [],
+      structured_blocks: Array.isArray(structuredBlocks) ? structuredBlocks : null,
       legal_data: incoming.legalData || null,
       registration_data: incoming.registrationData || null,
       stamp_data: incoming.stampData || null,
@@ -214,7 +230,7 @@ export default async function handler(req, res) {
       payload: sanitizedPayload,
       order_data: sanitizedPayload,
       data: sanitizedPayload,
-      updated_at: new Date().toISOString()
+      updated_at: incoming.updatedAt || new Date().toISOString()
     };
 
     const result = useNeonMainDb

@@ -89,19 +89,21 @@ export default async function handler(req, res) {
       ? proofSettled.value
       : { ok: false, configured: true, deletedCount: 0, error: { message: proofSettled.reason?.message || 'Proof delete failed' } };
 
-    const dbLabel = useNeonMainDb ? 'Neon PostgreSQL' : 'Primary Supabase';
+    const dbLabel = useNeonMainDb ? 'Neon PostgreSQL (DATABASE_URL)' : 'Primary Supabase';
+    const proofDbLabel = 'Neon PostgreSQL (PROOF_DATABASE_URL)';
     const warnings = [];
     if (primaryRes.configured && !primaryRes.ok && primaryRes.error?.message) {
       warnings.push(`${dbLabel}: ${primaryRes.error.message}`);
     }
     if (proofRes.configured && !proofRes.ok && proofRes.error?.message) {
-      warnings.push(`Second Supabase: ${proofRes.error.message}`);
+      warnings.push(`${proofDbLabel}: ${proofRes.error.message}`);
     }
 
     return res.status(200).json({
       success: !primaryRes.configured || Boolean(primaryRes.ok),
       mode,
       mainDbBackend: dbLabel,
+      proofDbBackend: proofDbLabel,
       deletedOrdersCount: primaryRes.deletedCount || 0,
       deletedProofsCount: proofRes.deletedCount || 0,
       primaryDeleted: Boolean(primaryRes.ok),

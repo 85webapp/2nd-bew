@@ -327,6 +327,7 @@ export interface ConsentProofRecord {
   receivedTimestampIST: string;
   userAgent: string;
   ipAddress: string;
+  recordHash?: string;
   rawProof?: Record<string, any>;
   createdAt: string;
   storageProvider?: string;

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Consent Proof Audit & Search View (Settings -> Proof)
- * Displays append-only consent proof logs stored in the second Supabase database,
+ * Displays append-only consent proof logs stored in Neon PostgreSQL (PROOF_DATABASE_URL),
  * supports searching by unique ID (cot_har_<N>, consentId, documentId) or customer name,
  * full detail inspection, and single-click PDF download.
  */
@@ -297,6 +297,15 @@ export const ConsentProofView: React.FC = () => {
                 <span className="font-mono text-[11px] text-slate-700 break-all">{selectedProof.userAgent || '—'}</span>
               </div>
             </div>
+            {selectedProof.recordHash && (
+              <div className="flex items-start gap-2 bg-emerald-50/60 rounded-lg p-2.5 border border-emerald-200">
+                <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <span className="text-[10px] uppercase font-bold text-emerald-700 block">Verification SHA-256 Record Hash</span>
+                  <span className="font-mono text-[11px] text-emerald-950 break-all">{selectedProof.recordHash}</span>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -409,7 +418,7 @@ export const ConsentProofView: React.FC = () => {
 
       {!configured && !loading && (
         <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900">
-          <strong>Second Supabase DB:</strong> Add <code className="bg-white px-1 py-0.5 rounded border border-amber-200">SECOND_SUPABASE_URL</code> and <code className="bg-white px-1 py-0.5 rounded border border-amber-200">SECOND_SUPABASE_SERVICE_ROLE_KEY</code> (or <code className="bg-white px-1 py-0.5 rounded border border-amber-200">SECOND_SUPABASE_ANON_KEY</code>) in Vercel Environment Variables to store consent proofs permanently in your second Supabase database.
+          <strong>Proof Database (Neon PostgreSQL):</strong> Set <code className="bg-white px-1 py-0.5 rounded border border-amber-200">PROOF_DATABASE_URL</code> in your server environment variables to store consent proofs permanently in <code className="bg-white px-1 py-0.5 rounded border border-amber-200">consent_proof_logs</code>.
         </div>
       )}
 

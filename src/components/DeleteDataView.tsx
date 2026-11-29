@@ -63,7 +63,10 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
   const loadRemoteOrders = async () => {
     setIsLoading(true);
     try {
-      const res = await fetch('/api/orders');
+      const res = await fetch('/api/orders', {
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache' }
+      });
       if (res.ok) {
         const data = await res.json();
         if (data?.success && Array.isArray(data.orders)) {
@@ -216,7 +219,7 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
               : `${idsToDelete.length} Selected Record(s) Permanently Deleted`,
           detail: `Removed ${deletedOrdersCount} order record(s)${
             deleteProofsAlso ? ` and ${deletedProofsCount} consent proof record(s)` : ''
-          } from Supabase. Tables and columns remain intact for incoming orders.`
+          } from Neon PostgreSQL. Tables and columns remain intact for incoming orders.`
         });
       }
 
@@ -248,10 +251,10 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
           </button>
           <div className="min-w-0">
             <h1 className="text-base sm:text-lg font-bold text-slate-900 tracking-tight truncate">
-              Supabase Storage & Data Deletion
+              Database Storage & Data Deletion
             </h1>
             <p className="text-xs text-slate-500">
-              Permanently erase stored rows to free Supabase storage while preserving database tables and columns.
+              Permanently erase stored rows to free Neon PostgreSQL storage while preserving tables and columns.
             </p>
           </div>
         </div>
@@ -288,7 +291,7 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
             </span>
           </div>
           <p className="text-xs text-slate-500 mt-1">
-            Pick specific customer records or toggle All to remove selected rows from Supabase.
+            Pick specific customer records or toggle All to remove selected rows from Neon PostgreSQL.
           </p>
         </button>
 
@@ -358,16 +361,16 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
                   ? pendingMode === 'all'
                     ? 'Are you sure you want to delete all data?'
                     : 'Are you permanently delete data?'
-                  : 'Permanent from Supabase data is deleted'}
+                  : 'Permanent database records will be deleted'}
               </h2>
               <p className="text-xs text-slate-600 leading-relaxed">
                 {confirmStep === 'step1'
                   ? pendingMode === 'all'
-                    ? 'This will remove all stored order records from Supabase. Database tables and columns will stay intact so future incoming payloads continue saving normally.'
-                    : `You have selected ${selectedIds.size} record(s) to permanently delete from Supabase to free storage.`
+                    ? 'This will remove all stored order records from Neon PostgreSQL. Database tables and columns will stay intact so future incoming payloads continue saving normally.'
+                    : `You have selected ${selectedIds.size} record(s) to permanently delete from Neon PostgreSQL to free storage.`
                   : pendingMode === 'all'
-                  ? 'Final confirmation: all stored rows in Supabase will be permanently erased and cannot be undone.'
-                  : `Final confirmation: ${selectedIds.size} selected record(s) in Supabase will be permanently erased and cannot be undone.`}
+                  ? 'Final confirmation: all stored rows in Neon PostgreSQL will be permanently erased and cannot be undone.'
+                  : `Final confirmation: ${selectedIds.size} selected record(s) in Neon PostgreSQL will be permanently erased and cannot be undone.`}
               </p>
             </div>
           </div>
@@ -380,7 +383,7 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
               disabled={isDeleting}
               className="w-4 h-4 rounded border-slate-300 text-red-600 focus:ring-red-500"
             />
-            <span>Also remove matching consent proof records from Second Supabase (consent_proof_logs)</span>
+            <span>Also remove matching consent proof records from Proof DB (PROOF_DATABASE_URL • consent_proof_logs)</span>
           </label>
 
           <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
@@ -435,7 +438,7 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
             <div className="space-y-1">
               <h2 className="text-base font-bold text-slate-900">All Data Erase</h2>
               <p className="text-xs text-slate-600 leading-relaxed max-w-2xl">
-                Permanently deletes every existing record from Supabase (<code className="text-[11px] bg-slate-100 px-1 py-0.5 rounded">orders</code> and optionally matching <code className="text-[11px] bg-slate-100 px-1 py-0.5 rounded">consent_proof_logs</code>) to reclaim database storage. Tables, schemas, and columns are preserved so new incoming orders save automatically.
+                Permanently deletes every existing record from Neon PostgreSQL (<code className="text-[11px] bg-slate-100 px-1 py-0.5 rounded">orders</code> and optionally matching <code className="text-[11px] bg-slate-100 px-1 py-0.5 rounded">consent_proof_logs</code>) to reclaim database storage. Tables, schemas, and columns are preserved so new incoming orders save automatically.
               </p>
             </div>
           </div>
@@ -516,7 +519,7 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
               <div className="text-sm font-semibold text-slate-700">No Records Found</div>
               <p className="text-xs text-slate-500">
                 {remoteOrders.length === 0
-                  ? 'Supabase storage is clean. Incoming orders will appear here automatically.'
+                  ? 'Database storage is clean. Incoming orders will appear here automatically.'
                   : 'Try clearing your search query to view all records.'}
               </p>
             </div>

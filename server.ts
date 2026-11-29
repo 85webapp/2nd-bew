@@ -28,7 +28,9 @@ import {
   filterConsentProofs,
   generateConsentProofPdf,
   resolveProofSupabaseCredentials,
-  deleteProofsFromSecondSupabase
+  deleteProofsFromSecondSupabase,
+  ensureProofTablesReady,
+  isNeonProofConfigured
 } from './src/server/consentProofService.ts';
 import { structureLegalDraftWithGemini } from './src/server/aiLegalDraftService.ts';
 import {
@@ -58,7 +60,15 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.set('etag', false);
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+
+function setNoCacheHeaders(res: Response) {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
+}
 
 // NO HARD-CODING: Keys and secrets strictly loaded from environment variables
 const PRIVATE_DECRYPTION_KEY = process.env.PRIVATE_KEY || process.env.PRIVATE_DECRYPTION_KEY || process.env.MASTER_ENCRYPTION_KEY || process.env.MASTER_KEY || process.env.ENCRYPTION_KEY || '';
@@ -317,6 +327,20 @@ function decryptAES256(encryptedInput: any, keyString: string = MASTER_KEY): { s
  * Universal Decryptor: Tries all configured private/master keys against RSA, Hybrid RSA+AES, and AES-256 formats
  */
 function decryptSecurePayload(encryptedInput: any, explicitKey?: string): { success: boolean; data?: any; error?: string } {
+  // Allow genuinely unencrypted plain JSON object payloads (when no encryption envelope fields exist)
+  if (
+    typeof encryptedInput === 'object' &&
+    encryptedInput !== null &&
+    !encryptedInput.iv &&
+    !encryptedInput.cipher &&
+    !encryptedInput.ciphertext &&
+    !encryptedInput.encryptedData &&
+    !encryptedInput.encKey &&
+    !encryptedInput.key
+  ) {
+    return { success: true, data: encryptedInput };
+  }
+
   const keysToTry = Array.from(new Set([
     explicitKey,
     runtimeSyncedKey,
@@ -822,10 +846,13 @@ function timingSafeCompareSig(incomingRaw: string, expectedHex: string, expected
 }
 
 function verifyInboundHmac(req: Request, payload: any): { ok: boolean; hmacVerified: boolean; status?: number; error?: string } {
-  const incomingSig = (req.headers['x-submission-signature'] as string) ||
+  const incomingSig = (req.headers['x-hmac-secret'] as string) ||
+                      (req.headers['x-submission-signature'] as string) ||
                       (req.headers['x-hmac-signature'] as string) ||
                       (req.headers['x-signature'] as string) ||
                       (req.headers['x-webhook-signature'] as string) ||
+                      (req.headers['website_secret_key'] as string) ||
+                      (req.headers['authorization'] as string) ||
                       req.body?.signature ||
                       req.body?.hmac ||
                       req.body?.hmacSignature;
@@ -842,7 +869,7 @@ function verifyInboundHmac(req: Request, payload: any): { ok: boolean; hmacVerif
       ok: false,
       hmacVerified: false,
       status: 401,
-      error: 'Unauthorized: Missing HMAC signature (x-submission-signature / x-hmac-signature header or signature field required)'
+      error: 'Unauthorized: Missing HMAC signature (x-submission-signature / x-hmac-signature / x-hmac-secret header or signature field required)'
     };
   }
 
@@ -851,6 +878,26 @@ function verifyInboundHmac(req: Request, payload: any): { ok: boolean; hmacVerif
   }
 
   try {
+    const cleanedIncoming = String(incomingSig).replace(/^Bearer\s+/i, '').replace(/^sha256=/i, '').trim();
+    const secrets = Array.from(new Set([
+      configuredHmacSecret,
+      process.env.PRIVATE_DECRYPTION_KEY,
+      process.env.MASTER_ENCRYPTION_KEY,
+      process.env.MASTER_KEY
+    ].filter((s): s is string => Boolean(s && s.trim()))));
+
+    // Strict: if SUBMISSION_HMAC_SECRET is explicitly configured, verify with it first (and only fall back if not set)
+    const secretsToCheck = configuredHmacSecret ? [configuredHmacSecret] : secrets;
+
+    // 1. Direct shared-secret header comparison (Website 1 sending x-hmac-secret / website_secret_key)
+    for (const secret of secretsToCheck) {
+      const a = Buffer.from(cleanedIncoming, 'utf8');
+      const b = Buffer.from(secret.trim(), 'utf8');
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        return { ok: true, hmacVerified: true };
+      }
+    }
+
     const payloadStr = typeof payload === 'string' ? payload : JSON.stringify(payload);
     const timestamp = req.body?.timestamp || (req.headers['x-timestamp'] as string) || (req.headers['x-submission-timestamp'] as string);
     const rawBody = (req as any).rawBody as string | undefined;
@@ -871,21 +918,11 @@ function verifyInboundHmac(req: Request, payload: any): { ok: boolean; hmacVerif
       candidateMessages.push(JSON.stringify(bodyWithoutSig));
     }
 
-    const secrets = Array.from(new Set([
-      configuredHmacSecret,
-      process.env.PRIVATE_DECRYPTION_KEY,
-      process.env.MASTER_ENCRYPTION_KEY,
-      process.env.MASTER_KEY
-    ].filter((s): s is string => Boolean(s && s.trim()))));
-
-    // Strict: if SUBMISSION_HMAC_SECRET is explicitly configured, verify with it first (and only fall back if not set)
-    const secretsToCheck = configuredHmacSecret ? [configuredHmacSecret] : secrets;
-
     for (const secret of secretsToCheck) {
       for (const msg of candidateMessages) {
         const hex = crypto.createHmac('sha256', secret).update(msg, 'utf8').digest('hex');
         const b64 = crypto.createHmac('sha256', secret).update(msg, 'utf8').digest('base64');
-        if (timingSafeCompareSig(String(incomingSig), hex, b64)) {
+        if (timingSafeCompareSig(cleanedIncoming, hex, b64)) {
           return { ok: true, hmacVerified: true };
         }
       }
@@ -1255,7 +1292,9 @@ app.get('/api/orders/receive', receiveEndpointDocs);
 
 async function handleReceiveOrder(req: Request, res: Response) {
   const body = req.body || {};
-  const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+  const rawIpHeader = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
+  const rawIpStr = Array.isArray(rawIpHeader) ? rawIpHeader[0] : String(rawIpHeader || '');
+  const clientIp = rawIpStr.includes(',') ? rawIpStr.split(',')[0].trim() : rawIpStr.trim();
 
   // Support multiple outer payload wrappers from Website 1
   let encryptedInput: any =
@@ -1287,8 +1326,14 @@ async function handleReceiveOrder(req: Request, res: Response) {
     });
   }
 
-  // 2. Decrypt Payload using Environment Private / Master Key
-  const decryptResult = decryptSecurePayload(encryptedInput);
+  // 2. Decrypt Payload using Environment Private / Master Key (or explicit header/body key if sent)
+  const explicitKey =
+    (req.headers['x-private-key'] as string) ||
+    (req.headers['x-master-key'] as string) ||
+    body.key ||
+    body.privateKey ||
+    undefined;
+  const decryptResult = decryptSecurePayload(encryptedInput, explicitKey);
   if (!decryptResult.success) {
     return res.status(422).json({
       success: false,
@@ -1297,8 +1342,8 @@ async function handleReceiveOrder(req: Request, res: Response) {
     });
   }
 
-  const rawDecryptedData = decryptResult.data;
-  if (!rawDecryptedData || typeof rawDecryptedData !== 'object') {
+  const decryptedObj = decryptResult.data;
+  if (!decryptedObj || typeof decryptedObj !== 'object') {
     return res.status(422).json({
       success: false,
       hmacVerified: hmacCheck.hmacVerified,
@@ -1306,33 +1351,71 @@ async function handleReceiveOrder(req: Request, res: Response) {
     });
   }
 
+  // Merge outer wrapper identifiers/consentProof if Website 1 sent them beside body.payload
+  const rawDecryptedData: Record<string, any> = {
+    ...(body.orderId && !decryptedObj.orderId ? { orderId: body.orderId } : {}),
+    ...(body.docketId && !decryptedObj.docketId ? { docketId: body.docketId } : {}),
+    ...(body.consentProof && !decryptedObj.consentProof ? { consentProof: body.consentProof } : {}),
+    ...(body.consent_proof && !decryptedObj.consent_proof ? { consent_proof: body.consent_proof } : {}),
+    ...(body.proofData && !decryptedObj.proofData ? { proofData: body.proofData } : {}),
+    ...(body.proof && !decryptedObj.proof ? { proof: body.proof } : {}),
+    ...decryptedObj
+  };
+
   // Separate consent checkboxes + consentProof from main order/agreement/debit payload
   const { consentProof, sanitizedOrderData: baseOrderData } = extractAndSeparateConsentProof(rawDecryptedData, {
-    clientIp: Array.isArray(clientIp) ? clientIp[0] : String(clientIp || ''),
+    clientIp,
     userAgent: String(req.headers['user-agent'] || '')
   });
 
+  const pickRealName = (...vals: any[]): string => {
+    for (const v of vals) {
+      if (typeof v !== 'string') continue;
+      const t = v.trim();
+      if (!t || /^(client|customer|n\/a|na|unknown|none|null|undefined|-+)$/i.test(t)) continue;
+      return t;
+    }
+    return '';
+  };
+
   const initialHints = extractMainDocumentBlockHints(baseOrderData);
+  const initialFormData = (baseOrderData.formData && typeof baseOrderData.formData === 'object' ? baseOrderData.formData : null) ||
+    (baseOrderData.fields && typeof baseOrderData.fields === 'object' ? baseOrderData.fields : null) ||
+    (baseOrderData.answers && typeof baseOrderData.answers === 'object' ? baseOrderData.answers : null) ||
+    {};
   const initialParty1 = baseOrderData.legalData?.party1 || baseOrderData.party1 || {};
   const initialOrderId = (
     baseOrderData.orderId ||
     baseOrderData.id ||
     baseOrderData.order_id ||
+    baseOrderData.docketId ||
     initialHints.orderid ||
     consentProof?.documentId ||
     consentProof?.draftReferenceId ||
     ''
   ).toString().trim() || `CTC-2026-${Math.floor(2020 + (systemAuditTrail.length || 0) + (activeOrdersStore.length || 0))}`;
   const initialClientName =
-    baseOrderData.clientName ||
-    baseOrderData.customerName ||
-    initialParty1.fullName ||
-    initialParty1.name ||
-    initialHints.clientname ||
-    initialHints.customername ||
-    initialHints.firstparty ||
-    baseOrderData.registrationData?.applicantName ||
-    'Client';
+    pickRealName(
+      baseOrderData.clientName,
+      baseOrderData.customerName,
+      baseOrderData.fullName,
+      initialParty1.fullName,
+      initialParty1.name,
+      baseOrderData.party1Name,
+      baseOrderData.firstParty,
+      baseOrderData.landlordName,
+      baseOrderData.applicantName,
+      initialFormData.clientName,
+      initialFormData.customerName,
+      initialFormData.applicantName,
+      initialFormData.fullName,
+      initialFormData.name,
+      initialHints.clientname,
+      initialHints.customername,
+      initialHints.firstparty,
+      initialHints.applicantname,
+      baseOrderData.registrationData?.applicantName
+    ) || 'Client';
 
   if (consentProof) {
     consentProof.orderId = initialOrderId;
@@ -1344,10 +1427,17 @@ async function handleReceiveOrder(req: Request, res: Response) {
       consentProof.rawProof.documentId = consentProof.documentId;
       consentProof.rawProof.customerName = consentProof.customerName;
     }
-    consentProofsStore.unshift(consentProof);
+    const existingProofIdx = consentProofsStore.findIndex(
+      (p) => p.id === consentProof.id || (consentProof.consentId && p.consentId === consentProof.consentId)
+    );
+    if (existingProofIdx >= 0) {
+      consentProofsStore[existingProofIdx] = consentProof;
+    } else {
+      consentProofsStore.unshift(consentProof);
+    }
   }
 
-  // Run Gemini AI formatting (3.5s cap), Second Supabase consent proof write, and Media upload IN PARALLEL
+  // Run Gemini AI formatting (3.5s cap), Neon Proof PostgreSQL write (PROOF_DATABASE_URL), and Media upload IN PARALLEL
   const [aiSettled, proofSettled, mediaSettled] = await Promise.allSettled([
     process.env.GEMINI_API_KEY?.trim()
       ? structureLegalDraftWithGemini(baseOrderData, { timeoutMs: 3500, singleAttempt: true })
@@ -1369,11 +1459,8 @@ async function handleReceiveOrder(req: Request, res: Response) {
 
   const consentProofSaveResult: { saved: boolean; error?: any; tableName?: string } =
     proofSettled.status === 'fulfilled' ? proofSettled.value : { saved: false, error: proofSettled.reason };
-  if (consentProof) {
-    const { cleanUrl: proofUrl, key: proofKey } = resolveProofSupabaseCredentials();
-    if (proofUrl && proofKey && !consentProofSaveResult.saved) {
-      console.error('PROOF SUPABASE INSERT ERROR:', consentProofSaveResult.error);
-    }
+  if (consentProof && isNeonProofConfigured() && !consentProofSaveResult.saved) {
+    console.error('[Neon Proof PostgreSQL] Consent proof insert error:', consentProofSaveResult.error);
   }
 
   console.log('--- RECEIVED & DECRYPTED PAYLOAD (ORDER SANITIZED) ---', orderData);
@@ -1430,22 +1517,45 @@ async function handleReceiveOrder(req: Request, res: Response) {
 
   const party1Obj = orderData.legalData?.party1 || orderData.party1 || {};
   const party2Obj = orderData.legalData?.party2 || orderData.party2 || undefined;
+  const formDataObj =
+    (orderData.formData && typeof orderData.formData === 'object' ? orderData.formData : null) ||
+    (orderData.fields && typeof orderData.fields === 'object' ? orderData.fields : null) ||
+    (orderData.answers && typeof orderData.answers === 'object' ? orderData.answers : null) ||
+    {};
 
   const clientName =
-    orderData.clientName ||
-    orderData.customerName ||
-    party1Obj.fullName ||
-    party1Obj.name ||
-    blockHints.clientname ||
-    blockHints.customername ||
-    blockHints.firstparty ||
-    orderData.registrationData?.applicantName ||
-    party2Obj?.fullName ||
-    'Client';
+    pickRealName(
+      orderData.clientName,
+      orderData.customerName,
+      orderData.fullName,
+      party1Obj.fullName,
+      party1Obj.name,
+      orderData.party1Name,
+      orderData.firstParty,
+      orderData.landlordName,
+      orderData.applicantName,
+      formDataObj.clientName,
+      formDataObj.customerName,
+      formDataObj.applicantName,
+      formDataObj.fullName,
+      formDataObj.name,
+      blockHints.clientname,
+      blockHints.customername,
+      blockHints.firstparty,
+      blockHints.applicantname,
+      orderData.registrationData?.applicantName,
+      party2Obj?.fullName,
+      initialClientName
+    ) || 'Client';
 
   const clientPhone =
     orderData.clientPhone ||
+    orderData.phone ||
+    orderData.mobile ||
     party1Obj.phone ||
+    formDataObj.clientPhone ||
+    formDataObj.phone ||
+    formDataObj.mobile ||
     blockHints.clientphone ||
     blockHints.phone ||
     orderData.registrationData?.contactNumber ||
@@ -1454,7 +1564,10 @@ async function handleReceiveOrder(req: Request, res: Response) {
 
   const clientEmail =
     orderData.clientEmail ||
+    orderData.email ||
     party1Obj.email ||
+    formDataObj.clientEmail ||
+    formDataObj.email ||
     blockHints.clientemail ||
     blockHints.email ||
     orderData.registrationData?.email ||
@@ -1729,8 +1842,10 @@ async function handleReceiveOrder(req: Request, res: Response) {
     storageProvider: uploadResult.provider,
     telegramNotification: notificationEntry.status,
     hmacVerified: hmacCheck.hmacVerified,
+    mainDbBackend: isNeonMainDocConfigured() ? 'Neon PostgreSQL (DATABASE_URL)' : 'Primary Supabase',
+    proofDbBackend: 'Neon PostgreSQL (PROOF_DATABASE_URL)',
     supabaseSaved: supabaseResult.saved,
-    supabaseWarning: !supabaseResult.saved && supabaseResult.error ? (supabaseResult.error.message || 'Primary Supabase host unreachable') : null,
+    supabaseWarning: !supabaseResult.saved && supabaseResult.error ? (supabaseResult.error.message || 'Main DB unreachable') : null,
     supabaseError: supabaseResult.error || null,
     consentProofDetected: Boolean(consentProof),
     consentProofSaved: consentProofSaveResult.saved,
@@ -1748,12 +1863,33 @@ app.post('/api/orders/receive', handleReceiveOrder);
 
 // Centralized Orders Retrieval Endpoint for Admin Panel (Fetches from Neon PostgreSQL / Supabase + Active Store)
 app.get('/api/orders', async (_req: Request, res: Response) => {
+  setNoCacheHeaders(res);
   const useNeonMainDb = isNeonMainDocConfigured();
   const candidates = resolvePrimarySupabaseCandidates();
   const orderMap = new Map<string, any>();
 
+  const upsertIntoMap = (ord: any) => {
+    if (!ord?.id) return;
+    const prev = orderMap.get(ord.id);
+    if (!prev) {
+      orderMap.set(ord.id, ord);
+      return;
+    }
+    const prevTime = Date.parse(prev.updatedAt || prev.createdAt || '0') || 0;
+    const ordTime = Date.parse(ord.updatedAt || ord.createdAt || '0') || 0;
+    const preferPrev = (Boolean(prev.stampData?.verified) && !ord.stampData?.verified) || prevTime > ordTime;
+    orderMap.set(ord.id, preferPrev ? prev : ord);
+  };
+
+  const sortOrdersDesc = (list: any[]) =>
+    list.sort((a, b) => {
+      const ta = Date.parse(a?.createdAt || a?.updatedAt || '0') || 0;
+      const tb = Date.parse(b?.createdAt || b?.updatedAt || '0') || 0;
+      return tb - ta;
+    });
+
   // 1. Load active in-memory store orders
-  activeOrdersStore.forEach((o) => orderMap.set(o.id, o));
+  activeOrdersStore.forEach(upsertIntoMap);
 
   let warning: string | null = null;
 
@@ -1761,13 +1897,13 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
     const neonRes = await fetchMainDocumentOrdersFromNeon();
     if (neonRes.ok) {
       for (const ord of neonRes.orders) {
-        if (ord?.id) orderMap.set(ord.id, ord);
+        upsertIntoMap(ord);
       }
     } else if (neonRes.error?.message) {
       warning = neonRes.error.message;
       console.warn('[GET /api/orders] Neon PostgreSQL read issue:', warning);
     }
-    const allOrders = Array.from(orderMap.values());
+    const allOrders = sortOrdersDesc(Array.from(orderMap.values()));
     return res.json({
       success: true,
       storage: 'Neon PostgreSQL',
@@ -1944,6 +2080,7 @@ app.post('/api/orders/delete', async (req: Request, res: Response) => {
             idSet.has(String(p.orderId || '')) ||
             idSet.has(String(p.documentId || '')) ||
             idSet.has(String(p.draftReferenceId || '')) ||
+            idSet.has(String(p.consentId || '')) ||
             idSet.has(String(p.id || ''))
           ) {
             consentProofsStore.splice(i, 1);
@@ -1971,18 +2108,18 @@ app.post('/api/orders/delete', async (req: Request, res: Response) => {
 
     const warnings: string[] = [];
     if (primaryRes.configured && !primaryRes.ok && primaryRes.error?.message) {
-      warnings.push(`Primary Supabase: ${primaryRes.error.message}`);
+      warnings.push(`Main DB: ${primaryRes.error.message}`);
     }
     if (proofRes.configured && !proofRes.ok && proofRes.error?.message) {
-      warnings.push(`Second Supabase: ${proofRes.error.message}`);
+      warnings.push(`Proof DB (PROOF_DATABASE_URL): ${proofRes.error.message}`);
     }
 
     systemAuditTrail.unshift({
       id: `log-${Date.now()}`,
       timestamp: new Date().toISOString(),
-      type: 'supabase_data_deleted',
+      type: 'database_data_deleted',
       message: mode === 'all'
-        ? `Permanent deletion executed across all Supabase records (orders=${primaryRes.deletedCount}, proofs=${proofRes.deletedCount}). Tables preserved.`
+        ? `Permanent deletion executed across stored records (orders=${primaryRes.deletedCount}, proofs=${proofRes.deletedCount}). Tables preserved.`
         : `Permanent deletion executed for ${sanitizedIds.length} selected record(s) (orders=${primaryRes.deletedCount}, proofs=${proofRes.deletedCount}).`,
       status: 'success'
     });
@@ -2128,7 +2265,7 @@ app.post('/api/webhook/website-a', async (req: Request, res: Response) => {
     if (!consentProof.documentId) consentProof.documentId = orderId;
     consentProofsStore.unshift(consentProof);
     saveConsentProofToSecondSupabase(consentProof).catch((err) => {
-      console.error('PROOF SUPABASE INSERT ERROR (webhook):', err);
+      console.error('NEON PROOF POSTGRESQL INSERT ERROR (webhook):', err);
     });
   }
 
@@ -2205,12 +2342,13 @@ app.post('/api/webhook/website-a', async (req: Request, res: Response) => {
   });
 });
 
-// ======================== CONSENT PROOF ROUTES (SECOND SUPABASE DB) ======================== //
+// ======================== CONSENT PROOF ROUTES (NEON PROOF_DATABASE_URL) ======================== //
 
-// List & search append-only consent proofs from Second Supabase + in-memory store
+// List & search append-only consent proofs from Neon PostgreSQL (PROOF_DATABASE_URL) + in-memory store
 app.get('/api/proofs', async (req: Request, res: Response) => {
+  setNoCacheHeaders(res);
   const q = String(req.query.q || req.query.search || '').trim();
-  const { cleanUrl, key, tableName } = resolveProofSupabaseCredentials();
+  const { tableName, configured: proofDbConfigured } = resolveProofSupabaseCredentials();
   const remote = await fetchConsentProofsFromSecondSupabase();
 
   const mergedMap = new Map<string, ConsentProofRecord>();
@@ -2227,7 +2365,7 @@ app.get('/api/proofs', async (req: Request, res: Response) => {
     if (!alreadyExists) {
       mergedMap.set(k, {
         ...local,
-        storageProvider: local.storageProvider || (cleanUrl && key ? 'Second Supabase DB' : 'Server Memory Cache')
+        storageProvider: local.storageProvider || (proofDbConfigured ? 'Neon PostgreSQL (PROOF_DATABASE_URL)' : 'Server Memory Cache')
       });
     }
   }
@@ -2241,7 +2379,8 @@ app.get('/api/proofs', async (req: Request, res: Response) => {
   const filtered = filterConsentProofs(allProofs, q);
   return res.json({
     success: true,
-    configured: Boolean(cleanUrl && key) && remote.configured,
+    configured: Boolean(proofDbConfigured),
+    storage: proofDbConfigured ? 'Neon PostgreSQL (PROOF_DATABASE_URL)' : 'Server Memory Cache',
     tableName,
     count: filtered.length,
     proofs: filtered,
@@ -2251,13 +2390,16 @@ app.get('/api/proofs', async (req: Request, res: Response) => {
 
 // Append-only endpoint for storing consent proof extracted from client-side URL/modal decryption
 app.post('/api/proofs', async (req: Request, res: Response) => {
+  setNoCacheHeaders(res);
   try {
     const body = req.body || {};
-    const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+    const rawIpHeader = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
+    const rawIpStr = Array.isArray(rawIpHeader) ? rawIpHeader[0] : String(rawIpHeader || '');
+    const clientIp = rawIpStr.includes(',') ? rawIpStr.split(',')[0].trim() : rawIpStr.trim();
     const candidate = body.consentProof ? body : { consentProof: body };
 
     const { consentProof } = extractAndSeparateConsentProof(candidate, {
-      clientIp: Array.isArray(clientIp) ? clientIp[0] : String(clientIp || ''),
+      clientIp,
       userAgent: String(req.headers['user-agent'] || '')
     });
 
@@ -2265,12 +2407,22 @@ app.post('/api/proofs', async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'Valid consentProof data is required' });
     }
 
-    consentProofsStore.unshift(consentProof);
+    const existingIdx = consentProofsStore.findIndex(
+      (p) => p.id === consentProof.id || (consentProof.consentId && p.consentId === consentProof.consentId)
+    );
+    if (existingIdx >= 0) {
+      consentProofsStore[existingIdx] = consentProof;
+    } else {
+      consentProofsStore.unshift(consentProof);
+    }
+
     const saveRes = await saveConsentProofToSecondSupabase(consentProof);
 
     return res.json({
       success: true,
+      storage: isNeonProofConfigured() ? 'Neon PostgreSQL (PROOF_DATABASE_URL)' : 'Server Memory Cache',
       proof: consentProof,
+      savedToProofDb: saveRes.saved,
       savedToSecondSupabase: saveRes.saved,
       error: saveRes.error || null
     });
@@ -2281,6 +2433,7 @@ app.post('/api/proofs', async (req: Request, res: Response) => {
 
 // Generate and download clean PDF containing full stored proof data for a record
 async function handleProofPdfRequest(req: Request, res: Response) {
+  setNoCacheHeaders(res);
   try {
     let proofRecord: ConsentProofRecord | null = null;
     const idQuery = String(req.query.id || req.query.consentId || req.query.draftReferenceId || '').trim();
@@ -2408,14 +2561,17 @@ app.post('/api/esign/trigger', (req: Request, res: Response) => {
 
 // System Status endpoint
 app.get('/api/system/status', (_req: Request, res: Response) => {
+  setNoCacheHeaders(res);
   res.json({
     status: 'ONLINE',
-    masterKeyConfigured: true,
-    masterKeyHash: crypto.createHash('sha256').update(MASTER_KEY).digest('hex').substring(0, 16) + '...',
+    masterKeyConfigured: Boolean(MASTER_KEY),
+    masterKeyHash: MASTER_KEY ? crypto.createHash('sha256').update(MASTER_KEY).digest('hex').substring(0, 16) + '...' : null,
     telegramActive: Boolean(process.env.TELEGRAM_BOT_TOKEN),
     cloudinaryConfigured: Boolean(process.env.CLOUDINARY_CLOUD_NAME || process.env.CLOUDINARY_URL),
     databaseConfigured: isNeonMainDocConfigured() || Boolean(process.env.SUPABASE_URL),
-    mainDbBackend: isNeonMainDocConfigured() ? 'Neon PostgreSQL' : 'Primary Supabase',
+    mainDbBackend: isNeonMainDocConfigured() ? 'Neon PostgreSQL (DATABASE_URL)' : 'Primary Supabase',
+    proofDatabaseConfigured: isNeonProofConfigured(),
+    proofDbBackend: isNeonProofConfigured() ? 'Neon PostgreSQL (PROOF_DATABASE_URL)' : 'Not Configured',
     digilockerGateway: 'Active (UIDAI v2.1 Compliant)',
     aadhaarEsign: 'Active (NSDL/CDSL/eMudhra)',
     uptimeSeconds: Math.floor(process.uptime()),
@@ -2563,7 +2719,7 @@ async function setupViteOrStatic() {
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -2581,7 +2737,19 @@ async function setupViteOrStatic() {
         if (res.ok) {
           console.log('[Neon PostgreSQL] Main Document orders table verified/ready on startup.');
         } else if (res.configured) {
-          console.warn('[Neon PostgreSQL] Startup table init skipped/deferred:', res.error?.message || 'Unavailable');
+          console.warn('[Neon PostgreSQL] Startup Main Document table init deferred:', res.error?.message || 'Unavailable');
+        }
+      })
+      .catch(() => {});
+  }
+
+  if (isNeonProofConfigured()) {
+    ensureProofTablesReady()
+      .then((res) => {
+        if (res.ok) {
+          console.log('[Neon Proof PostgreSQL] public.consent_proof_logs table verified/ready on startup.');
+        } else if (res.configured) {
+          console.warn('[Neon Proof PostgreSQL] Startup Proof table init deferred:', res.error?.message || 'Unavailable');
         }
       })
       .catch(() => {});

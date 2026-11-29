@@ -284,10 +284,14 @@ export async function postConsentProofToServer(consentPayload: Record<string, an
 export async function fetchConsentProofs(searchQuery = ''): Promise<{
   proofs: ConsentProofRecord[];
   configured: boolean;
+  storage?: string;
   error?: string | null;
 }> {
   const qs = searchQuery.trim() ? `?q=${encodeURIComponent(searchQuery.trim())}` : '';
-  const res = await fetch(`/api/proofs${qs}`);
+  const res = await fetch(`/api/proofs${qs}`, {
+    cache: 'no-store',
+    headers: { 'Cache-Control': 'no-cache' }
+  });
   if (!res.ok) {
     throw new Error(`Failed to load consent proofs (HTTP ${res.status})`);
   }
@@ -295,6 +299,7 @@ export async function fetchConsentProofs(searchQuery = ''): Promise<{
   return {
     proofs: Array.isArray(data.proofs) ? data.proofs : [],
     configured: Boolean(data.configured),
+    storage: typeof data.storage === 'string' ? data.storage : undefined,
     error: data.error || null
   };
 }

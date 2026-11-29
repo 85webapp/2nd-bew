@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Vercel Serverless API Function: /api/proofs
- * Queries & appends immutable consent proof logs stored in the SECOND Supabase database.
+ * Queries & appends immutable consent proof logs stored in Neon PostgreSQL (PROOF_DATABASE_URL).
  */
 
 import {
@@ -11,7 +11,7 @@ import {
   saveConsentProofToSecondSupabase,
   fetchConsentProofsFromSecondSupabase,
   filterConsentProofs,
-  resolveProofSupabaseCredentials
+  isNeonProofConfigured
 } from './_consentProof.js';
 
 export default async function handler(req, res) {
@@ -19,6 +19,10 @@ export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', reqOrigin);
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
@@ -26,14 +30,15 @@ export default async function handler(req, res) {
 
   if (req.method === 'GET') {
     const q = String(req.query?.q || req.query?.search || '').trim();
-    const { cleanUrl, key, tableName } = resolveProofSupabaseCredentials();
+    const neonProofReady = isNeonProofConfigured();
     const { records, configured, error } = await fetchConsentProofsFromSecondSupabase();
     const filtered = filterConsentProofs(records, q);
 
     return res.status(200).json({
       success: true,
-      configured: Boolean(cleanUrl && key) && configured,
-      tableName,
+      configured: neonProofReady && configured,
+      storage: 'Neon PostgreSQL (PROOF_DATABASE_URL)',
+      tableName: 'consent_proof_logs',
       count: filtered.length,
       proofs: filtered,
       error: error || null
@@ -43,7 +48,8 @@ export default async function handler(req, res) {
   if (req.method === 'POST') {
     try {
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
-      const clientIp = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '');
+      const rawIp = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').trim();
+      const clientIp = rawIp.includes(',') ? rawIp.split(',')[0].trim() : rawIp;
       const userAgent = String(req.headers['user-agent'] || '');
 
       const candidate = body.consentProof ? body : { consentProof: body };
@@ -55,8 +61,11 @@ export default async function handler(req, res) {
       const saveRes = await saveConsentProofToSecondSupabase(consentProof);
       return res.status(200).json({
         success: true,
+        storage: 'Neon PostgreSQL (PROOF_DATABASE_URL)',
         proof: consentProof,
+        savedToProofDb: saveRes.saved,
         savedToSecondSupabase: saveRes.saved,
+        recordHash: saveRes.recordHash || consentProof.recordHash,
         error: saveRes.error || null
       });
     } catch (err) {

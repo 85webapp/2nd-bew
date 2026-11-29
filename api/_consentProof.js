@@ -3,11 +3,19 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Vercel Serverless Shared Helper for Consent Proof Extraction, Separation,
- * Second-Supabase Append-Only Persistence & PDF Generation.
+ * Neon PostgreSQL (PROOF_DATABASE_URL) Append-Only Persistence & PDF Generation.
  */
 
 import crypto from 'crypto';
 import PDFDocument from 'pdfkit';
+import {
+  isNeonProofConfigured,
+  ensureProofTablesReady,
+  insertConsentProofToNeon,
+  fetchConsentProofsFromNeon,
+  deleteProofsFromNeon,
+  computeProofRecordHash
+} from './_neonProofDoc.js';
 
 const CONSENT_STRIP_KEYS = new Set([
   'consentproof',
@@ -333,8 +341,18 @@ export function extractAndSeparateConsentProof(decryptedData, context = {}) {
       decryptedData.checkbox5 !== undefined ||
       decryptedData.allAccepted !== undefined ||
       cbContainer.checkbox1 !== undefined ||
+      cbContainer.checkbox2 !== undefined ||
+      cbContainer.checkbox3 !== undefined ||
+      cbContainer.checkbox4 !== undefined ||
+      cbContainer.checkbox5 !== undefined ||
+      cbContainer.cb1 !== undefined ||
+      cbContainer.cb2 !== undefined ||
+      cbContainer.cb3 !== undefined ||
+      cbContainer.cb4 !== undefined ||
+      cbContainer.cb5 !== undefined ||
       cbContainer.allAccepted !== undefined ||
       proofDocFlat.checkbox1 !== undefined ||
+      proofDocFlat.checkbox2 !== undefined ||
       proofDocFlat.allaccepted !== undefined
   );
 
@@ -395,22 +413,37 @@ export function extractAndSeparateConsentProof(decryptedData, context = {}) {
   const party1 = orderSource.legalData?.party1 || orderSource.party1 || decryptedData.legalData?.party1 || decryptedData.party1 || {};
   const party2 = orderSource.legalData?.party2 || orderSource.party2 || decryptedData.legalData?.party2 || decryptedData.party2 || {};
 
-  const customerName = String(
-    cpObj.customerName ||
-      cpObj.customer_name ||
-      cpObj.clientName ||
-      cpObj.userName ||
-      context.clientNameHint ||
-      orderSource.clientName ||
-      orderSource.customerName ||
-      decryptedData.clientName ||
-      decryptedData.customerName ||
-      party1.fullName ||
-      party1.name ||
-      orderSource.registrationData?.applicantName ||
-      party2.fullName ||
-      'Client'
-  ).trim();
+  const pickValidName = (...vals) => {
+    for (const v of vals) {
+      if (typeof v !== 'string') continue;
+      const t = v.trim();
+      if (!t || /^(client|customer|n\/a|na|unknown|none|null|undefined|-+)$/i.test(t)) continue;
+      return t;
+    }
+    return '';
+  };
+
+  const customerName =
+    pickValidName(
+      cpObj.customerName,
+      cpObj.customer_name,
+      cpObj.clientName,
+      cpObj.userName,
+      context.clientNameHint,
+      orderSource.clientName,
+      orderSource.customerName,
+      decryptedData.clientName,
+      decryptedData.customerName,
+      party1.fullName,
+      party1.name,
+      formDataObj.clientName,
+      formDataObj.customerName,
+      formDataObj.applicantName,
+      formDataObj.fullName,
+      formDataObj.name,
+      orderSource.registrationData?.applicantName,
+      party2.fullName
+    ) || 'Client';
 
   const draftReferenceId = String(
     cpObj.draftReferenceId ||
@@ -506,7 +539,7 @@ export function extractAndSeparateConsentProof(decryptedData, context = {}) {
       ''
   ).trim();
 
-  const ipAddress = String(
+  const rawIp = String(
     cpObj.ipAddress ||
       cpObj.ip_address ||
       decryptedData.ipAddress ||
@@ -514,6 +547,7 @@ export function extractAndSeparateConsentProof(decryptedData, context = {}) {
       context.clientIp ||
       ''
   ).trim();
+  const ipAddress = rawIp.includes(',') ? rawIp.split(',')[0].trim() : rawIp;
 
   const recordId = `proof_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
 
@@ -572,333 +606,55 @@ export function extractAndSeparateConsentProof(decryptedData, context = {}) {
     createdAt: serverTimestampUTC || nowUtc
   };
 
+  const recordHash = computeProofRecordHash(consentProof);
+  consentProof.recordHash = recordHash;
+  consentProof.rawProof.recordHash = recordHash;
+
   return { consentProof, sanitizedOrderData };
 }
 
-function extractProofSupabaseUrl(raw) {
-  let cleanUrl = String(raw || '').trim();
-  if (!cleanUrl) return '';
-  if ((cleanUrl.startsWith('"') && cleanUrl.endsWith('"')) || (cleanUrl.startsWith("'") && cleanUrl.endsWith("'"))) {
-    cleanUrl = cleanUrl.slice(1, -1).trim();
-  }
-  if (/^postgres(ql)?:\/\//i.test(cleanUrl) || !cleanUrl.startsWith('http')) {
-    const dbMatch = cleanUrl.match(/db\.([a-z0-9-]+)\.supabase\.co/i);
-    if (dbMatch && dbMatch[1]) return `https://${dbMatch[1]}.supabase.co`;
-    const poolerMatch = cleanUrl.match(/postgres\.([a-z0-9]{12,32})[:@]/i);
-    if (poolerMatch && poolerMatch[1]) return `https://${poolerMatch[1]}.supabase.co`;
-    if (/^[a-z0-9-]+\.supabase\.co/i.test(cleanUrl)) cleanUrl = `https://${cleanUrl}`;
-  }
-  return cleanUrl.replace(/\/+$/, '');
-}
-
-const DEAD_PROOF_HOST_CACHE = new Map();
-const DEAD_PROOF_HOST_TTL_MS = 60_000;
-
-async function fetchWithTimeout(url, options = {}, timeoutMs = 3200) {
-  let origin = '';
-  try {
-    origin = new URL(url).origin;
-    const cached = DEAD_PROOF_HOST_CACHE.get(origin);
-    if (cached && Date.now() <= cached.until) {
-      const err = new Error(cached.message);
-      err.code = cached.code;
-      throw err;
-    }
-  } catch (e) {
-    if (e?.code) throw e;
-  }
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...options, signal: controller.signal });
-  } catch (err) {
-    const code = err?.cause?.code || err?.code || '';
-    if (origin && /ENOTFOUND|EAI_AGAIN|ECONNREFUSED/i.test(`${code} ${err?.message || ''}`)) {
-      DEAD_PROOF_HOST_CACHE.set(origin, {
-        until: Date.now() + DEAD_PROOF_HOST_TTL_MS,
-        code,
-        message: err?.message || 'Second Supabase host unreachable'
-      });
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 export function resolveProofSupabaseCredentials() {
-  const rawUrl =
-    process.env.SECOND_SUPABASE_URL ||
-    process.env.NEXT_PUBLIC_SECOND_SUPABASE_URL ||
-    process.env.VITE_SECOND_SUPABASE_URL ||
-    process.env.SECOND_SUPABASE_REST_URL ||
-    process.env.PROOF_SUPABASE_URL ||
-    process.env.NEXT_PUBLIC_PROOF_SUPABASE_URL ||
-    process.env.CONSENT_SUPABASE_URL ||
-    process.env.SUPABASE_PROOF_URL ||
-    process.env.SECOND_SUPABASE_CONNECTION_STRING ||
-    process.env.PROOF_SUPABASE_CONNECTION_STRING ||
-    process.env.CONSENT_SUPABASE_CONNECTION_STRING ||
-    process.env.SECOND_DATABASE_URL ||
-    process.env.PROOF_DATABASE_URL ||
-    '';
-
-  const key =
-    process.env.SECOND_SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.SECOND_SUPABASE_ANON_KEY ||
-    process.env.SECOND_SUPABASE_KEY ||
-    process.env.PROOF_SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.CONSENT_SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.PROOF_SUPABASE_ANON_KEY ||
-    process.env.CONSENT_SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_PROOF_ANON_KEY ||
-    '';
-
-  const tableName = (process.env.SECOND_SUPABASE_TABLE || process.env.PROOF_SUPABASE_TABLE || 'consent_proof_logs').trim();
-  const cleanUrl = extractProofSupabaseUrl(rawUrl);
-
-  return { cleanUrl, key: key.trim(), tableName };
-}
-
-async function getProofTableColumns(cleanUrl, key, tableName) {
-  try {
-    const res = await fetchWithTimeout(
-      `${cleanUrl}/rest/v1/`,
-      {
-        method: 'GET',
-        headers: {
-          apikey: key,
-          Authorization: `Bearer ${key}`,
-          Accept: 'application/openapi+json'
-        }
-      },
-      2000
-    );
-    if (!res.ok) return null;
-    const spec = await res.json();
-    const props =
-      spec?.definitions?.[tableName]?.properties ||
-      spec?.components?.schemas?.[tableName]?.properties;
-    if (props && typeof props === 'object') return new Set(Object.keys(props));
-  } catch {}
-  return null;
+  const configured = isNeonProofConfigured();
+  return {
+    cleanUrl: configured ? 'neon://PROOF_DATABASE_URL' : '',
+    key: configured ? 'neon-ssl' : '',
+    tableName: 'consent_proof_logs',
+    configured
+  };
 }
 
 export async function saveConsentProofToSecondSupabase(proof) {
-  const { cleanUrl, key, tableName } = resolveProofSupabaseCredentials();
-  if (!cleanUrl || !key) {
+  if (!isNeonProofConfigured()) {
     return {
       saved: false,
-      tableName,
-      error: { message: 'Second Supabase credentials (SECOND_SUPABASE_URL / SECOND_SUPABASE_SERVICE_ROLE_KEY or SECOND_SUPABASE_ANON_KEY) not configured.' }
+      tableName: 'consent_proof_logs',
+      error: { message: 'PROOF_DATABASE_URL (Neon PostgreSQL) is not configured in server environment.' }
     };
   }
 
-  const fullFieldMap = {
-    id: proof.id,
-    consent_id: proof.consentId,
-    draft_reference_id: proof.draftReferenceId,
-    document_id: proof.documentId,
-    document_type: proof.documentType,
-    order_id: proof.orderId || proof.documentId || null,
-    customer_name: proof.customerName,
-    checkbox1: proof.checkboxes.checkbox1,
-    checkbox2: proof.checkboxes.checkbox2,
-    checkbox3: proof.checkboxes.checkbox3,
-    checkbox4: proof.checkboxes.checkbox4,
-    checkbox5: proof.checkboxes.checkbox5,
-    all_accepted: proof.checkboxes.allAccepted,
-    checkboxes: proof.checkboxes,
-    notice_version: proof.noticeVersion,
-    action_event: proof.actionEvent,
-    client_timestamp: proof.clientTimestamp || null,
-    server_timestamp_utc: proof.serverTimestampUTC,
-    server_timestamp_ist: proof.serverTimestampIST,
-    received_timestamp_utc: proof.receivedTimestampUTC,
-    received_timestamp_ist: proof.receivedTimestampIST,
-    user_agent: proof.userAgent || null,
-    ip_address: proof.ipAddress || null,
-    proof_data: proof.rawProof || proof,
-    payload: proof.rawProof || proof,
-    data: proof.rawProof || proof,
-    created_at: proof.createdAt || proof.receivedTimestampUTC
-  };
-
-  const existingCols = await getProofTableColumns(cleanUrl, key, tableName);
-  let rowPayload;
-  if (existingCols && existingCols.size > 0) {
-    rowPayload = {};
-    for (const [col, val] of Object.entries(fullFieldMap)) {
-      if (existingCols.has(col) && val !== undefined) rowPayload[col] = val;
-    }
-    for (const jsonCol of ['proof_data', 'payload', 'data']) {
-      if (existingCols.has(jsonCol) && !rowPayload[jsonCol]) rowPayload[jsonCol] = proof.rawProof || proof;
-    }
-  } else {
-    rowPayload = { ...fullFieldMap };
-  }
-
-  const loopDeadline = Date.now() + 4000;
-  for (let attempt = 0; attempt < 15; attempt++) {
-    if (Date.now() > loopDeadline) {
-      return { saved: false, tableName, error: { message: 'Second Supabase insert deadline exceeded (4s)' } };
-    }
-    try {
-      const supaRes = await fetchWithTimeout(
-        `${cleanUrl}/rest/v1/${encodeURIComponent(tableName)}`,
-        {
-          method: 'POST',
-          headers: {
-            apikey: key,
-            Authorization: `Bearer ${key}`,
-            'Content-Type': 'application/json',
-            Prefer: 'return=representation'
-          },
-          body: JSON.stringify(rowPayload)
-        },
-        3000
-      );
-
-      if (supaRes.ok) {
-        return { saved: true, tableName };
-      }
-
-      const errText = await supaRes.text();
-      let parsedErr;
-      try { parsedErr = JSON.parse(errText); } catch { parsedErr = { message: errText, status: supaRes.status }; }
-      const msg = parsedErr?.message || errText;
-
-      if (parsedErr?.code === '42501' || supaRes.status === 401 || supaRes.status === 403) {
-        parsedErr.hint =
-          parsedErr.hint ||
-          `Run in Second Supabase SQL Editor: GRANT USAGE ON SCHEMA public TO service_role, anon; GRANT SELECT, INSERT, DELETE ON public.${tableName} TO service_role;`;
-        return { saved: false, tableName, error: parsedErr };
-      }
-
-      const colMatch =
-        msg.match(/Could not find the '([^']+)' column/i) ||
-        msg.match(/column "([^"]+)" of relation "[^"]+" does not exist/i);
-      if (colMatch && colMatch[1] && colMatch[1] in rowPayload) {
-        const next = { ...rowPayload };
-        delete next[colMatch[1]];
-        rowPayload = next;
-        if (Object.keys(rowPayload).length === 0) return { saved: false, tableName, error: parsedErr };
-        continue;
-      }
-
-      if ((parsedErr?.code === '22P02' || /invalid input syntax/i.test(msg)) && 'id' in rowPayload) {
-        const next = { ...rowPayload };
-        delete next.id;
-        rowPayload = next;
-        continue;
-      }
-
-      return { saved: false, tableName, error: parsedErr };
-    } catch (err) {
-      const code = err?.cause?.code || err?.code || '';
-      const host = err?.cause?.hostname || err?.hostname || '';
-      const msg = [err?.message || 'Second Supabase network error', code ? `code=${code}` : '', host ? `host=${host}` : '']
-        .filter(Boolean)
-        .join(' ');
-      return { saved: false, tableName, error: { message: msg, code: code || undefined } };
-    }
-  }
-
-  return { saved: false, tableName, error: { message: 'Second Supabase insert failed after column retries' } };
-}
-
-function mapSupabaseProofRow(r) {
-  const safeJson = (v) => {
-    if (!v) return null;
-    if (typeof v === 'object') return v;
-    if (typeof v === 'string' && (v.trim().startsWith('{') || v.trim().startsWith('['))) {
-      try { return JSON.parse(v); } catch {}
-    }
-    return null;
-  };
-
-  const p = safeJson(r.proof_data) || safeJson(r.payload) || safeJson(r.data) || {};
-  const cb = safeJson(r.checkboxes) || safeJson(p.checkboxes) || {};
-
-  const cb1 = Boolean(r.checkbox1 ?? cb.checkbox1 ?? p.checkbox1);
-  const cb2 = Boolean(r.checkbox2 ?? cb.checkbox2 ?? p.checkbox2);
-  const cb3 = Boolean(r.checkbox3 ?? cb.checkbox3 ?? p.checkbox3);
-  const cb4 = Boolean(r.checkbox4 ?? cb.checkbox4 ?? p.checkbox4);
-  const cb5 = Boolean(r.checkbox5 ?? cb.checkbox5 ?? p.checkbox5);
-  const allAccepted = Boolean(r.all_accepted ?? cb.allAccepted ?? p.allAccepted ?? (cb1 && cb2 && cb3 && cb4 && cb5));
-
-  const serverUtc = String(r.server_timestamp_utc || p.serverTimestampUTC || r.created_at || '');
-  const serverIst = String(r.server_timestamp_ist || p.serverTimestampIST || (serverUtc ? formatTimestampIST(serverUtc) : ''));
-  const recvUtc = String(r.received_timestamp_utc || p.receivedTimestampUTC || r.created_at || serverUtc || '');
-  const recvIst = String(r.received_timestamp_ist || p.receivedTimestampIST || (recvUtc ? formatTimestampIST(recvUtc) : ''));
-
+  const res = await insertConsentProofToNeon(proof);
   return {
-    id: String(r.id || p.id || r.consent_id || `proof_${Date.now()}`),
-    consentId: String(r.consent_id || p.consentId || r.id || ''),
-    draftReferenceId: String(r.draft_reference_id || p.draftReferenceId || ''),
-    documentId: String(r.document_id || p.documentId || r.order_id || ''),
-    documentType: String(r.document_type || p.documentType || 'Legal Document'),
-    orderId: r.order_id || p.orderId || r.document_id || undefined,
-    customerName: String(r.customer_name || p.customerName || 'Client'),
-    checkboxes: {
-      checkbox1: cb1,
-      checkbox2: cb2,
-      checkbox3: cb3,
-      checkbox4: cb4,
-      checkbox5: cb5,
-      allAccepted,
-      ...(cb.labels ? { labels: cb.labels } : {})
-    },
-    noticeVersion: String(r.notice_version || p.noticeVersion || 'v1.0'),
-    actionEvent: String(r.action_event || p.actionEvent || 'I Agree & Submit'),
-    clientTimestamp: String(r.client_timestamp || p.clientTimestamp || ''),
-    serverTimestampUTC: serverUtc,
-    serverTimestampIST: serverIst,
-    receivedTimestampUTC: recvUtc,
-    receivedTimestampIST: recvIst,
-    userAgent: String(r.user_agent || p.userAgent || ''),
-    ipAddress: String(r.ip_address || p.ipAddress || ''),
-    rawProof: Object.keys(p).length > 0 ? p : r,
-    createdAt: String(r.created_at || serverUtc || recvUtc || new Date().toISOString()),
-    storageProvider: 'Second Supabase DB'
+    saved: Boolean(res.saved),
+    tableName: 'consent_proof_logs',
+    recordHash: res.recordHash || proof.recordHash,
+    error: res.saved ? undefined : { message: res.error || 'Neon proof insert failed', code: res.code }
   };
 }
 
 export async function fetchConsentProofsFromSecondSupabase() {
-  const { cleanUrl, key, tableName } = resolveProofSupabaseCredentials();
-  if (!cleanUrl || !key) {
+  if (!isNeonProofConfigured()) {
     return { records: [], configured: false };
   }
 
-  try {
-    const res = await fetchWithTimeout(
-      `${cleanUrl}/rest/v1/${encodeURIComponent(tableName)}?select=*&order=created_at.desc&limit=500`,
-      {
-        method: 'GET',
-        headers: {
-          apikey: key,
-          Authorization: `Bearer ${key}`,
-          'Content-Type': 'application/json'
-        }
-      }
-    );
-
-    if (!res.ok) {
-      return { records: [], configured: true, error: await res.text() };
-    }
-
-    const rows = await res.json();
-    return { records: (Array.isArray(rows) ? rows : []).map(mapSupabaseProofRow), configured: true };
-  } catch (err) {
-    const code = err?.cause?.code || err?.code || '';
-    const host = err?.cause?.hostname || err?.hostname || '';
-    const msg = [err?.message || 'Failed to fetch from second Supabase', code ? `code=${code}` : '', host ? `host=${host}` : '']
-      .filter(Boolean)
-      .join(' ');
-    return { records: [], configured: true, error: msg };
-  }
+  const res = await fetchConsentProofsFromNeon();
+  return {
+    records: res.proofs || [],
+    configured: Boolean(res.configured),
+    error: res.ok ? undefined : res.error
+  };
 }
+
+export { ensureProofTablesReady, isNeonProofConfigured };
 
 export function filterConsentProofs(records, searchQuery) {
   const q = String(searchQuery || '').trim().toLowerCase();
@@ -1002,7 +758,7 @@ export async function generateConsentProofPdf(proof) {
       drawSectionHeader('4. Client Environment & Network Metadata');
       drawKeyValueRow('IP Address', proof.ipAddress || '—');
       drawKeyValueRow('User Agent', proof.userAgent || '—');
-      drawKeyValueRow('Storage Provider', proof.storageProvider || 'Second Supabase DB (Append-Only)');
+      drawKeyValueRow('Storage Provider', proof.storageProvider || 'Neon PostgreSQL (PROOF_DATABASE_URL • Append-Only)');
 
       const coreProofKeys = new Set([
         'id', 'consentId', 'consent_id', 'draftReferenceId', 'draft_reference_id',
@@ -1012,7 +768,7 @@ export async function generateConsentProofPdf(proof) {
         'noticeVersion', 'notice_version', 'actionEvent', 'action_event',
         'clientTimestamp', 'client_timestamp', 'serverTimestampUTC', 'server_timestamp_utc',
         'serverTimestampIST', 'server_timestamp_ist', 'receivedTimestampUTC', 'receivedTimestampIST',
-        'userAgent', 'user_agent', 'ipAddress', 'ip_address'
+        'userAgent', 'user_agent', 'ipAddress', 'ip_address', 'recordHash'
       ]);
       const extraEntries = Object.entries(proof.rawProof || {}).filter(
         ([k, v]) => !coreProofKeys.has(k) && v !== undefined && v !== null && v !== ''
@@ -1026,19 +782,7 @@ export async function generateConsentProofPdf(proof) {
         });
       }
 
-      const canonicalJson = JSON.stringify({
-        consentId: proof.consentId,
-        draftReferenceId: proof.draftReferenceId,
-        documentId: proof.documentId,
-        customerName: proof.customerName,
-        checkboxes: proof.checkboxes,
-        noticeVersion: proof.noticeVersion,
-        actionEvent: proof.actionEvent,
-        clientTimestamp: proof.clientTimestamp,
-        serverTimestampUTC: proof.serverTimestampUTC,
-        ipAddress: proof.ipAddress
-      });
-      const digest = crypto.createHash('sha256').update(canonicalJson).digest('hex');
+      const digest = proof.recordHash || computeProofRecordHash(proof);
 
       drawSectionHeader(extraEntries.length > 0 ? '6. Verification Digest' : '5. Verification Digest');
       drawKeyValueRow('Record SHA-256 Digest', digest);
@@ -1065,87 +809,15 @@ export async function generateConsentProofPdf(proof) {
   });
 }
 
-export async function deleteProofsFromSecondSupabase({ mode, ids = [] }) {
-  const { cleanUrl, key, tableName } = resolveProofSupabaseCredentials();
-  if (!cleanUrl || !key) {
-    return { ok: false, configured: false, deletedCount: 0, tableName };
-  }
-
-  try {
-    if (mode === 'all') {
-      for (const filter of ['id=not.is.null', 'created_at=not.is.null']) {
-        const resp = await fetchWithTimeout(
-          `${cleanUrl}/rest/v1/${encodeURIComponent(tableName)}?${filter}`,
-          {
-            method: 'DELETE',
-            headers: {
-              apikey: key,
-              Authorization: `Bearer ${key}`,
-              Prefer: 'return=representation'
-            }
-          },
-          4500
-        );
-        if (resp.ok) {
-          const rows = await resp.json().catch(() => []);
-          return { ok: true, configured: true, tableName, deletedCount: Array.isArray(rows) ? rows.length : 0 };
-        }
-        const errText = await resp.text().catch(() => '');
-        let parsed;
-        try { parsed = JSON.parse(errText); } catch { parsed = { message: errText, status: resp.status }; }
-        if (parsed?.code === '42501' || resp.status === 401 || resp.status === 403) {
-          return { ok: false, configured: true, tableName, deletedCount: 0, error: parsed };
-        }
-      }
-      return { ok: false, configured: true, tableName, deletedCount: 0, error: { message: `Unable to delete all rows from ${tableName}` } };
-    }
-
-    if (mode === 'selected') {
-      const cleaned = Array.from(
-        new Set(
-          (ids || [])
-            .map((v) => String(v || '').trim())
-            .filter((s) => s.length > 0 && s.length <= 160)
-            .map((s) => `"${s.replace(/["\\]/g, '')}"`)
-        )
-      ).slice(0, 200);
-      if (cleaned.length === 0) {
-        return { ok: true, configured: true, tableName, deletedCount: 0 };
-      }
-      const inList = `(${cleaned.join(',')})`;
-      let totalDeleted = 0;
-      let anyOk = false;
-      for (const col of ['order_id', 'document_id', 'draft_reference_id', 'id']) {
-        const resp = await fetchWithTimeout(
-          `${cleanUrl}/rest/v1/${encodeURIComponent(tableName)}?${col}=in.${encodeURIComponent(inList)}`,
-          {
-            method: 'DELETE',
-            headers: {
-              apikey: key,
-              Authorization: `Bearer ${key}`,
-              Prefer: 'return=representation'
-            }
-          },
-          4000
-        );
-        if (resp.ok) {
-          anyOk = true;
-          const rows = await resp.json().catch(() => []);
-          if (Array.isArray(rows)) totalDeleted += rows.length;
-        }
-      }
-      return { ok: anyOk, configured: true, tableName, deletedCount: totalDeleted };
-    }
-  } catch (err) {
-    return {
-      ok: false,
-      configured: true,
-      tableName,
-      deletedCount: 0,
-      error: { message: err?.message || 'Second Supabase delete failed' }
-    };
-  }
-
-  return { ok: false, configured: true, tableName, deletedCount: 0 };
+export async function deleteProofsFromSecondSupabase(params) {
+  const res = await deleteProofsFromNeon(params);
+  return {
+    ok: Boolean(res.ok),
+    configured: Boolean(res.configured),
+    deletedCount: Number(res.deletedCount || 0),
+    tableName: 'consent_proof_logs',
+    error: res.ok ? undefined : res.error
+  };
 }
+
 

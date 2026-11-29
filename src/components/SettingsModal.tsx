@@ -328,10 +328,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>Zero Hard-Coding Discipline Active</span>
                   </div>
                   <p className="text-[11px] text-slate-600 leading-relaxed">
-                    All sensitive API keys, HMAC secrets (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">WEBSITE_SECRET_KEY</code>), private decryption keys (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">PRIVATE_KEY</code>), Main Document Neon PostgreSQL (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">DATABASE_URL</code> / <code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">NEON_DATABASE_URL</code>), Proof of Document Second Supabase (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">SECOND_SUPABASE_URL</code>, <code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">SECOND_SUPABASE_SERVICE_ROLE_KEY</code>), Cloudinary, Telegram, and Google AI Studio (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">GEMINI_API_KEY</code>) are strictly loaded from server environment variables and never exposed to the client.
+                    All sensitive API keys, HMAC secrets (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">WEBSITE_SECRET_KEY</code>), private decryption keys (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">PRIVATE_KEY</code>), Main Document Neon PostgreSQL (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">DATABASE_URL</code>), Proof of Document Neon PostgreSQL (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">PROOF_DATABASE_URL</code>), Cloudinary, Telegram, and Google AI Studio (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">GEMINI_API_KEY</code>) are strictly loaded from server environment variables and never exposed to the client.
                   </p>
                   <p className="text-[11px] text-slate-600 leading-relaxed">
-                    <strong>Zero PDF Storage:</strong> PDFs are dynamically rendered in-memory on demand when downloaded or printed. Main Document tables auto-initialize in Neon PostgreSQL while Proof logs stay cleanly separated in Second Supabase.
+                    <strong>Zero PDF Storage:</strong> PDFs are dynamically rendered in-memory on demand when downloaded or printed. Both Main Document tables (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">orders</code>) and Proof of Document logs (<code className="bg-white px-1 py-0.5 rounded text-blue-600 border border-slate-200">consent_proof_logs</code>) auto-initialize in separate Neon PostgreSQL databases.
                   </p>
                 </div>
 
@@ -339,7 +339,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="pt-2 flex justify-end">
                     <button
                       onClick={() => {
-                        if (confirm('Are you sure you want to clear local cache? (Supabase remote records will remain safe).')) {
+                        if (confirm('Are you sure you want to clear local cache? (Remote Neon PostgreSQL records will remain safe).')) {
                           onClearAllOrders();
                         }
                       }}

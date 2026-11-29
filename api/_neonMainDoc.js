@@ -46,18 +46,16 @@ function isDeadSupabaseHost(hostname) {
 
 export function resolveNeonConnectionConfig() {
   const candidates = [
+    ['DATABASE_URL', process.env.DATABASE_URL],
     ['NEON_DATABASE_URL', process.env.NEON_DATABASE_URL],
     ['NEON_POSTGRES_URL', process.env.NEON_POSTGRES_URL],
     ['MAIN_DOCUMENT_DATABASE_URL', process.env.MAIN_DOCUMENT_DATABASE_URL],
-    ['DATABASE_URL', process.env.DATABASE_URL],
     ['POSTGRES_URL', process.env.POSTGRES_URL],
     ['POSTGRES_PRISMA_URL', process.env.POSTGRES_PRISMA_URL],
     ['POSTGRES_URL_NON_POOLING', process.env.POSTGRES_URL_NON_POOLING],
     ['PG_CONNECTION_STRING', process.env.PG_CONNECTION_STRING],
     ['POSTGRESQL_URL', process.env.POSTGRESQL_URL]
   ];
-
-  let fallbackCandidate = null;
 
   for (const [envName, rawVal] of candidates) {
     const clean = stripWrappingQuotes(rawVal);
@@ -71,24 +69,17 @@ export function resolveNeonConnectionConfig() {
       if (isDeadSupabaseHost(parsed.hostname)) {
         continue;
       }
-      const isNeonHost = /neon\.tech/i.test(parsed.hostname) || envName.startsWith('NEON_');
-      const cfg = {
+      return {
         connectionString: clean,
         envName,
         hostname: parsed.hostname
       };
-      if (isNeonHost) {
-        return cfg;
-      }
-      if (!fallbackCandidate) {
-        fallbackCandidate = cfg;
-      }
     } catch {
       // Ignore malformed env values
     }
   }
 
-  return fallbackCandidate;
+  return null;
 }
 
 export function isNeonMainDocConfigured() {
@@ -114,19 +105,29 @@ function getOrCreateNeonPool() {
     isLocalHost = /^(localhost|127\.0\.0\.1|::1)$/i.test(u.hostname);
   } catch {}
 
-  const pool = new Pool({
-    connectionString: cfg.connectionString,
-    ssl: isLocalHost ? false : { rejectUnauthorized: false },
-    max: 5,
-    idleTimeoutMillis: 10000,
-    connectionTimeoutMillis: 4500,
-    query_timeout: 5000,
-    statement_timeout: 5000
-  });
+  let pool;
+  try {
+    pool = new Pool({
+      connectionString: cfg.connectionString,
+      ssl: isLocalHost ? false : { rejectUnauthorized: false },
+      max: 5,
+      idleTimeoutMillis: 10000,
+      connectionTimeoutMillis: 4500,
+      query_timeout: 5000,
+      statement_timeout: 5000
+    });
 
-  pool.on('error', (err) => {
-    console.warn('[Neon PostgreSQL] Idle client warning:', redactConnectionCredentials(err?.message || 'Pool error'));
-  });
+    pool.on('error', (err) => {
+      console.warn('[Neon PostgreSQL] Idle client warning:', redactConnectionCredentials(err?.message || 'Pool error'));
+    });
+  } catch {
+    console.warn('[Neon PostgreSQL] DB not connected — mock active');
+    pool = {
+      query: async () => ({ rows: [], rowCount: 0 }),
+      connect: async () => ({ query: async () => ({ rows: [], rowCount: 0 }), release: () => {} }),
+      on: () => {}
+    };
+  }
 
   POOL_CACHE.set(key, pool);
   return { pool, key, cfg };
@@ -318,6 +319,55 @@ function stripConsentKeysForMainDoc(obj) {
   return out;
 }
 
+function pickNonGenericName(...candidates) {
+  for (const cand of candidates) {
+    if (typeof cand !== 'string') continue;
+    const trimmed = cand.trim();
+    if (!trimmed) continue;
+    if (/^(client|customer|n\/a|na|unknown|none|null|undefined|-+)$/i.test(trimmed)) continue;
+    return trimmed;
+  }
+  return '';
+}
+
+function extractFieldFromNestedContainers(containers, keyRegex) {
+  for (const container of containers) {
+    if (!container) continue;
+    if (Array.isArray(container)) {
+      for (const item of container) {
+        if (!item || typeof item !== 'object') continue;
+        const label = String(item.label || item.name || item.key || item.title || item.heading || '');
+        const val = item.value ?? item.answer ?? item.text ?? item.content;
+        if (label && keyRegex.test(label) && typeof val === 'string' && val.trim()) {
+          return val.trim();
+        }
+        if (Array.isArray(item.fields)) {
+          const nested = extractFieldFromNestedContainers([item.fields], keyRegex);
+          if (nested) return nested;
+        }
+        if (Array.isArray(item.rows)) {
+          for (const row of item.rows) {
+            if (row && typeof row === 'object') {
+              const rLabel = String(row.label || row.key || row.name || '');
+              const rVal = row.value ?? row.val ?? row.answer;
+              if (rLabel && keyRegex.test(rLabel) && typeof rVal === 'string' && rVal.trim()) {
+                return rVal.trim();
+              }
+            }
+          }
+        }
+      }
+    } else if (typeof container === 'object') {
+      for (const [k, v] of Object.entries(container)) {
+        if (keyRegex.test(k) && typeof v === 'string' && v.trim()) {
+          return v.trim();
+        }
+      }
+    }
+  }
+  return '';
+}
+
 export function mapNeonOrderRowToOrder(r) {
   const pRaw =
     safeJsonParse(r.payload) ||
@@ -337,14 +387,15 @@ export function mapNeonOrderRowToOrder(r) {
   const pMedia = safeJsonParse(p.mediaUrls);
   const rBlocks = safeJsonParse(r.structured_blocks);
 
-  const resolvedId = r.docket_id || p.id || p.orderId || r.id;
-  const resolvedClientName = String(
-    r.client_name || r.customer_name || p.clientName || p.party1?.fullName || p.firstParty || 'Client'
-  );
-  const resolvedFormName = String(
-    r.form_name || p.formName || p.documentTitle || pLegal?.documentTitle || 'Legal Document'
-  );
-  const resolvedState = String(r.state || rLegal?.state || p.state || pLegal?.state || 'Delhi');
+  const nestedFormContainers = [
+    safeJsonParse(p.formData) || p.formData,
+    safeJsonParse(p.fields) || p.fields,
+    safeJsonParse(p.answers) || p.answers,
+    safeJsonParse(p.details) || p.details,
+    safeJsonParse(p.extraFields) || p.extraFields,
+    safeJsonParse(rLegal?.extraFields) || rLegal?.extraFields,
+    safeJsonParse(pLegal?.extraFields) || pLegal?.extraFields
+  ].filter(Boolean);
 
   const resolvedBlocks =
     (Array.isArray(rBlocks) ? rBlocks : null) ||
@@ -356,10 +407,98 @@ export function mapNeonOrderRowToOrder(r) {
       : null) ||
     undefined;
 
+  const allSearchContainers = [...nestedFormContainers, ...(resolvedBlocks ? [resolvedBlocks] : [])];
+
+  const resolvedId = r.docket_id || p.id || p.orderId || r.id;
+  const resolvedClientName =
+    pickNonGenericName(
+      r.client_name,
+      r.customer_name,
+      p.clientName,
+      p.customerName,
+      p.fullName,
+      p.name,
+      rLegal?.party1?.fullName,
+      pLegal?.party1?.fullName,
+      p.party1?.fullName,
+      p.party1Name,
+      p.firstParty,
+      p.landlordName,
+      p.applicantName,
+      p.deponentName,
+      rReg?.applicantName,
+      pReg?.applicantName,
+      extractFieldFromNestedContainers(
+        allSearchContainers,
+        /^(client.?name|customer.?name|applicant.?name|full.?name|party.?1.?name|first.?party|landlord.?name|owner.?name|deponent.?name|name)$/i
+      )
+    ) || 'Client';
+
+  const resolvedFormName = String(
+    r.form_name ||
+      p.formName ||
+      p.documentTitle ||
+      p.serviceTitle ||
+      rLegal?.documentTitle ||
+      pLegal?.documentTitle ||
+      rReg?.serviceTitle ||
+      pReg?.serviceTitle ||
+      'Legal Document'
+  );
+  const resolvedState = String(
+    r.state ||
+      rLegal?.state ||
+      p.state ||
+      pLegal?.state ||
+      extractFieldFromNestedContainers(allSearchContainers, /^(state|jurisdiction|execution.?state)$/i) ||
+      'Delhi'
+  );
+
+  const resolvedPhone = String(
+    r.client_phone ||
+      p.clientPhone ||
+      p.phone ||
+      p.mobile ||
+      p.contactNumber ||
+      rLegal?.party1?.phone ||
+      pLegal?.party1?.phone ||
+      p.party1?.phone ||
+      rReg?.contactNumber ||
+      pReg?.contactNumber ||
+      extractFieldFromNestedContainers(allSearchContainers, /(phone|mobile|contact|whatsapp)/i) ||
+      ''
+  );
+
+  const resolvedEmail = String(
+    r.client_email ||
+      p.clientEmail ||
+      p.email ||
+      rLegal?.party1?.email ||
+      pLegal?.party1?.email ||
+      p.party1?.email ||
+      rReg?.email ||
+      pReg?.email ||
+      extractFieldFromNestedContainers(allSearchContainers, /(email|e-mail)/i) ||
+      ''
+  );
+
+  const resolvedParty2Name = pickNonGenericName(
+    rLegal?.party2?.fullName,
+    pLegal?.party2?.fullName,
+    p.party2?.fullName,
+    p.party2Name,
+    p.secondParty,
+    p.tenantName,
+    extractFieldFromNestedContainers(
+      allSearchContainers,
+      /^(party.?2.?name|second.?party|tenant.?name|buyer.?name|licensee.?name)$/i
+    )
+  );
+
   const baseLegalData =
     rLegal ||
     pLegal ||
-    (p.party1 || p.party2 || p.clauses || resolvedBlocks
+    (p.party1 || p.party2 || p.clauses || resolvedBlocks || nestedFormContainers.length > 0
       ? {
           documentType: p.formType || p.documentType || 'custom_document',
           documentTitle: resolvedFormName,
@@ -369,14 +508,17 @@ export function mapNeonOrderRowToOrder(r) {
           executionPlace: p.executionPlace || resolvedState,
           party1: safeJsonParse(p.party1) || {
             fullName: resolvedClientName,
-            phone: String(r.client_phone || p.clientPhone || ''),
-            email: String(r.client_email || p.clientEmail || ''),
-            address: ''
+            phone: resolvedPhone,
+            email: resolvedEmail,
+            address: extractFieldFromNestedContainers(allSearchContainers, /^(address|party.?1.?address|current.?address)$/i) || ''
           },
-          party2: safeJsonParse(p.party2) || undefined,
+          party2:
+            safeJsonParse(p.party2) ||
+            (resolvedParty2Name ? { fullName: resolvedParty2Name, phone: '', email: '', address: '' } : undefined),
           propertyDetails: safeJsonParse(p.propertyDetails) || undefined,
           clauses: safeJsonParse(p.clauses) || p.clauses,
           witnesses: safeJsonParse(p.witnesses) || p.witnesses,
+          ...(p.formData || p.fields || p.answers ? { extraFields: p.formData || p.fields || p.answers } : {}),
           ...(resolvedBlocks ? { structuredBlocks: resolvedBlocks } : {})
         }
       : null);
@@ -392,8 +534,8 @@ export function mapNeonOrderRowToOrder(r) {
     id: String(resolvedId),
     referenceCode: String(r.reference_code || r.docket_id || p.referenceCode || resolvedId),
     clientName: resolvedClientName,
-    clientPhone: String(r.client_phone || p.clientPhone || p.party1?.phone || ''),
-    clientEmail: String(r.client_email || p.clientEmail || p.party1?.email || ''),
+    clientPhone: resolvedPhone,
+    clientEmail: resolvedEmail,
     formType: String(r.form_type || p.formType || 'custom_document'),
     formName: resolvedFormName,
     category: r.category || p.category || (rReg || pReg ? 'registration' : 'legal'),

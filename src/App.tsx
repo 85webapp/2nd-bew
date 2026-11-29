@@ -194,6 +194,29 @@ export default function App() {
     };
   }, []);
 
+  // Keep selectedOrder initialized and synchronized with the latest order snapshot
+  useEffect(() => {
+    if (orders.length === 0) return;
+    if (!selectedOrder) {
+      setSelectedOrder(orders[0]);
+      return;
+    }
+    const latest = orders.find((o) => o.id === selectedOrder.id);
+    if (latest && latest !== selectedOrder) {
+      setSelectedOrder(latest);
+    }
+  }, [orders, selectedOrder]);
+
+  // Persist order edits/creation to backend Neon PostgreSQL (/api/orders/:id) + legacy fallback
+  const persistOrderToBackend = (order: Order) => {
+    fetch(`/api/orders/${encodeURIComponent(order.id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(order)
+    }).catch(() => {});
+    syncOrderToSupabase(order);
+  };
+
   // Helper to merge remote orders into state only when actual changes exist & never clobber newer local edits
   const mergeRemoteOrders = (prev: Order[], incoming: Order[]): Order[] => {
     if (!Array.isArray(incoming) || incoming.length === 0) return prev;
@@ -216,8 +239,14 @@ export default function App() {
           (loc.updatedAt === srv.updatedAt &&
             loc.status === srv.status &&
             loc.clientName === srv.clientName &&
+            loc.clientPhone === srv.clientPhone &&
+            loc.clientEmail === srv.clientEmail &&
             loc.formName === srv.formName &&
             loc.stampDutyValue === srv.stampDutyValue &&
+            Boolean(loc.legalData) === Boolean(srv.legalData) &&
+            Boolean(loc.registrationData) === Boolean(srv.registrationData) &&
+            (loc.uploadedFiles?.length || 0) === (srv.uploadedFiles?.length || 0) &&
+            (loc.legalData?.structuredBlocks?.length || 0) === (srv.legalData?.structuredBlocks?.length || 0) &&
             Boolean(loc.stampData?.verified) === Boolean(srv.stampData?.verified) &&
             loc.stampData?.scanUrl === srv.stampData?.scanUrl &&
             loc.stampData?.pdfUrl === srv.stampData?.pdfUrl &&
@@ -244,21 +273,28 @@ export default function App() {
     if (!changed && orderMap.size === prev.length) {
       return prev;
     }
-    return Array.from(orderMap.values());
+    return Array.from(orderMap.values()).sort(
+      (a, b) => (Date.parse(b.createdAt || '0') || 0) - (Date.parse(a.createdAt || '0') || 0)
+    );
   };
 
-  // Sync with Backend Server & Supabase on startup and low-overhead background interval (every 18s when visible)
+  // Sync with Backend Server (Neon PostgreSQL) on startup and background interval (every 18s when visible)
   useEffect(() => {
     const syncRemote = async () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         return;
       }
       try {
-        const serverRes = await fetch('/api/orders');
+        const serverRes = await fetch('/api/orders', {
+          cache: 'no-store',
+          headers: { 'Cache-Control': 'no-cache' }
+        });
         if (serverRes.ok) {
           const serverData = await serverRes.json();
-          if (serverData.success && Array.isArray(serverData.orders) && serverData.orders.length > 0) {
-            setOrders((prev) => mergeRemoteOrders(prev, serverData.orders));
+          if (serverData.success && Array.isArray(serverData.orders)) {
+            if (serverData.orders.length > 0) {
+              setOrders((prev) => mergeRemoteOrders(prev, serverData.orders));
+            }
             return;
           }
         }
@@ -297,24 +333,31 @@ export default function App() {
               customerName: extractedConsentPayload.customerName || decryptedData.clientName || order.clientName
             });
           }
+          let updatedTarget: Order | null = null;
           setOrders((prev) =>
             prev.map((o) => {
               if (o.id === order.id) {
-                return {
+                updatedTarget = {
                   ...o,
                   status: 'decrypted',
                   clientName: decryptedData.clientName || decryptedData.party1?.fullName || o.clientName,
                   formName: decryptedData.formName || decryptedData.documentTitle || o.formName,
                   clientPhone: decryptedData.clientPhone || decryptedData.party1?.phone || o.clientPhone,
+                  clientEmail: decryptedData.clientEmail || decryptedData.party1?.email || o.clientEmail,
                   stampDutyValue: Number(decryptedData.stampDutyValue || decryptedData.stampDutyAmount || o.stampDutyValue),
                   legalData: decryptedData.legalData || (decryptedData.party1 ? decryptedData : o.legalData),
                   registrationData: decryptedData.registrationData || o.registrationData,
-                  rawPayload: decryptedData
+                  rawPayload: decryptedData,
+                  updatedAt: new Date().toISOString()
                 };
+                return updatedTarget;
               }
               return o;
             })
           );
+          if (updatedTarget) {
+            persistOrderToBackend(updatedTarget);
+          }
         }
       }
     });
@@ -361,8 +404,8 @@ export default function App() {
           status: 'success'
         });
 
-        // Sync to Supabase
-        syncOrderToSupabase(unlockedOrder);
+        // Persist to Neon PostgreSQL via backend API
+        persistOrderToBackend(unlockedOrder);
 
         // Broadcast formatted message to Telegram
         const telegramFormattedMsg = formatTelegramOrderMessage(unlockedOrder);
@@ -435,8 +478,8 @@ export default function App() {
       status: 'success'
     });
 
-    // Permanent Supabase sync
-    syncOrderToSupabase(newOrder);
+    // Persist to Neon PostgreSQL via backend API
+    persistOrderToBackend(newOrder);
   };
 
   // Update order in state
@@ -455,15 +498,8 @@ export default function App() {
       status: 'success'
     });
 
-    // Persist edits to backend server (updates activeOrdersStore, PDF renderer & server-side Supabase)
-    fetch(`/api/orders/${encodeURIComponent(updatedOrder.id)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updatedOrder)
-    }).catch(() => {});
-
-    // Permanent client-side Supabase sync
-    syncOrderToSupabase(updatedOrder);
+    // Persist edits to backend server (Neon PostgreSQL + activeOrdersStore)
+    persistOrderToBackend(updatedOrder);
   };
 
   // Confirm order
@@ -482,7 +518,7 @@ export default function App() {
     }));
 
     if (targetOrd) {
-      syncOrderToSupabase(targetOrd);
+      persistOrderToBackend(targetOrd);
     }
 
     addAuditLog({
@@ -516,7 +552,7 @@ export default function App() {
     }));
 
     if (targetOrd) {
-      syncOrderToSupabase(targetOrd);
+      persistOrderToBackend(targetOrd);
     }
 
     addAuditLog({

@@ -56,6 +56,9 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     'all' | 'all_states' | 'filing_notices' | 'insurance_registration' | 'bank_loans' | 'website'
   >('all');
 
+  const legalOrdersCount = orders.filter((o) => o.category !== 'registration').length;
+  const regOrdersCount = orders.filter((o) => o.category === 'registration').length;
+
   // Filter logic
   const filteredOrders = orders.filter((order) => {
     // 1. Primary Category (default to 'legal' if undefined or inbound)
@@ -73,13 +76,13 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       }
     }
 
-    // 3. Search query
+    // 3. Search query (null-safe across all fields)
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
-      const p1 = order.legalData?.party1?.fullName?.toLowerCase() || order.clientName.toLowerCase();
-      const fn = order.formName.toLowerCase();
-      const id = order.id.toLowerCase();
-      const phone = order.clientPhone.toLowerCase();
+      const p1 = (order.legalData?.party1?.fullName || order.registrationData?.applicantName || order.clientName || '').toLowerCase();
+      const fn = (order.formName || '').toLowerCase();
+      const id = (order.id || '').toLowerCase();
+      const phone = (order.clientPhone || '').toLowerCase();
       if (!p1.includes(q) && !fn.includes(q) && !id.includes(q) && !phone.includes(q)) return false;
     }
 
@@ -98,14 +101,17 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               setSelectedCategory('legal');
               setLegalSubFilter('all');
             }}
-            className={`flex items-center justify-center gap-2.5 py-3 px-4 rounded-lg font-bold text-xs sm:text-sm transition-all ${
+            className={`flex items-center justify-center gap-2 py-3 px-4 rounded-lg font-bold text-xs sm:text-sm transition-all cursor-pointer ${
               selectedCategory === 'legal'
                 ? 'bg-blue-600 text-white shadow-sm'
                 : 'bg-white text-slate-700 hover:bg-slate-50 border border-gray-200'
             }`}
           >
-            <FileText className={`w-4 h-4 ${selectedCategory === 'legal' ? 'text-white' : 'text-blue-600'}`} />
+            <FileText className={`w-4 h-4 shrink-0 ${selectedCategory === 'legal' ? 'text-white' : 'text-blue-600'}`} />
             <span>Legal Document Requests</span>
+            <span className={`text-[11px] font-mono font-bold px-1.5 py-0.5 rounded ${selectedCategory === 'legal' ? 'bg-blue-500/50 text-white' : 'bg-slate-100 text-slate-700'}`}>
+              {legalOrdersCount}
+            </span>
           </button>
 
           <button
@@ -113,14 +119,17 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               setSelectedCategory('registration');
               setRegSubFilter('all');
             }}
-            className={`flex items-center justify-center gap-2.5 py-3 px-4 rounded-lg font-bold text-xs sm:text-sm transition-all ${
+            className={`flex items-center justify-center gap-2 py-3 px-4 rounded-lg font-bold text-xs sm:text-sm transition-all cursor-pointer ${
               selectedCategory === 'registration'
                 ? 'bg-blue-600 text-white shadow-sm'
                 : 'bg-white text-slate-700 hover:bg-slate-50 border border-gray-200'
             }`}
           >
-            <Building2 className={`w-4 h-4 ${selectedCategory === 'registration' ? 'text-white' : 'text-blue-600'}`} />
+            <Building2 className={`w-4 h-4 shrink-0 ${selectedCategory === 'registration' ? 'text-white' : 'text-blue-600'}`} />
             <span>Registration & Compliance Leads</span>
+            <span className={`text-[11px] font-mono font-bold px-1.5 py-0.5 rounded ${selectedCategory === 'registration' ? 'bg-blue-500/50 text-white' : 'bg-slate-100 text-slate-700'}`}>
+              {regOrdersCount}
+            </span>
           </button>
 
         </div>

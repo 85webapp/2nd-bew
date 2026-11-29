@@ -7,7 +7,7 @@ import crypto from 'crypto';
 import {
   extractAndSeparateConsentProof,
   saveConsentProofToSecondSupabase,
-  resolveProofSupabaseCredentials
+  isNeonProofConfigured
 } from '../../../api/_consentProof.js';
 import {
   insertIntoPrimarySupabaseOrders
@@ -281,30 +281,73 @@ export async function POST(request) {
       decryptedData = (typeof payload === 'object' && payload !== null) ? payload : { rawInput: payload };
     }
 
-    const { consentProof, sanitizedOrderData } = extractAndSeparateConsentProof(decryptedData, {
-      clientIp: request.headers.get('x-forwarded-for') || '',
-      userAgent: request.headers.get('user-agent') || ''
-    });
-    decryptedData = sanitizedOrderData;
+    const rawIp = String(request.headers.get('x-forwarded-for') || '').trim();
+    const clientIp = rawIp.includes(',') ? rawIp.split(',')[0].trim() : rawIp;
+    const userAgent = request.headers.get('user-agent') || '';
 
+    if (body && typeof body === 'object' && decryptedData && typeof decryptedData === 'object') {
+      if (body.orderId && !decryptedData.orderId && !decryptedData.id) decryptedData.orderId = body.orderId;
+      if (body.docketId && !decryptedData.docketId) decryptedData.docketId = body.docketId;
+      if (body.source && !decryptedData.source) decryptedData.source = body.source;
+      if (body.consentProof && !decryptedData.consentProof) decryptedData.consentProof = body.consentProof;
+      if (body.proof && !decryptedData.proof && !decryptedData.consentProof) decryptedData.proof = body.proof;
+      if (body.consentCheckboxes && !decryptedData.consentCheckboxes) decryptedData.consentCheckboxes = body.consentCheckboxes;
+      if (body.consentId && !decryptedData.consentId) decryptedData.consentId = body.consentId;
+      if (body.draftReferenceId && !decryptedData.draftReferenceId) decryptedData.draftReferenceId = body.draftReferenceId;
+    }
+
+    const pickNonGenericName = (...vals) => {
+      for (const v of vals) {
+        if (typeof v !== 'string') continue;
+        const t = v.trim();
+        if (!t || /^(client|customer|n\/a|na|unknown|none|null|undefined|-+)$/i.test(t)) continue;
+        return t;
+      }
+      return '';
+    };
+
+    const initialFormFields =
+      (decryptedData.formData && typeof decryptedData.formData === 'object' ? decryptedData.formData : null) ||
+      (decryptedData.fields && typeof decryptedData.fields === 'object' ? decryptedData.fields : null) ||
+      (decryptedData.answers && typeof decryptedData.answers === 'object' ? decryptedData.answers : null) ||
+      {};
     const initialHints = extractMainDocumentBlockHints(decryptedData);
-    const initialOrderId = (
+    const initialOrderIdHint = (
       decryptedData.orderId ||
       decryptedData.id ||
       decryptedData.docketId ||
       initialHints.orderid ||
+      ''
+    ).toString().trim();
+    const initialClientNameHint = pickNonGenericName(
+      decryptedData.clientName,
+      decryptedData.customerName,
+      decryptedData.party1?.fullName,
+      decryptedData.firstParty,
+      initialFormFields.clientName,
+      initialFormFields.customerName,
+      initialFormFields.applicantName,
+      initialFormFields.fullName,
+      initialFormFields.name,
+      initialHints.clientname,
+      initialHints.customername
+    );
+
+    const { consentProof, sanitizedOrderData } = extractAndSeparateConsentProof(decryptedData, {
+      clientIp,
+      userAgent,
+      orderIdHint: initialOrderIdHint || undefined,
+      clientNameHint: initialClientNameHint || undefined
+    });
+    decryptedData = sanitizedOrderData;
+
+    const initialOrderId = (
+      initialOrderIdHint ||
       consentProof?.documentId ||
       consentProof?.draftReferenceId ||
       ''
     ).toString().trim() || `CTC-2026-${Math.floor(2020 + Math.random() * 8000)}`;
-    const initialClientName =
-      decryptedData.clientName ||
-      decryptedData.customerName ||
-      decryptedData.party1?.fullName ||
-      decryptedData.firstParty ||
-      initialHints.clientname ||
-      initialHints.customername ||
-      'N/A';
+    const initialClientName = initialClientNameHint || pickNonGenericName(consentProof?.customerName) || 'Client';
 
     if (consentProof) {
       consentProof.orderId = initialOrderId;
@@ -336,16 +379,18 @@ export async function POST(request) {
     const consentProofSaveRes = proofSettled.status === 'fulfilled'
       ? (proofSettled.value || { saved: false, error: null })
       : { saved: false, error: { message: proofSettled.reason?.message || 'Consent proof insert failed' } };
-    if (consentProof) {
-      const { cleanUrl: proofUrl, key: proofKey } = resolveProofSupabaseCredentials();
-      if (proofUrl && proofKey && !consentProofSaveRes.saved) {
-        console.error('PROOF SUPABASE INSERT ERROR:', consentProofSaveRes.error);
-      }
+    if (consentProof && isNeonProofConfigured() && !consentProofSaveRes.saved) {
+      console.error('NEON PROOF POSTGRESQL INSERT ERROR:', consentProofSaveRes.error);
     }
 
     console.log('--- RECEIVED & DECRYPTED PAYLOAD (ORDER SANITIZED) ---', decryptedData);
 
     const blockHints = extractMainDocumentBlockHints(decryptedData);
+    const formFields =
+      (decryptedData.formData && typeof decryptedData.formData === 'object' ? decryptedData.formData : null) ||
+      (decryptedData.fields && typeof decryptedData.fields === 'object' ? decryptedData.fields : null) ||
+      (decryptedData.answers && typeof decryptedData.answers === 'object' ? decryptedData.answers : null) ||
+      {};
     const orderId = (
       decryptedData.orderId ||
       decryptedData.id ||
@@ -354,9 +399,23 @@ export async function POST(request) {
       initialOrderId
     ).toString().trim();
     const docketId = decryptedData.docketId || decryptedData.docket_id || decryptedData.id || orderId;
-    const clientName = decryptedData.clientName || decryptedData.customerName || decryptedData.party1?.fullName || decryptedData.firstParty || blockHints.clientname || blockHints.customername || initialClientName;
-    const formName = decryptedData.formName || decryptedData.documentTitle || blockHints.formname || blockHints.documenttitle || 'Legal Service';
-    const clientPhone = decryptedData.clientPhone || decryptedData.party1?.phone || blockHints.clientphone || blockHints.phone || 'Not Provided';
+    const clientName =
+      pickNonGenericName(
+        decryptedData.clientName,
+        decryptedData.customerName,
+        decryptedData.party1?.fullName,
+        decryptedData.firstParty,
+        formFields.clientName,
+        formFields.customerName,
+        formFields.applicantName,
+        formFields.fullName,
+        formFields.name,
+        blockHints.clientname,
+        blockHints.customername,
+        initialClientName
+      ) || 'Client';
+    const formName = decryptedData.formName || decryptedData.documentTitle || formFields.formName || formFields.documentTitle || blockHints.formname || blockHints.documenttitle || 'Legal Service';
+    const clientPhone = decryptedData.clientPhone || decryptedData.party1?.phone || formFields.clientPhone || formFields.phone || formFields.mobile || blockHints.clientphone || blockHints.phone || 'Not Provided';
     const duty = Number(decryptedData.stampDutyValue ?? decryptedData.stampDutyAmount ?? blockHints.stampdutyvalue ?? blockHints.stampdutyamount ?? 500) || 0;
     const nowIso = new Date().toISOString();
 
