@@ -12,6 +12,10 @@ import {
 import {
   insertIntoPrimarySupabaseOrders
 } from '../../../api/_primarySupabase.js';
+import {
+  isNeonMainDocConfigured,
+  upsertMainDocumentOrderToNeon
+} from '../../../api/_neonMainDoc.js';
 import { structureLegalDraftWithGemini } from '../../../api/_aiLegalDraft.js';
 
 function deriveCandidate32ByteKeys(passphrase) {
@@ -432,29 +436,35 @@ export async function POST(request) {
       }
     })();
 
+    const useNeonMainDb = isNeonMainDocConfigured();
     const [primaryDbSettled] = await Promise.allSettled([
-      insertIntoPrimarySupabaseOrders(fullFieldMap, fullFieldMap),
+      useNeonMainDb
+        ? upsertMainDocumentOrderToNeon(fullFieldMap)
+        : insertIntoPrimarySupabaseOrders(fullFieldMap, fullFieldMap),
       sendTelegramPromise
     ]);
 
     const dbResult = primaryDbSettled.status === 'fulfilled'
       ? primaryDbSettled.value
-      : { ok: false, networkError: true, error: { message: primaryDbSettled.reason?.message || 'Supabase insert failed' } };
-    const supabaseSaved = Boolean(dbResult.ok);
-    const supabaseError = !dbResult.ok ? (dbResult.error || { message: 'Supabase insert failed' }) : null;
+      : { ok: false, networkError: true, error: { message: primaryDbSettled.reason?.message || 'Main DB insert failed' } };
+    const mainDbSaved = Boolean(dbResult.ok);
+    const dbBackend = useNeonMainDb ? 'Neon PostgreSQL' : 'Primary Supabase';
+    const supabaseError = !dbResult.ok ? (dbResult.error || { message: `${dbBackend} insert failed` }) : null;
     if (!dbResult.ok) {
-      console.warn('[Supabase] Primary DB insert issue; returning graceful response:', supabaseError);
+      console.warn(`[${dbBackend}] Main DB insert issue; returning graceful response:`, supabaseError);
     }
 
     return new Response(JSON.stringify({
       success: true,
-      status: supabaseSaved ? 'PROCESSED_AND_STORED' : 'PROCESSED_DB_UNREACHABLE',
+      status: mainDbSaved ? 'PROCESSED_AND_STORED' : 'PROCESSED_DB_UNREACHABLE',
       orderId,
       clientName,
       formName,
-      supabaseSaved,
-      rawPayloadSaved: supabaseSaved,
-      supabaseWarning: !supabaseSaved ? (supabaseError?.message || 'Primary Supabase host unreachable') : null,
+      mainDbBackend: dbBackend,
+      mainDbSaved,
+      supabaseSaved: mainDbSaved,
+      rawPayloadSaved: mainDbSaved,
+      supabaseWarning: !mainDbSaved ? (supabaseError?.message || `${dbBackend} unreachable`) : null,
       supabaseError,
       consentProofDetected: Boolean(consentProof),
       consentProofSaved: consentProofSaveRes.saved,

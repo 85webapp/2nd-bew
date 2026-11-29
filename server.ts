@@ -31,6 +31,14 @@ import {
   deleteProofsFromSecondSupabase
 } from './src/server/consentProofService.ts';
 import { structureLegalDraftWithGemini } from './src/server/aiLegalDraftService.ts';
+import {
+  isNeonMainDocConfigured,
+  ensureMainDocumentTablesReady,
+  upsertMainDocumentOrderToNeon,
+  fetchMainDocumentOrdersFromNeon,
+  getMainDocumentOrderByIdFromNeon,
+  deleteMainDocumentOrdersFromNeon
+} from './api/_neonMainDoc.js';
 
 dotenv.config();
 
@@ -456,8 +464,7 @@ function resolvePrimarySupabaseCandidates(): Array<{ cleanUrl: string; key: stri
     process.env.VITE_SUPABASE_URL,
     process.env.SUPABASE_PROJECT_URL,
     process.env.SUPABASE_REST_URL,
-    process.env.SUPABASE_CONNECTION_STRING,
-    process.env.DATABASE_URL
+    process.env.SUPABASE_CONNECTION_STRING
   ];
   const key =
     [
@@ -547,6 +554,9 @@ app.get('/api/documents/render-pdf', async (req: Request, res: Response) => {
   const orderId = String(req.query.orderId || '');
   const overlay = req.query.overlay === 'true';
   let order = activeOrdersStore.find((o) => o.id === orderId);
+  if (!order && orderId && isNeonMainDocConfigured()) {
+    order = await getMainDocumentOrderByIdFromNeon(orderId);
+  }
   if (!order && orderId) {
     const candidates = resolvePrimarySupabaseCandidates();
     for (const { cleanUrl, key } of candidates) {
@@ -921,14 +931,6 @@ async function getOrdersTableColumns(resolvedSupabase: string, supabaseKey: stri
 }
 
 async function saveOrderToSupabase(orderRecord: any): Promise<{ saved: boolean; networkError?: boolean; error?: any }> {
-  const candidates = resolvePrimarySupabaseCandidates();
-
-  if (candidates.length === 0) {
-    const msg = 'Supabase credentials (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY / SUPABASE_ANON_KEY) not configured';
-    console.warn('SUPABASE CONFIG NOTE:', msg);
-    return { saved: false, error: { message: msg } };
-  }
-
   const fullPayloadObj = orderRecord.rawPayload || orderRecord;
   const fullFieldMap: Record<string, any> = {
     id: orderRecord.id,
@@ -957,6 +959,23 @@ async function saveOrderToSupabase(orderRecord: any): Promise<{ saved: boolean; 
     updated_at: orderRecord.updatedAt,
     source: orderRecord.source
   };
+
+  if (isNeonMainDocConfigured()) {
+    const neonRes = await upsertMainDocumentOrderToNeon(fullFieldMap);
+    return {
+      saved: Boolean(neonRes.ok),
+      networkError: Boolean((neonRes as any).networkError),
+      error: neonRes.ok ? undefined : neonRes.error
+    };
+  }
+
+  const candidates = resolvePrimarySupabaseCandidates();
+
+  if (candidates.length === 0) {
+    const msg = 'Database credentials (DATABASE_URL / NEON_DATABASE_URL or SUPABASE_URL) not configured';
+    console.warn('DATABASE CONFIG NOTE:', msg);
+    return { saved: false, error: { message: msg } };
+  }
 
   let lastFailure: { saved: boolean; networkError?: boolean; error?: any } | null = null;
 
@@ -1082,9 +1101,13 @@ async function deleteOrdersFromPrimarySupabaseServer(params: {
   mode: 'all' | 'selected';
   ids?: string[];
 }): Promise<{ ok: boolean; configured: boolean; deletedCount: number; error?: any }> {
+  if (isNeonMainDocConfigured()) {
+    return deleteMainDocumentOrdersFromNeon({ mode: params.mode, ids: params.ids });
+  }
+
   const candidates = resolvePrimarySupabaseCandidates();
   if (candidates.length === 0) {
-    return { ok: false, configured: false, deletedCount: 0, error: { message: 'Primary Supabase credentials not configured.' } };
+    return { ok: false, configured: false, deletedCount: 0, error: { message: 'Main database credentials not configured.' } };
   }
 
   let lastFailure: any = null;
@@ -1723,8 +1746,9 @@ async function handleReceiveOrder(req: Request, res: Response) {
 app.post('/api/receive-order', handleReceiveOrder);
 app.post('/api/orders/receive', handleReceiveOrder);
 
-// Centralized Orders Retrieval Endpoint for Admin Panel (Fetches from Supabase + Active Store)
+// Centralized Orders Retrieval Endpoint for Admin Panel (Fetches from Neon PostgreSQL / Supabase + Active Store)
 app.get('/api/orders', async (_req: Request, res: Response) => {
+  const useNeonMainDb = isNeonMainDocConfigured();
   const candidates = resolvePrimarySupabaseCandidates();
   const orderMap = new Map<string, any>();
 
@@ -1733,7 +1757,27 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
 
   let warning: string | null = null;
 
-  // 2. Query Supabase if credentials exist (with candidate fallback & timeout)
+  if (useNeonMainDb) {
+    const neonRes = await fetchMainDocumentOrdersFromNeon();
+    if (neonRes.ok) {
+      for (const ord of neonRes.orders) {
+        if (ord?.id) orderMap.set(ord.id, ord);
+      }
+    } else if (neonRes.error?.message) {
+      warning = neonRes.error.message;
+      console.warn('[GET /api/orders] Neon PostgreSQL read issue:', warning);
+    }
+    const allOrders = Array.from(orderMap.values());
+    return res.json({
+      success: true,
+      storage: 'Neon PostgreSQL',
+      count: allOrders.length,
+      orders: allOrders,
+      ...(warning ? { warning } : {})
+    });
+  }
+
+  // 2. Fallback: Query Primary Supabase if Neon not configured
   for (const { cleanUrl, key } of candidates) {
     const fetchWrap = await safeSupabaseFetch(`${cleanUrl}/rest/v1/orders?select=*&order=created_at.desc`, {
       method: 'GET',
@@ -2370,7 +2414,8 @@ app.get('/api/system/status', (_req: Request, res: Response) => {
     masterKeyHash: crypto.createHash('sha256').update(MASTER_KEY).digest('hex').substring(0, 16) + '...',
     telegramActive: Boolean(process.env.TELEGRAM_BOT_TOKEN),
     cloudinaryConfigured: Boolean(process.env.CLOUDINARY_CLOUD_NAME || process.env.CLOUDINARY_URL),
-    databaseConfigured: Boolean(process.env.DATABASE_URL),
+    databaseConfigured: isNeonMainDocConfigured() || Boolean(process.env.SUPABASE_URL),
+    mainDbBackend: isNeonMainDocConfigured() ? 'Neon PostgreSQL' : 'Primary Supabase',
     digilockerGateway: 'Active (UIDAI v2.1 Compliant)',
     aadhaarEsign: 'Active (NSDL/CDSL/eMudhra)',
     uptimeSeconds: Math.floor(process.uptime()),
@@ -2528,6 +2573,18 @@ async function setupViteOrStatic() {
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.resolve(distPath, 'index.html'));
     });
+  }
+
+  if (isNeonMainDocConfigured()) {
+    ensureMainDocumentTablesReady()
+      .then((res) => {
+        if (res.ok) {
+          console.log('[Neon PostgreSQL] Main Document orders table verified/ready on startup.');
+        } else if (res.configured) {
+          console.warn('[Neon PostgreSQL] Startup table init skipped/deferred:', res.error?.message || 'Unavailable');
+        }
+      })
+      .catch(() => {});
   }
 
   app.listen(PORT, '0.0.0.0', () => {

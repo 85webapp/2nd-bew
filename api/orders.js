@@ -12,6 +12,11 @@ import {
   safeSupabaseFetch,
   insertIntoPrimarySupabaseOrders
 } from './_primarySupabase.js';
+import {
+  isNeonMainDocConfigured,
+  fetchMainDocumentOrdersFromNeon,
+  upsertMainDocumentOrderToNeon
+} from './_neonMainDoc.js';
 import { stripConsentFromOrderPayload } from './_consentProof.js';
 
 export default async function handler(req, res) {
@@ -25,9 +30,30 @@ export default async function handler(req, res) {
     return res.status(200).end();
   }
 
+  const useNeonMainDb = isNeonMainDocConfigured();
   const { candidates } = resolvePrimarySupabaseCandidates();
 
   if (req.method === 'GET') {
+    if (useNeonMainDb) {
+      const neonRes = await fetchMainDocumentOrdersFromNeon();
+      if (neonRes.ok) {
+        return res.status(200).json({
+          success: true,
+          storage: 'Neon PostgreSQL',
+          count: neonRes.orders.length,
+          orders: neonRes.orders
+        });
+      }
+      console.warn('[GET /api/orders] Neon PostgreSQL read issue:', neonRes.error?.message || neonRes.error);
+      return res.status(200).json({
+        success: true,
+        storage: 'Neon PostgreSQL',
+        count: 0,
+        orders: [],
+        warning: neonRes.error?.message || 'Unable to query Neon PostgreSQL'
+      });
+    }
+
     if (candidates.length === 0) {
       return res.status(200).json({ success: true, count: 0, orders: [] });
     }
@@ -162,13 +188,15 @@ export default async function handler(req, res) {
       return res.status(400).json({ success: false, error: 'Order ID and payload are required' });
     }
 
-    if (candidates.length === 0) {
+    if (!useNeonMainDb && candidates.length === 0) {
       return res.status(200).json({ success: true, order: incoming, supabaseSaved: false });
     }
 
     const sanitizedPayload = stripConsentFromOrderPayload(incoming.rawPayload || incoming);
     const fullFieldMap = {
       id: String(orderId),
+      docket_id: incoming.docketId || String(orderId),
+      customer_name: incoming.clientName,
       reference_code: incoming.referenceCode,
       client_name: incoming.clientName,
       client_phone: incoming.clientPhone,
@@ -189,9 +217,12 @@ export default async function handler(req, res) {
       updated_at: new Date().toISOString()
     };
 
-    const result = await insertIntoPrimarySupabaseOrders(fullFieldMap, fullFieldMap);
+    const result = useNeonMainDb
+      ? await upsertMainDocumentOrderToNeon(fullFieldMap)
+      : await insertIntoPrimarySupabaseOrders(fullFieldMap, fullFieldMap);
     return res.status(200).json({
       success: true,
+      storage: useNeonMainDb ? 'Neon PostgreSQL' : 'Primary Supabase',
       order: incoming,
       supabaseSaved: Boolean(result.ok),
       supabaseError: result.ok ? null : (result.error || null)

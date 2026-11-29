@@ -9,6 +9,7 @@
 
 import crypto from 'crypto';
 import { resolvePrimarySupabaseCandidates, safeSupabaseFetch } from '../_primarySupabase.js';
+import { isNeonMainDocConfigured, updateMainDocumentStampInNeon } from '../_neonMainDoc.js';
 
 function getCloudinaryCredentials() {
   const cloudName = process.env.CLOUDINARY_CLOUD_NAME?.trim();
@@ -68,6 +69,9 @@ async function uploadToCloudinary(dataUriOrUrl, publicIdPrefix) {
 }
 
 async function persistStampToSupabase(orderId, orderSnapshot, stampData) {
+  if (isNeonMainDocConfigured()) {
+    return updateMainDocumentStampInNeon(orderId, orderSnapshot, stampData);
+  }
   const { candidates } = resolvePrimarySupabaseCandidates();
   if (candidates.length === 0) return { saved: false };
 

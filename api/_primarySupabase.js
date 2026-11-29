@@ -110,8 +110,7 @@ export function resolvePrimarySupabaseCandidates() {
     process.env.VITE_SUPABASE_URL,
     process.env.SUPABASE_PROJECT_URL,
     process.env.SUPABASE_REST_URL,
-    process.env.SUPABASE_CONNECTION_STRING,
-    process.env.DATABASE_URL
+    process.env.SUPABASE_CONNECTION_STRING
   ];
 
   const rawKeys = [

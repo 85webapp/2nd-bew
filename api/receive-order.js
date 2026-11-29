@@ -20,6 +20,10 @@ import {
 import {
   insertIntoPrimarySupabaseOrders
 } from './_primarySupabase.js';
+import {
+  isNeonMainDocConfigured,
+  upsertMainDocumentOrderToNeon
+} from './_neonMainDoc.js';
 import { structureLegalDraftWithGemini } from './_aiLegalDraft.js';
 
 function deriveCandidate32ByteKeys(passphrase) {
@@ -746,33 +750,37 @@ export default async function handler(req, res) {
       }
     })();
 
+    const useNeonMainDb = isNeonMainDocConfigured();
     const [primaryDbSettled, tgSettled] = await Promise.allSettled([
-      insertIntoPrimarySupabaseOrders(fullFieldMap, fallbackFlexibleMap),
+      useNeonMainDb
+        ? upsertMainDocumentOrderToNeon(fullFieldMap)
+        : insertIntoPrimarySupabaseOrders(fullFieldMap, fallbackFlexibleMap),
       sendTelegramPromise
     ]);
 
     const dbResult = primaryDbSettled.status === 'fulfilled'
       ? primaryDbSettled.value
-      : { ok: false, networkError: true, error: { message: primaryDbSettled.reason?.message || 'Supabase insert error' } };
+      : { ok: false, networkError: true, error: { message: primaryDbSettled.reason?.message || 'Main database insert error' } };
     const telegramStatus = tgSettled.status === 'fulfilled' ? tgSettled.value : 'Error';
 
-    const supabaseSaved = Boolean(dbResult.ok);
+    const mainDbSaved = Boolean(dbResult.ok);
+    const dbBackend = useNeonMainDb ? 'Neon PostgreSQL' : 'Primary Supabase';
     let supabaseError = null;
 
     if (!dbResult.ok) {
-      supabaseError = dbResult.error || { message: 'Supabase insert failed' };
+      supabaseError = dbResult.error || { message: `${dbBackend} insert failed` };
       if (dbResult.networkError || !dbResult.configured) {
-        console.warn('[Supabase] Primary DB unreachable or unconfigured; returning graceful response:', supabaseError);
+        console.warn(`[${dbBackend}] Main DB unreachable or unconfigured; returning graceful response:`, supabaseError);
       } else {
-        console.error('[Supabase] Primary DB insert returned error; returning graceful response:', supabaseError);
+        console.error(`[${dbBackend}] Main DB insert returned error; returning graceful response:`, supabaseError);
       }
     } else {
-      console.log('[Supabase] Order saved successfully:', orderId);
+      console.log(`[${dbBackend}] Main Document order saved successfully:`, orderId);
     }
 
     return res.status(200).json({
       success: true,
-      status: supabaseSaved ? 'PROCESSED_AND_STORED' : 'PROCESSED_DB_UNREACHABLE',
+      status: mainDbSaved ? 'PROCESSED_AND_STORED' : 'PROCESSED_DB_UNREACHABLE',
       orderId,
       clientName,
       formName,
@@ -781,9 +789,11 @@ export default async function handler(req, res) {
       state,
       stampDutyAmount: duty,
       photoUrl,
-      rawPayloadSaved: supabaseSaved,
-      supabaseSaved,
-      supabaseWarning: !supabaseSaved ? (supabaseError?.message || 'Primary Supabase host unreachable') : null,
+      mainDbBackend: dbBackend,
+      mainDbSaved,
+      rawPayloadSaved: mainDbSaved,
+      supabaseSaved: mainDbSaved,
+      supabaseWarning: !mainDbSaved ? (supabaseError?.message || `${dbBackend} unreachable`) : null,
       supabaseError,
       pdfStored: false,
       telegramNotification: telegramStatus,

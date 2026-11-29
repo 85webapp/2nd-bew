@@ -8,6 +8,7 @@
  */
 
 import { deleteOrdersFromPrimarySupabase } from '../_primarySupabase.js';
+import { isNeonMainDocConfigured, deleteMainDocumentOrdersFromNeon } from '../_neonMainDoc.js';
 import { deleteProofsFromSecondSupabase } from '../_consentProof.js';
 
 export default async function handler(req, res) {
@@ -55,7 +56,7 @@ export default async function handler(req, res) {
     if (confirmStep1 !== true || confirmStep2 !== true) {
       return res.status(400).json({
         success: false,
-        error: 'Two-step confirmation is required before permanently deleting Supabase rows.'
+        error: 'Two-step confirmation is required before permanently deleting stored rows.'
       });
     }
 
@@ -70,8 +71,11 @@ export default async function handler(req, res) {
       });
     }
 
+    const useNeonMainDb = isNeonMainDocConfigured();
     const [primarySettled, proofSettled] = await Promise.allSettled([
-      deleteOrdersFromPrimarySupabase({ mode, ids: sanitizedIds }),
+      useNeonMainDb
+        ? deleteMainDocumentOrdersFromNeon({ mode, ids: sanitizedIds })
+        : deleteOrdersFromPrimarySupabase({ mode, ids: sanitizedIds }),
       deleteProofsAlso !== false
         ? deleteProofsFromSecondSupabase({ mode, ids: sanitizedIds })
         : Promise.resolve({ ok: true, configured: false, deletedCount: 0, skipped: true })
@@ -79,15 +83,16 @@ export default async function handler(req, res) {
 
     const primaryRes = primarySettled.status === 'fulfilled'
       ? primarySettled.value
-      : { ok: false, configured: true, deletedCount: 0, error: { message: primarySettled.reason?.message || 'Primary delete failed' } };
+      : { ok: false, configured: true, deletedCount: 0, error: { message: primarySettled.reason?.message || 'Main DB delete failed' } };
 
     const proofRes = proofSettled.status === 'fulfilled'
       ? proofSettled.value
       : { ok: false, configured: true, deletedCount: 0, error: { message: proofSettled.reason?.message || 'Proof delete failed' } };
 
+    const dbLabel = useNeonMainDb ? 'Neon PostgreSQL' : 'Primary Supabase';
     const warnings = [];
     if (primaryRes.configured && !primaryRes.ok && primaryRes.error?.message) {
-      warnings.push(`Primary Supabase: ${primaryRes.error.message}`);
+      warnings.push(`${dbLabel}: ${primaryRes.error.message}`);
     }
     if (proofRes.configured && !proofRes.ok && proofRes.error?.message) {
       warnings.push(`Second Supabase: ${proofRes.error.message}`);
@@ -96,6 +101,7 @@ export default async function handler(req, res) {
     return res.status(200).json({
       success: !primaryRes.configured || Boolean(primaryRes.ok),
       mode,
+      mainDbBackend: dbLabel,
       deletedOrdersCount: primaryRes.deletedCount || 0,
       deletedProofsCount: proofRes.deletedCount || 0,
       primaryDeleted: Boolean(primaryRes.ok),
@@ -110,7 +116,7 @@ export default async function handler(req, res) {
     console.error('API Error in /api/orders/delete:', err);
     return res.status(500).json({
       success: false,
-      error: err?.message || 'Failed to delete records from Supabase'
+      error: err?.message || 'Failed to delete records from database'
     });
   }
 }
