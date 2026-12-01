@@ -276,33 +276,64 @@ async function uploadMedia(mediaData, publicId) {
 
 function extractMainDocumentBlockHints(data) {
   const hints = {};
-  const blocks =
-    data?.structuredBlocks ||
-    data?.legalData?.structuredBlocks ||
-    data?.documentSections?.['Main Document']?.structuredBlocks ||
-    data?.documentSections?.mainDocument?.structuredBlocks ||
-    [];
-  if (!Array.isArray(blocks)) return hints;
-  for (const blk of blocks) {
-    if (!blk || typeof blk !== 'object') continue;
-    const sources = [blk.fields, blk.data, blk.values, blk.items, blk.rows];
-    for (const src of sources) {
-      if (!src) continue;
-      if (Array.isArray(src)) {
-        for (const item of src) {
-          if (!item || typeof item !== 'object') continue;
-          const k = String(item.key || item.name || item.label || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-          const v = item.value ?? item.text ?? item.content;
-          if (k && v !== undefined && v !== null && String(v).trim() !== '') hints[k] = v;
+  if (!data || typeof data !== 'object') return hints;
+
+  const recordKV = (rawK, rawV) => {
+    if (!rawK || rawV === undefined || rawV === null) return;
+    if (typeof rawV === 'object') return;
+    const s = String(rawV).trim();
+    if (!s || /^(not provided|not filled|n\/a|na|null|undefined|-+|_+)$/i.test(s)) return;
+    const k = String(rawK).toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (k && !(k in hints)) hints[k] = rawV;
+  };
+
+  const walk = (node, depth = 0) => {
+    if (!node || typeof node !== 'object' || depth > 5) return;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (!item || typeof item !== 'object') continue;
+        const t = String(item.title || item.name || item.section || '');
+        if (t && /(proof\s*(of)?\s*(document|summary)|available\s*options)/i.test(t)) continue;
+        const k = item.key || item.name || item.label || item.title;
+        const v = item.value ?? item.answer ?? item.text ?? item.content;
+        if (k && v !== undefined) recordKV(k, v);
+        if (item.fields) walk(item.fields, depth + 1);
+        if (item.data) walk(item.data, depth + 1);
+        if (item.values) walk(item.values, depth + 1);
+        if (item.items) walk(item.items, depth + 1);
+        if (item.rows) walk(item.rows, depth + 1);
+      }
+      return;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (/(proof|availableoptions|consent)/i.test(k)) continue;
+      if (v && typeof v === 'object') {
+        if (
+          /^(blocks|sections|steps|structuredblocks|formdata|fields|answers|details|extrafields|maindocument|documentsections)$/i.test(k.replace(/[^a-z0-9]/gi, '')) ||
+          /^block\d+_/i.test(k)
+        ) {
+          walk(v, depth + 1);
         }
-      } else if (typeof src === 'object') {
-        for (const [rk, rv] of Object.entries(src)) {
-          const k = String(rk).toLowerCase().replace(/[^a-z0-9]/g, '');
-          if (k && rv !== undefined && rv !== null && String(rv).trim() !== '') hints[k] = rv;
-        }
+      } else {
+        recordKV(k, v);
       }
     }
-  }
+  };
+
+  walk(data.Blocks);
+  walk(data.blocks);
+  walk(data.Sections);
+  walk(data.sections);
+  walk(data.Steps);
+  walk(data.steps);
+  walk(data.documentSections?.['Main Document']);
+  walk(data.documentSections?.mainDocument);
+  walk(data.structuredBlocks);
+  walk(data.legalData?.structuredBlocks);
+  walk(data.formData);
+  walk(data.fields);
+  walk(data.answers);
+
   return hints;
 }
 
@@ -489,10 +520,13 @@ export default async function handler(req, res) {
       initialFormFields.fullName,
       initialFormFields.firstParty,
       initialFormFields.name,
+      initialHints.fulllegalname,
+      initialHints.fullname,
       initialHints.clientname,
       initialHints.customername,
       initialHints.firstparty,
       initialHints.applicantname,
+      initialHints.deponentname,
       decryptedData.registrationData?.applicantName
     );
 
@@ -550,10 +584,10 @@ export default async function handler(req, res) {
       }
     }
 
-    // Run Gemini AI formatting (3.5s fast webhook cap), Second Supabase consent proof insert, and Media uploads IN PARALLEL
+    // Run Gemini AI formatting (5.5s webhook cap), Neon Proof DB write, and Media uploads IN PARALLEL
     const [aiSettled, proofSettled, photoSettled, filesSettled] = await Promise.allSettled([
       process.env.GEMINI_API_KEY?.trim()
-        ? structureLegalDraftWithGemini(decryptedData, { timeoutMs: 3500, singleAttempt: true })
+        ? structureLegalDraftWithGemini(decryptedData, { timeoutMs: 5500, singleAttempt: true })
         : Promise.resolve({ aiFormatted: false, orderData: decryptedData }),
       consentProof
         ? saveConsentProofToSecondSupabase(consentProof)
@@ -620,46 +654,81 @@ export default async function handler(req, res) {
         formFields.fullName,
         formFields.firstParty,
         formFields.name,
+        blockHints.fulllegalname,
+        blockHints.fullname,
         blockHints.clientname,
         blockHints.customername,
         blockHints.firstparty,
         blockHints.applicantname,
+        blockHints.deponentname,
         decryptedData.registrationData?.applicantName,
         initialClientName
       ) || 'Client';
     const formName =
       decryptedData.formName ||
+      decryptedData.docType ||
       decryptedData.documentTitle ||
       decryptedData.legalData?.documentTitle ||
+      decryptedData.serviceName ||
+      decryptedData.serviceTitle ||
+      decryptedData.documentName ||
       formFields.formName ||
+      formFields.docType ||
       formFields.documentTitle ||
       blockHints.formname ||
+      blockHints.doctype ||
       blockHints.documenttitle ||
+      blockHints.servicename ||
+      blockHints.documenttype ||
       decryptedData.registrationData?.serviceTitle ||
       'Legal Service Agreement';
     const clientPhone =
-      decryptedData.clientPhone ||
-      party1.phone ||
-      formFields.clientPhone ||
-      formFields.phone ||
-      formFields.mobile ||
-      formFields.contactNumber ||
-      blockHints.clientphone ||
-      blockHints.phone ||
-      decryptedData.registrationData?.contactNumber ||
-      'Not Provided';
+      pickNonGenericName(
+        decryptedData.clientPhone,
+        party1.phone,
+        formFields.clientPhone,
+        formFields.phone,
+        formFields.mobile,
+        formFields.contactNumber,
+        blockHints.clientphone,
+        blockHints.phone,
+        blockHints.mobile,
+        blockHints.contactnumber,
+        decryptedData.registrationData?.contactNumber
+      ) || '';
     const clientEmail =
-      decryptedData.clientEmail ||
-      party1.email ||
-      formFields.clientEmail ||
-      formFields.email ||
-      blockHints.clientemail ||
-      blockHints.email ||
-      decryptedData.registrationData?.email ||
-      '';
-    const state = decryptedData.state || decryptedData.legalData?.state || blockHints.state || 'Delhi';
-    const duty = Number(decryptedData.stampDutyValue ?? decryptedData.stampDutyAmount ?? decryptedData.legalData?.stampDutyAmount ?? blockHints.stampdutyvalue ?? blockHints.stampdutyamount ?? 500) || 0;
+      pickNonGenericName(
+        decryptedData.clientEmail,
+        party1.email,
+        formFields.clientEmail,
+        formFields.email,
+        blockHints.clientemail,
+        blockHints.email,
+        blockHints.emailaddress,
+        decryptedData.registrationData?.email
+      ) || '';
+    const state = pickNonGenericName(decryptedData.state, decryptedData.legalData?.state, blockHints.state, blockHints.stateorut, blockHints.stateut) || 'Delhi';
+    const duty = Number(String(decryptedData.stampDutyValue ?? decryptedData.stampDutyAmount ?? decryptedData.legalData?.stampDutyAmount ?? blockHints.stampdutyvalue ?? blockHints.stampdutyamount ?? 500).replace(/[^0-9.]/g, '')) || 0;
     const category = decryptedData.category || (decryptedData.registrationData && !decryptedData.legalData ? 'registration' : 'legal');
+    const enrichedParty1 = {
+      fullName: clientName,
+      phone: clientPhone,
+      email: clientEmail,
+      address: pickNonGenericName(party1.address, party1.fullAddress, blockHints.fulladdress, blockHints.address, blockHints.residentialaddress) || '',
+      ...(pickNonGenericName(party1.relativeName, blockHints.fatherorhusbandname, blockHints.fatherhusbandname, blockHints.fathername)
+        ? { relativeName: pickNonGenericName(party1.relativeName, blockHints.fatherorhusbandname, blockHints.fatherhusbandname, blockHints.fathername) }
+        : {}),
+      ...(pickNonGenericName(party1.age, blockHints.ageordob, blockHints.age, blockHints.dob)
+        ? { age: pickNonGenericName(party1.age, blockHints.ageordob, blockHints.age, blockHints.dob) }
+        : {}),
+      ...(pickNonGenericName(party1.pan, blockHints.pan, blockHints.pannumber)
+        ? { pan: pickNonGenericName(party1.pan, blockHints.pan, blockHints.pannumber) }
+        : {}),
+      ...(pickNonGenericName(party1.entityType, blockHints.entitytype)
+        ? { entityType: pickNonGenericName(party1.entityType, blockHints.entitytype) }
+        : {}),
+      ...party1
+    };
 
     // Collect resolved Media / File / PDF Uploads
     const photoUrl = (photoSettled.status === 'fulfilled' ? photoSettled.value : null) ||
@@ -721,12 +790,14 @@ export default async function handler(req, res) {
     const normalizedLegalData = decryptedData.legalData
       ? {
           ...decryptedData.legalData,
+          state,
+          party1: enrichedParty1,
           ...(Array.isArray(structuredBlocks) && !decryptedData.legalData.structuredBlocks ? { structuredBlocks } : {})
         }
       : {
           documentTitle: formName,
-          party1,
-          party2,
+          party1: enrichedParty1,
+          ...(party2 ? { party2 } : {}),
           clauses: decryptedData.clauses,
           propertyDetails: decryptedData.propertyDetails,
           state,

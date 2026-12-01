@@ -22,6 +22,7 @@ import React, { useState } from 'react';
 import { Order, OrderCategory } from '../types';
 import { formatDateStandard } from '../utils/dateTime';
 import { REQUEST_GROUP_IDS } from '../utils/templates';
+import { extractNestedOrderContext } from '../utils/formFieldExtractor';
 import { 
   Search, 
   FileText, 
@@ -224,8 +225,9 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
           filteredOrders.map((order) => {
             const hasStamp = Boolean(order.stampData?.verified);
             const dateStd = formatDateStandard(order.createdAt);
-            const party1Name = order.legalData?.party1?.fullName || order.registrationData?.applicantName || order.clientName;
-            const contactPhone = order.legalData?.party1?.phone || order.clientPhone;
+            const nestedCtx = extractNestedOrderContext(order);
+            const party1Name = order.legalData?.party1?.fullName || order.registrationData?.applicantName || nestedCtx.party1.fullName || nestedCtx.clientName || order.clientName;
+            const contactPhone = order.legalData?.party1?.phone || nestedCtx.party1.phone || nestedCtx.clientPhone || (order.clientPhone && order.clientPhone !== 'Not Provided' ? order.clientPhone : '—');
 
             return (
               <div

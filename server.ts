@@ -594,7 +594,7 @@ app.get('/api/documents/render-pdf', async (req: Request, res: Response) => {
         const p = r.payload || r.order_data || r.raw_payload || r.data || {};
         order = {
           id: String(r.docket_id || p.id || r.id),
-          formName: r.form_name || p.formName || 'Legal Document',
+          formName: r.form_name || r.doc_type || p.formName || p.docType || p.documentTitle || p.serviceName || p.serviceTitle || 'Legal Document',
           clientName: r.client_name || p.clientName || 'Client',
           clientPhone: r.client_phone || p.clientPhone || '',
           clientEmail: r.client_email || p.clientEmail || '',
@@ -766,13 +766,28 @@ app.post('/api/ai/draft-legal', async (req: Request, res: Response) => {
     const targetId = order.id || order.orderId;
     if (targetId) {
       const idx = activeOrdersStore.findIndex((o) => o.id === targetId);
+      const mergedOrder = idx >= 0
+        ? {
+            ...activeOrdersStore[idx],
+            legalData: {
+              ...(activeOrdersStore[idx].legalData || {}),
+              ...result.orderData.legalData
+            },
+            updatedAt: new Date().toISOString()
+          }
+        : {
+            ...order,
+            id: targetId,
+            legalData: {
+              ...(order.legalData || {}),
+              ...result.orderData.legalData
+            },
+            updatedAt: new Date().toISOString()
+          };
       if (idx >= 0) {
-        activeOrdersStore[idx] = {
-          ...activeOrdersStore[idx],
-          legalData: result.orderData.legalData,
-          updatedAt: new Date().toISOString()
-        };
+        activeOrdersStore[idx] = mergedOrder;
       }
+      saveOrderToSupabase(mergedOrder).catch(() => {});
     }
 
     return res.json({
@@ -1243,33 +1258,64 @@ async function deleteOrdersFromPrimarySupabaseServer(params: {
 
 function extractMainDocumentBlockHints(data: any): Record<string, any> {
   const hints: Record<string, any> = {};
-  const blocks =
-    data?.structuredBlocks ||
-    data?.legalData?.structuredBlocks ||
-    data?.documentSections?.['Main Document']?.structuredBlocks ||
-    data?.documentSections?.mainDocument?.structuredBlocks ||
-    [];
-  if (!Array.isArray(blocks)) return hints;
-  for (const blk of blocks) {
-    if (!blk || typeof blk !== 'object') continue;
-    const sources = [blk.fields, blk.data, blk.values, blk.items, blk.rows];
-    for (const src of sources) {
-      if (!src) continue;
-      if (Array.isArray(src)) {
-        for (const item of src) {
-          if (!item || typeof item !== 'object') continue;
-          const k = String(item.key || item.name || item.label || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-          const v = item.value ?? item.text ?? item.content;
-          if (k && v !== undefined && v !== null && String(v).trim() !== '') hints[k] = v;
+  if (!data || typeof data !== 'object') return hints;
+
+  const recordKV = (rawK: any, rawV: any) => {
+    if (!rawK || rawV === undefined || rawV === null) return;
+    if (typeof rawV === 'object') return;
+    const s = String(rawV).trim();
+    if (!s || /^(not provided|not filled|n\/a|na|null|undefined|-+|_+)$/i.test(s)) return;
+    const k = String(rawK).toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (k && !(k in hints)) hints[k] = rawV;
+  };
+
+  const walk = (node: any, depth = 0) => {
+    if (!node || typeof node !== 'object' || depth > 5) return;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (!item || typeof item !== 'object') continue;
+        const t = String(item.title || item.name || item.section || '');
+        if (t && /(proof\s*(of)?\s*(document|summary)|available\s*options)/i.test(t)) continue;
+        const k = item.key || item.name || item.label || item.title;
+        const v = item.value ?? item.answer ?? item.text ?? item.content;
+        if (k && v !== undefined) recordKV(k, v);
+        if (item.fields) walk(item.fields, depth + 1);
+        if (item.data) walk(item.data, depth + 1);
+        if (item.values) walk(item.values, depth + 1);
+        if (item.items) walk(item.items, depth + 1);
+        if (item.rows) walk(item.rows, depth + 1);
+      }
+      return;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (/(proof|availableoptions|consent)/i.test(k)) continue;
+      if (v && typeof v === 'object') {
+        if (
+          /^(blocks|sections|steps|structuredblocks|formdata|fields|answers|details|extrafields|maindocument|documentsections)$/i.test(k.replace(/[^a-z0-9]/gi, '')) ||
+          /^block\d+_/i.test(k)
+        ) {
+          walk(v, depth + 1);
         }
-      } else if (typeof src === 'object') {
-        for (const [rk, rv] of Object.entries(src)) {
-          const k = String(rk).toLowerCase().replace(/[^a-z0-9]/g, '');
-          if (k && rv !== undefined && rv !== null && String(rv).trim() !== '') hints[k] = rv;
-        }
+      } else {
+        recordKV(k, v);
       }
     }
-  }
+  };
+
+  walk(data.Blocks);
+  walk(data.blocks);
+  walk(data.Sections);
+  walk(data.sections);
+  walk(data.Steps);
+  walk(data.steps);
+  walk(data.documentSections?.['Main Document']);
+  walk(data.documentSections?.mainDocument);
+  walk(data.structuredBlocks);
+  walk(data.legalData?.structuredBlocks);
+  walk(data.formData);
+  walk(data.fields);
+  walk(data.answers);
+
   return hints;
 }
 
@@ -1410,10 +1456,13 @@ async function handleReceiveOrder(req: Request, res: Response) {
       initialFormData.applicantName,
       initialFormData.fullName,
       initialFormData.name,
+      initialHints.fulllegalname,
+      initialHints.fullname,
       initialHints.clientname,
       initialHints.customername,
       initialHints.firstparty,
       initialHints.applicantname,
+      initialHints.deponentname,
       baseOrderData.registrationData?.applicantName
     ) || 'Client';
 
@@ -1437,10 +1486,10 @@ async function handleReceiveOrder(req: Request, res: Response) {
     }
   }
 
-  // Run Gemini AI formatting (3.5s cap), Neon Proof PostgreSQL write (PROOF_DATABASE_URL), and Media upload IN PARALLEL
+  // Run Gemini AI formatting (8s cap), Neon Proof PostgreSQL write (PROOF_DATABASE_URL), and Media upload IN PARALLEL
   const [aiSettled, proofSettled, mediaSettled] = await Promise.allSettled([
     process.env.GEMINI_API_KEY?.trim()
-      ? structureLegalDraftWithGemini(baseOrderData, { timeoutMs: 3500, singleAttempt: true })
+      ? structureLegalDraftWithGemini(baseOrderData, { timeoutMs: 8000, singleAttempt: true })
       : Promise.resolve({ aiFormatted: false, orderData: baseOrderData }),
     consentProof
       ? saveConsentProofToSecondSupabase(consentProof)
@@ -1482,12 +1531,19 @@ async function handleReceiveOrder(req: Request, res: Response) {
 
   const formName =
     orderData.formName ||
+    orderData.docType ||
     orderData.documentTitle ||
     orderData.legalData?.documentTitle ||
-    blockHints.formname ||
-    blockHints.documenttitle ||
-    orderData.registrationData?.serviceTitle ||
     orderData.serviceName ||
+    orderData.serviceTitle ||
+    orderData.documentName ||
+    orderData.title ||
+    blockHints.formname ||
+    blockHints.doctype ||
+    blockHints.documenttitle ||
+    blockHints.servicename ||
+    blockHints.documenttype ||
+    orderData.registrationData?.serviceTitle ||
     'Legal Service Agreement';
 
   const formType =
@@ -1498,11 +1554,14 @@ async function handleReceiveOrder(req: Request, res: Response) {
     'custom_document';
 
   const state =
-    orderData.state ||
-    orderData.legalData?.state ||
-    blockHints.state ||
-    orderData.registrationData?.state ||
-    'Delhi';
+    pickRealName(
+      orderData.state,
+      orderData.legalData?.state,
+      blockHints.state,
+      blockHints.stateorut,
+      blockHints.stateut,
+      orderData.registrationData?.state
+    ) || 'Delhi';
 
   const rawDuty =
     orderData.stampDutyAmount ??
@@ -1511,8 +1570,9 @@ async function handleReceiveOrder(req: Request, res: Response) {
     blockHints.stampdutyvalue ??
     blockHints.stampdutyamount ??
     orderData.stampData?.stampDutyAmount;
-  const duty = (rawDuty !== undefined && rawDuty !== null && !Number.isNaN(Number(rawDuty)))
-    ? Number(rawDuty)
+  const parsedRawDuty = rawDuty !== undefined && rawDuty !== null ? Number(String(rawDuty).replace(/[^0-9.]/g, '')) : NaN;
+  const duty = !Number.isNaN(parsedRawDuty)
+    ? parsedRawDuty
     : (inferredCategory === 'legal' ? 500 : 0);
 
   const party1Obj = orderData.legalData?.party1 || orderData.party1 || {};
@@ -1539,40 +1599,57 @@ async function handleReceiveOrder(req: Request, res: Response) {
       formDataObj.applicantName,
       formDataObj.fullName,
       formDataObj.name,
+      blockHints.fulllegalname,
+      blockHints.fullname,
       blockHints.clientname,
       blockHints.customername,
       blockHints.firstparty,
       blockHints.applicantname,
+      blockHints.deponentname,
       orderData.registrationData?.applicantName,
       party2Obj?.fullName,
       initialClientName
     ) || 'Client';
 
   const clientPhone =
-    orderData.clientPhone ||
-    orderData.phone ||
-    orderData.mobile ||
-    party1Obj.phone ||
-    formDataObj.clientPhone ||
-    formDataObj.phone ||
-    formDataObj.mobile ||
-    blockHints.clientphone ||
-    blockHints.phone ||
-    orderData.registrationData?.contactNumber ||
-    party2Obj?.phone ||
-    '';
+    pickRealName(
+      orderData.clientPhone,
+      orderData.phone,
+      orderData.mobile,
+      party1Obj.phone,
+      formDataObj.clientPhone,
+      formDataObj.phone,
+      formDataObj.mobile,
+      blockHints.clientphone,
+      blockHints.phone,
+      blockHints.mobile,
+      blockHints.contactnumber,
+      orderData.registrationData?.contactNumber,
+      party2Obj?.phone
+    ) || '';
 
   const clientEmail =
-    orderData.clientEmail ||
-    orderData.email ||
-    party1Obj.email ||
-    formDataObj.clientEmail ||
-    formDataObj.email ||
-    blockHints.clientemail ||
-    blockHints.email ||
-    orderData.registrationData?.email ||
-    party2Obj?.email ||
-    '';
+    pickRealName(
+      orderData.clientEmail,
+      orderData.email,
+      party1Obj.email,
+      formDataObj.clientEmail,
+      formDataObj.email,
+      blockHints.clientemail,
+      blockHints.email,
+      blockHints.emailaddress,
+      orderData.registrationData?.email,
+      party2Obj?.email
+    ) || '';
+
+  const resolvedStampDutyPaidBy =
+    pickRealName(orderData.stampDutyPaidBy, orderData.stamp_duty_paid_by, blockHints.stampdutypaidby, blockHints.paidby) || undefined;
+
+  const p1Rel = pickRealName(party1Obj.relativeName, party1Obj.fatherName, blockHints.fatherorhusbandname, blockHints.fatherhusbandname, blockHints.fathername);
+  const p1Age = pickRealName(party1Obj.age, blockHints.ageordob, blockHints.age, blockHints.dob);
+  const p1Pan = pickRealName(party1Obj.pan, party1Obj.panNumber, blockHints.pan, blockHints.pannumber);
+  const p1Entity = pickRealName(party1Obj.entityType, blockHints.entitytype);
+  const p1Addr = pickRealName(party1Obj.address, party1Obj.fullAddress, blockHints.fulladdress, blockHints.address, blockHints.residentialaddress);
 
   const mediaResult = mediaSettled.status === 'fulfilled'
     ? mediaSettled.value
@@ -1602,6 +1679,26 @@ async function handleReceiveOrder(req: Request, res: Response) {
     }
   }
 
+  const hasRealParty2Obj = Boolean(
+    party2Obj &&
+      typeof party2Obj === 'object' &&
+      Object.values(party2Obj).some((v) => typeof v === 'string' && v.trim() && !/^(second party|none|na|n\/a|not provided)$/i.test(v.trim()))
+  );
+
+  const rawWits = orderData.legalData?.witnesses || orderData.witnesses;
+  const cleanedWitnesses = Array.isArray(rawWits)
+    ? rawWits.filter((w: any) => {
+        if (typeof w === 'string') return Boolean(w.trim() && !/^(_+|-+|none|na|n\/a)$/i.test(w.trim()));
+        if (w && typeof w === 'object') {
+          const wn = String(w.name || w.fullName || '').trim();
+          const wa = String(w.address || '').trim();
+          return (wn && !/^(_+|-+|none|na|n\/a|witness\s*\d*\s*:?\s*_+)$/i.test(wn)) ||
+                 (wa && !/^(_+|-+|none|na|n\/a|address\s*:?\s*_+)$/i.test(wa));
+        }
+        return false;
+      })
+    : undefined;
+
   const normalizedLegalData = (inferredCategory === 'legal' || orderData.legalData || orderData.party1 || orderData.party2 || Array.isArray(structuredBlocks))
     ? {
         ...(orderData.legalData || {}),
@@ -1609,16 +1706,20 @@ async function handleReceiveOrder(req: Request, res: Response) {
         documentTitle: orderData.legalData?.documentTitle || formName,
         stampDutyAmount: duty,
         state,
-        executionDate: orderData.legalData?.executionDate || orderData.executionDate || new Date().toISOString().split('T')[0],
-        executionPlace: orderData.legalData?.executionPlace || orderData.executionPlace || state,
+        executionDate: orderData.legalData?.executionDate || orderData.executionDate || blockHints.verificationdate || new Date().toISOString().split('T')[0],
+        executionPlace: orderData.legalData?.executionPlace || orderData.executionPlace || blockHints.verificationplace || state,
         party1: {
           fullName: party1Obj.fullName || clientName,
           phone: party1Obj.phone || clientPhone,
           email: party1Obj.email || clientEmail,
-          address: party1Obj.address || '',
+          address: p1Addr || '',
+          ...(p1Rel ? { relativeName: p1Rel } : {}),
+          ...(p1Age ? { age: p1Age } : {}),
+          ...(p1Pan ? { pan: p1Pan } : {}),
+          ...(p1Entity ? { entityType: p1Entity } : {}),
           ...party1Obj
         },
-        ...(party2Obj ? {
+        ...(hasRealParty2Obj && party2Obj ? {
           party2: {
             fullName: party2Obj.fullName || '',
             phone: party2Obj.phone || '',
@@ -1636,8 +1737,8 @@ async function handleReceiveOrder(req: Request, res: Response) {
         ...(orderData.legalData?.clauses || orderData.clauses ? {
           clauses: orderData.legalData?.clauses || orderData.clauses
         } : {}),
-        ...(orderData.legalData?.witnesses || orderData.witnesses ? {
-          witnesses: orderData.legalData?.witnesses || orderData.witnesses
+        ...(cleanedWitnesses && cleanedWitnesses.length > 0 ? {
+          witnesses: cleanedWitnesses
         } : {}),
         ...(Array.isArray(structuredBlocks) ? { structuredBlocks } : {}),
         extraFields: {
@@ -1704,11 +1805,11 @@ async function handleReceiveOrder(req: Request, res: Response) {
     category: inferredCategory,
     legalGroup: orderData.legalGroup,
     subCategory: orderData.subCategory,
-    stampDutyPaidBy: orderData.stampDutyPaidBy,
+    stampDutyPaidBy: resolvedStampDutyPaidBy,
     formType,
     formName,
     clientName,
-    clientPhone: clientPhone || 'Not Provided',
+    clientPhone: clientPhone || '',
     clientEmail,
     state,
     stampDutyValue: duty,
@@ -1946,7 +2047,7 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
       const resolvedId = String(r.docket_id || p.id || p.orderId || r.id);
       const existing = orderMap.get(resolvedId);
       const resolvedClientName = r.client_name || r.customer_name || p.clientName || p.party1?.fullName || p.firstParty || existing?.clientName || 'Client';
-      const resolvedFormName = r.form_name || p.formName || p.documentTitle || p.legalData?.documentTitle || existing?.formName || 'Legal Document';
+      const resolvedFormName = r.form_name || r.doc_type || p.formName || p.docType || p.documentTitle || p.serviceName || p.serviceTitle || p.legalData?.documentTitle || existing?.formName || 'Legal Document';
       const resolvedState = r.state || r.legal_data?.state || p.state || p.legalData?.state || existing?.state || 'Delhi';
 
       orderMap.set(resolvedId, {

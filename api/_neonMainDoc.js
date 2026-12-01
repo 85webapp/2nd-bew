@@ -265,56 +265,86 @@ function toJsonParam(val, fallback = null) {
 }
 
 const CONSENT_STRIP_KEYS = new Set([
-  'consentProof',
+  'consentproof',
   'consent_proof',
-  'proofData',
+  'proofdata',
   'proof_data',
-  'consentCheckboxes',
+  'consentcheckboxes',
   'consent_checkboxes',
-  'consentData',
+  'consentdata',
   'consent_data',
-  'consentLog',
+  'consentlog',
   'consent_log',
-  'consentMetadata',
-  'proofOfDocument',
+  'consentmetadata',
+  'proofofdocument',
   'proof_of_document',
-  'Proof of Document',
+  'proofsummary',
+  'proof_summary',
   'part2',
-  'checkbox1',
-  'checkbox2',
-  'checkbox3',
-  'checkbox4',
-  'checkbox5',
-  'allAccepted',
+  'allaccepted',
   'all_accepted',
-  'noticeVersion',
+  'noticeversion',
   'notice_version',
-  'actionEvent',
+  'actionevent',
   'action_event',
-  'consentId',
+  'consentid',
   'consent_id',
-  'draftReferenceId',
+  'draftreferenceid',
   'draft_reference_id'
-]);
+].map((k) => k.replace(/[^a-z0-9]/gi, '').toLowerCase()));
 
-function stripConsentKeysForMainDoc(obj) {
-  if (Array.isArray(obj)) return obj.map(stripConsentKeysForMainDoc);
+const ROOT_CONSENT_CHECKBOX_KEYS = new Set(['checkbox1', 'checkbox2', 'checkbox3', 'checkbox4', 'checkbox5']);
+
+function normMainKey(k) {
+  return String(k || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+}
+
+function stripConsentKeysForMainDoc(obj, insideFormBlock = false) {
+  if (Array.isArray(obj)) {
+    return obj
+      .filter((item) => {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const title = String(item.title || item.name || item.section || item.type || item.id || '');
+          if (title && /(proof\s*(of)?\s*(document|summary)|consent\s*proof)/i.test(title)) {
+            return false;
+          }
+        }
+        return true;
+      })
+      .map((item) => stripConsentKeysForMainDoc(item, insideFormBlock));
+  }
   if (!obj || typeof obj !== 'object') return obj;
   const out = {};
   for (const [k, v] of Object.entries(obj)) {
-    if (CONSENT_STRIP_KEYS.has(k)) continue;
-    if (k === 'documentSections' && v && typeof v === 'object' && !Array.isArray(v)) {
+    const nk = normMainKey(k);
+    if (CONSENT_STRIP_KEYS.has(nk)) continue;
+    // Strip proofDocument ONLY if it is a container object/array (section), never a scalar form answer like "Passport & Gazette"
+    if (nk === 'proofdocument' && v && typeof v === 'object') continue;
+    // Strip consent indemnity checkbox1..5 at root/proof level, preserve inside form blocks / declarations
+    if (!insideFormBlock && ROOT_CONSENT_CHECKBOX_KEYS.has(nk)) continue;
+
+    const childInsideForm =
+      insideFormBlock ||
+      nk === 'blocks' ||
+      /^block\d+/.test(nk) ||
+      nk === 'declarations' ||
+      nk === 'clauses' ||
+      nk === 'formdata' ||
+      nk === 'fields' ||
+      nk === 'answers';
+
+    if ((nk === 'documentsections' || nk === 'sections' || nk === 'blocks') && v && typeof v === 'object' && !Array.isArray(v)) {
       const cleanedSections = {};
       for (const [sk, sv] of Object.entries(v)) {
         if (/proof/i.test(sk)) continue;
-        cleanedSections[sk] = stripConsentKeysForMainDoc(sv);
+        cleanedSections[sk] = stripConsentKeysForMainDoc(sv, childInsideForm);
       }
       if (Object.keys(cleanedSections).length > 0) {
         out[k] = cleanedSections;
       }
       continue;
     }
-    out[k] = stripConsentKeysForMainDoc(v);
+    out[k] = stripConsentKeysForMainDoc(v, childInsideForm);
   }
   return out;
 }
@@ -324,10 +354,77 @@ function pickNonGenericName(...candidates) {
     if (typeof cand !== 'string') continue;
     const trimmed = cand.trim();
     if (!trimmed) continue;
-    if (/^(client|customer|n\/a|na|unknown|none|null|undefined|-+)$/i.test(trimmed)) continue;
+    if (/^(client|customer|n\/a|na|unknown|none|null|undefined|not provided|not filled|-+|_+)$/i.test(trimmed)) continue;
     return trimmed;
   }
   return '';
+}
+
+function isPlaceholderWitnessVal(val) {
+  const s = String(val ?? '').trim();
+  if (!s) return true;
+  return /^(_+|-+|witness\s*\d*\s*:?\s*_+|address\s*:?\s*_+|none|no|na|n\/a|not provided|not applicable|nil|null|undefined)$/i.test(s);
+}
+
+function collectNestedScopes(root) {
+  const scopes = [];
+  if (!root || typeof root !== 'object') return scopes;
+  const queue = [root];
+  const seen = new Set();
+  while (queue.length > 0 && scopes.length < 40) {
+    const cur = queue.shift();
+    if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+    seen.add(cur);
+    if (Array.isArray(cur)) {
+      for (const item of cur) {
+        if (item && typeof item === 'object') {
+          const t = String(item.title || item.name || item.section || '');
+          if (t && /proof/i.test(t)) continue;
+          if (Array.isArray(item.fields)) {
+            const obj = {};
+            for (const f of item.fields) {
+              if (f && typeof f === 'object') {
+                const fk = f.key || f.name || f.label;
+                const fv = f.value ?? f.answer ?? f.text;
+                if (fk && fv !== undefined && fv !== null && String(fv).trim() !== '') {
+                  obj[String(fk)] = fv;
+                }
+              }
+            }
+            if (Object.keys(obj).length > 0) scopes.push(obj);
+          }
+          if (Array.isArray(item.rows)) {
+            const obj = {};
+            for (const row of item.rows) {
+              if (row && typeof row === 'object') {
+                const rk = row.label || row.key || row.name;
+                const rv = row.value ?? row.val ?? row.answer;
+                if (rk && rv !== undefined && rv !== null && String(rv).trim() !== '') {
+                  obj[String(rk)] = rv;
+                }
+              }
+            }
+            if (Object.keys(obj).length > 0) scopes.push(obj);
+          }
+          queue.push(item);
+        }
+      }
+      continue;
+    }
+
+    scopes.push(cur);
+    for (const [k, v] of Object.entries(cur)) {
+      if (!v || typeof v !== 'object') continue;
+      if (/proof|availableoptions|consent/i.test(k)) continue;
+      if (
+        /^(blocks|sections|steps|structuredblocks|formdata|fields|answers|details|extrafields|maindocument|documentsections)$/i.test(k.replace(/[^a-z0-9]/gi, '')) ||
+        /^block\d+_/i.test(k)
+      ) {
+        queue.push(v);
+      }
+    }
+  }
+  return scopes;
 }
 
 function extractFieldFromNestedContainers(containers, keyRegex) {
@@ -338,8 +435,8 @@ function extractFieldFromNestedContainers(containers, keyRegex) {
         if (!item || typeof item !== 'object') continue;
         const label = String(item.label || item.name || item.key || item.title || item.heading || '');
         const val = item.value ?? item.answer ?? item.text ?? item.content;
-        if (label && keyRegex.test(label) && typeof val === 'string' && val.trim()) {
-          return val.trim();
+        if (label && keyRegex.test(label) && val !== undefined && val !== null && String(val).trim()) {
+          return String(val).trim();
         }
         if (Array.isArray(item.fields)) {
           const nested = extractFieldFromNestedContainers([item.fields], keyRegex);
@@ -350,8 +447,8 @@ function extractFieldFromNestedContainers(containers, keyRegex) {
             if (row && typeof row === 'object') {
               const rLabel = String(row.label || row.key || row.name || '');
               const rVal = row.value ?? row.val ?? row.answer;
-              if (rLabel && keyRegex.test(rLabel) && typeof rVal === 'string' && rVal.trim()) {
-                return rVal.trim();
+              if (rLabel && keyRegex.test(rLabel) && rVal !== undefined && rVal !== null && String(rVal).trim()) {
+                return String(rVal).trim();
               }
             }
           }
@@ -359,8 +456,8 @@ function extractFieldFromNestedContainers(containers, keyRegex) {
       }
     } else if (typeof container === 'object') {
       for (const [k, v] of Object.entries(container)) {
-        if (keyRegex.test(k) && typeof v === 'string' && v.trim()) {
-          return v.trim();
+        if (keyRegex.test(k) && (typeof v === 'string' || typeof v === 'number') && String(v).trim()) {
+          return String(v).trim();
         }
       }
     }
@@ -387,7 +484,24 @@ export function mapNeonOrderRowToOrder(r) {
   const pMedia = safeJsonParse(p.mediaUrls);
   const rBlocks = safeJsonParse(r.structured_blocks);
 
+  const blocksMap =
+    (p.Blocks && typeof p.Blocks === 'object' && !Array.isArray(p.Blocks) ? p.Blocks : null) ||
+    (p.blocks && typeof p.blocks === 'object' && !Array.isArray(p.blocks) ? p.blocks : null) ||
+    (p.documentSections?.['Main Document']?.Blocks && typeof p.documentSections['Main Document'].Blocks === 'object' ? p.documentSections['Main Document'].Blocks : null) ||
+    {};
+  const b1 = blocksMap.block1_document_and_stamp_setup || {};
+  const b2 = blocksMap.block2_first_party_details || {};
+  const b3 = blocksMap.block3_second_party_details || {};
+  const b4 = blocksMap.block4_terms_authority_and_inputs || {};
+  const b5 = blocksMap.block5_witness_verification_and_meta || {};
+
   const nestedFormContainers = [
+    b2,
+    b1,
+    b4,
+    b5,
+    b3,
+    ...collectNestedScopes(p),
     safeJsonParse(p.formData) || p.formData,
     safeJsonParse(p.fields) || p.fields,
     safeJsonParse(p.answers) || p.answers,
@@ -421,6 +535,12 @@ export function mapNeonOrderRowToOrder(r) {
       rLegal?.party1?.fullName,
       pLegal?.party1?.fullName,
       p.party1?.fullName,
+      b2.fullLegalName,
+      b2.fullName,
+      b2.name,
+      b2.firstPartyName,
+      b2.deponentName,
+      b2.applicantName,
       p.party1Name,
       p.firstParty,
       p.landlordName,
@@ -430,62 +550,143 @@ export function mapNeonOrderRowToOrder(r) {
       pReg?.applicantName,
       extractFieldFromNestedContainers(
         allSearchContainers,
-        /^(client.?name|customer.?name|applicant.?name|full.?name|party.?1.?name|first.?party|landlord.?name|owner.?name|deponent.?name|name)$/i
+        /^(client.?name|customer.?name|applicant.?name|full.?legal.?name|full.?name|party.?1.?name|first.?party|landlord.?name|owner.?name|deponent.?name|executant.?name|name)$/i
       )
     ) || 'Client';
 
   const resolvedFormName = String(
     r.form_name ||
+      r.doc_type ||
       p.formName ||
+      p.docType ||
       p.documentTitle ||
       p.serviceTitle ||
+      p.serviceName ||
+      p.documentName ||
+      p.title ||
+      b1.documentType ||
+      b1.formName ||
+      b1.serviceName ||
       rLegal?.documentTitle ||
       pLegal?.documentTitle ||
       rReg?.serviceTitle ||
       pReg?.serviceTitle ||
       'Legal Document'
   );
-  const resolvedState = String(
-    r.state ||
-      rLegal?.state ||
-      p.state ||
-      pLegal?.state ||
-      extractFieldFromNestedContainers(allSearchContainers, /^(state|jurisdiction|execution.?state)$/i) ||
-      'Delhi'
-  );
+  const resolvedState =
+    pickNonGenericName(
+      r.state,
+      rLegal?.state,
+      p.state,
+      pLegal?.state,
+      b1.state,
+      b1.stateOrUt,
+      b1.jurisdiction,
+      extractFieldFromNestedContainers(allSearchContainers, /^(state|state.?ut|state.?or.?ut|jurisdiction|execution.?state)$/i)
+    ) || 'Delhi';
 
-  const resolvedPhone = String(
-    r.client_phone ||
-      p.clientPhone ||
-      p.phone ||
-      p.mobile ||
-      p.contactNumber ||
-      rLegal?.party1?.phone ||
-      pLegal?.party1?.phone ||
-      p.party1?.phone ||
-      rReg?.contactNumber ||
-      pReg?.contactNumber ||
-      extractFieldFromNestedContainers(allSearchContainers, /(phone|mobile|contact|whatsapp)/i) ||
-      ''
-  );
+  const resolvedPhone =
+    pickNonGenericName(
+      r.client_phone,
+      p.clientPhone,
+      p.phone,
+      p.mobile,
+      p.contactNumber,
+      rLegal?.party1?.phone,
+      pLegal?.party1?.phone,
+      p.party1?.phone,
+      b2.phone,
+      b2.mobile,
+      b2.contactNumber,
+      rReg?.contactNumber,
+      pReg?.contactNumber,
+      extractFieldFromNestedContainers(allSearchContainers, /(phone|mobile|contact|whatsapp)/i)
+    ) || '';
 
-  const resolvedEmail = String(
-    r.client_email ||
-      p.clientEmail ||
-      p.email ||
-      rLegal?.party1?.email ||
-      pLegal?.party1?.email ||
-      p.party1?.email ||
-      rReg?.email ||
-      pReg?.email ||
-      extractFieldFromNestedContainers(allSearchContainers, /(email|e-mail)/i) ||
-      ''
+  const resolvedEmail =
+    pickNonGenericName(
+      r.client_email,
+      p.clientEmail,
+      p.email,
+      rLegal?.party1?.email,
+      pLegal?.party1?.email,
+      p.party1?.email,
+      b2.email,
+      b2.emailAddress,
+      rReg?.email,
+      pReg?.email,
+      extractFieldFromNestedContainers(allSearchContainers, /(email|e-mail)/i)
+    ) || '';
+
+  const resolvedStampDutyPaidBy =
+    pickNonGenericName(
+      p.stampDutyPaidBy,
+      p.stamp_duty_paid_by,
+      b1.stampDutyPaidBy,
+      b1.paidBy,
+      extractFieldFromNestedContainers(allSearchContainers, /^(stamp.?duty.?paid.?by|stamp.?paid.?by|cost.?paid.?by|paid.?by)$/i)
+    ) || undefined;
+
+  const rawDutyVal =
+    r.stamp_duty_value ??
+    p.stampDutyValue ??
+    p.stampDutyAmount ??
+    b1.stampDutyValue ??
+    b1.stampDutyAmount ??
+    extractFieldFromNestedContainers(allSearchContainers, /^(stamp.?duty.?value|stamp.?duty.?amount|stamp.?paper.?value|stamp.?duty)$/i);
+  const parsedDuty = Number(String(rawDutyVal ?? '0').replace(/[^0-9.]/g, '')) || 0;
+
+  const p1Address = pickNonGenericName(
+    rLegal?.party1?.address,
+    pLegal?.party1?.address,
+    p.party1?.address,
+    b2.fullAddress,
+    b2.address,
+    b2.residentialAddress,
+    extractFieldFromNestedContainers(allSearchContainers, /^(full.?address|address|residential.?address|party.?1.?address|current.?address)$/i)
+  );
+  const p1Rel = pickNonGenericName(
+    rLegal?.party1?.relativeName,
+    pLegal?.party1?.relativeName,
+    p.party1?.relativeName,
+    b2.fatherOrHusbandName,
+    b2.fatherHusbandName,
+    b2.fatherName,
+    b2.relativeName,
+    extractFieldFromNestedContainers(allSearchContainers, /^(father.?husband.?name|father.?or.?husband.?name|father.?name|husband.?name|relative.?name)$/i)
+  );
+  const p1Age = pickNonGenericName(
+    rLegal?.party1?.age,
+    pLegal?.party1?.age,
+    p.party1?.age,
+    b2.ageOrDob,
+    b2.age,
+    b2.dob,
+    extractFieldFromNestedContainers(allSearchContainers, /^(age.?or.?dob|age|dob|date.?of.?birth)$/i)
+  );
+  const p1Pan = pickNonGenericName(
+    rLegal?.party1?.pan,
+    pLegal?.party1?.pan,
+    p.party1?.pan,
+    b2.pan,
+    b2.panNumber,
+    extractFieldFromNestedContainers(allSearchContainers, /^(pan|pan.?number|income.?tax.?pan)$/i)
+  );
+  const p1EntityType = pickNonGenericName(
+    rLegal?.party1?.entityType,
+    pLegal?.party1?.entityType,
+    p.party1?.entityType,
+    b2.entityType,
+    extractFieldFromNestedContainers(allSearchContainers, /^(entity.?type|party.?1.?entity.?type)$/i)
   );
 
   const resolvedParty2Name = pickNonGenericName(
     rLegal?.party2?.fullName,
     pLegal?.party2?.fullName,
     p.party2?.fullName,
+    b3.fullLegalName,
+    b3.fullName,
+    b3.name,
     p.party2Name,
     p.secondParty,
     p.tenantName,
@@ -495,29 +696,53 @@ export function mapNeonOrderRowToOrder(r) {
     )
   );
 
+  // Filter out empty or placeholder witnesses
+  const rawWits = safeJsonParse(rLegal?.witnesses) || rLegal?.witnesses || safeJsonParse(pLegal?.witnesses) || pLegal?.witnesses || safeJsonParse(p.witnesses) || p.witnesses || b5.witnesses;
+  const cleanedWitnesses = Array.isArray(rawWits)
+    ? rawWits.filter((w) => {
+        if (typeof w === 'string') return !isPlaceholderWitnessVal(w);
+        if (w && typeof w === 'object') {
+          return !isPlaceholderWitnessVal(w.name || w.fullName) || !isPlaceholderWitnessVal(w.address);
+        }
+        return false;
+      })
+    : undefined;
+
+  const existingBaseLegal = rLegal || pLegal;
+  const hydratedParty1 = {
+    ...(existingBaseLegal?.party1 || safeJsonParse(p.party1) || {}),
+    fullName: resolvedClientName,
+    phone: resolvedPhone,
+    email: resolvedEmail,
+    ...(p1Address ? { address: p1Address } : {}),
+    ...(p1Rel ? { relativeName: p1Rel } : {}),
+    ...(p1Age ? { age: p1Age } : {}),
+    ...(p1Pan ? { pan: p1Pan } : {}),
+    ...(p1EntityType ? { entityType: p1EntityType } : {})
+  };
+
+  const rawParty2 = existingBaseLegal?.party2 || safeJsonParse(p.party2) || (resolvedParty2Name ? { fullName: resolvedParty2Name, phone: '', email: '', address: '' } : undefined);
+  const hasRealParty2 = Boolean(
+    rawParty2 &&
+      typeof rawParty2 === 'object' &&
+      Object.values(rawParty2).some((v) => typeof v === 'string' && v.trim() && !/^(second party|none|na|n\/a|not provided)$/i.test(v.trim()))
+  );
+
   const baseLegalData =
-    rLegal ||
-    pLegal ||
+    existingBaseLegal ||
     (p.party1 || p.party2 || p.clauses || resolvedBlocks || nestedFormContainers.length > 0
       ? {
           documentType: p.formType || p.documentType || 'custom_document',
           documentTitle: resolvedFormName,
-          stampDutyAmount: Number(r.stamp_duty_value ?? p.stampDutyAmount ?? p.stampDutyValue ?? 500),
+          stampDutyAmount: parsedDuty,
           state: resolvedState,
-          executionDate: p.executionDate || new Date().toISOString().split('T')[0],
-          executionPlace: p.executionPlace || resolvedState,
-          party1: safeJsonParse(p.party1) || {
-            fullName: resolvedClientName,
-            phone: resolvedPhone,
-            email: resolvedEmail,
-            address: extractFieldFromNestedContainers(allSearchContainers, /^(address|party.?1.?address|current.?address)$/i) || ''
-          },
-          party2:
-            safeJsonParse(p.party2) ||
-            (resolvedParty2Name ? { fullName: resolvedParty2Name, phone: '', email: '', address: '' } : undefined),
+          executionDate: p.executionDate || b5.verificationDate || b5.executionDate || new Date().toISOString().split('T')[0],
+          executionPlace: p.executionPlace || b5.verificationPlace || b5.executionPlace || resolvedState,
+          party1: hydratedParty1,
+          ...(hasRealParty2 ? { party2: rawParty2 } : {}),
           propertyDetails: safeJsonParse(p.propertyDetails) || undefined,
           clauses: safeJsonParse(p.clauses) || p.clauses,
-          witnesses: safeJsonParse(p.witnesses) || p.witnesses,
+          ...(cleanedWitnesses && cleanedWitnesses.length > 0 ? { witnesses: cleanedWitnesses } : {}),
           ...(p.formData || p.fields || p.answers ? { extraFields: p.formData || p.fields || p.answers } : {}),
           ...(resolvedBlocks ? { structuredBlocks: resolvedBlocks } : {})
         }
@@ -526,6 +751,10 @@ export function mapNeonOrderRowToOrder(r) {
   const resolvedLegalData = baseLegalData
     ? {
         ...baseLegalData,
+        state: baseLegalData.state || resolvedState,
+        party1: hydratedParty1,
+        ...(hasRealParty2 ? { party2: rawParty2 } : { party2: undefined }),
+        ...(cleanedWitnesses && cleanedWitnesses.length > 0 ? { witnesses: cleanedWitnesses } : { witnesses: undefined }),
         ...(resolvedBlocks && !baseLegalData.structuredBlocks ? { structuredBlocks: resolvedBlocks } : {})
       }
     : null;
@@ -541,9 +770,9 @@ export function mapNeonOrderRowToOrder(r) {
     category: r.category || p.category || (rReg || pReg ? 'registration' : 'legal'),
     legalGroup: p.legalGroup,
     subCategory: p.subCategory,
-    stampDutyPaidBy: p.stampDutyPaidBy || p.stamp_duty_paid_by,
+    stampDutyPaidBy: resolvedStampDutyPaidBy,
     state: resolvedState,
-    stampDutyValue: Number(r.stamp_duty_value ?? p.stampDutyValue ?? p.stampDutyAmount ?? 0),
+    stampDutyValue: parsedDuty,
     status: r.status || p.status || 'received',
     legalData: resolvedLegalData,
     registrationData: rReg || pReg || null,

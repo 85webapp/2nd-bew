@@ -14,7 +14,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Order } from '../types';
 import { LEGAL_TEMPLATES, STATUTORY_FORMAT_TEMPLATES } from '../utils/templates';
-import { extractCompleteOrderInspection } from '../utils/formFieldExtractor';
+import { extractCompleteOrderInspection, extractNestedOrderContext, isValueEmpty } from '../utils/formFieldExtractor';
 import { Printer, Download, CheckCircle, Shield, Stamp, FileText, Layers, ArrowLeft, AlertTriangle } from 'lucide-react';
 
 interface DocumentRendererProps {
@@ -201,105 +201,120 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
   }, [uploadedStampImage]);
 
   const raw = useMemo(() => safeObj(order?.rawPayload), [order?.rawPayload]);
+  const nestedCtx = useMemo(() => extractNestedOrderContext(order), [order]);
+  const inspection = useMemo(() => extractCompleteOrderInspection(order), [order]);
 
   const legalData = useMemo<Record<string, any>>(() => {
     const existingLegal = safeObj(order?.legalData);
-    if (Object.keys(existingLegal).length > 0) {
-      return {
-        ...existingLegal,
-        documentType: safeStr(existingLegal.documentType || order?.formType, 'custom_document'),
-        documentTitle: safeStr(existingLegal.documentTitle || order?.formName, 'Legal Agreement'),
-        stampDutyAmount: Number(existingLegal.stampDutyAmount ?? order?.stampDutyValue ?? 500) || 0,
-        state: safeStr(existingLegal.state || order?.state || raw.state, 'Delhi'),
-        executionDate: safeStr(existingLegal.executionDate || raw.executionDate, new Date().toISOString().split('T')[0]),
-        executionPlace: safeStr(existingLegal.executionPlace || raw.executionPlace || existingLegal.state || order?.state, 'New Delhi'),
-        party1: safeObj(existingLegal.party1 || raw.party1),
-        party2: existingLegal.party2 || raw.party2 ? safeObj(existingLegal.party2 || raw.party2) : undefined,
-        propertyDetails: existingLegal.propertyDetails || raw.propertyDetails ? safeObj(existingLegal.propertyDetails || raw.propertyDetails) : undefined,
-        affidavitDetails: existingLegal.affidavitDetails || raw.affidavitDetails ? safeObj(existingLegal.affidavitDetails || raw.affidavitDetails) : undefined,
-        clauses: existingLegal.clauses ?? raw.clauses,
-        witnesses: existingLegal.witnesses ?? raw.witnesses,
-        statutoryArticle: existingLegal.statutoryArticle,
-        recital: existingLegal.recital,
-        operativeHeading: existingLegal.operativeHeading,
-        keyParticulars: existingLegal.keyParticulars,
-        structuredBlocks: existingLegal.structuredBlocks ?? raw.structuredBlocks
-      };
-    }
-
     return {
-      documentType: safeStr(order?.formType, 'custom_document'),
-      documentTitle: safeStr(order?.formName, 'Legal Agreement'),
-      stampDutyAmount: Number(order?.stampDutyValue ?? raw.stampDutyValue ?? raw.stampDutyAmount ?? 500) || 0,
-      state: safeStr(order?.state || raw.state, 'Delhi'),
-      executionDate: safeStr(raw.executionDate, new Date().toISOString().split('T')[0]),
-      executionPlace: safeStr(raw.executionPlace || order?.state || raw.state, 'New Delhi'),
-      party1: safeObj(raw.party1),
-      party2: raw.party2 ? safeObj(raw.party2) : undefined,
-      propertyDetails: raw.propertyDetails ? safeObj(raw.propertyDetails) : undefined,
-      affidavitDetails: raw.affidavitDetails ? safeObj(raw.affidavitDetails) : undefined,
-      clauses: raw.clauses,
-      witnesses: raw.witnesses,
-      statutoryArticle: undefined,
-      recital: undefined,
-      operativeHeading: undefined,
-      keyParticulars: undefined,
-      structuredBlocks: raw.structuredBlocks
+      ...existingLegal,
+      documentType: safeStr(existingLegal.documentType || order?.formType, 'custom_document'),
+      documentTitle: safeStr(existingLegal.documentTitle || order?.formName, 'Legal Document'),
+      stampDutyAmount: Number(existingLegal.stampDutyAmount ?? nestedCtx.stampDutyValue ?? order?.stampDutyValue ?? 0) || 0,
+      state: safeStr(existingLegal.state || nestedCtx.state || order?.state || raw.state, 'Delhi'),
+      executionDate: safeStr(existingLegal.executionDate || nestedCtx.executionDate || raw.executionDate, new Date().toISOString().split('T')[0]),
+      executionPlace: safeStr(existingLegal.executionPlace || nestedCtx.executionPlace || raw.executionPlace || existingLegal.state || order?.state, 'New Delhi'),
+      party1: safeObj(existingLegal.party1 || raw.party1),
+      party2: existingLegal.party2 || raw.party2 ? safeObj(existingLegal.party2 || raw.party2) : undefined,
+      propertyDetails: existingLegal.propertyDetails || raw.propertyDetails ? safeObj(existingLegal.propertyDetails || raw.propertyDetails) : undefined,
+      affidavitDetails: existingLegal.affidavitDetails || raw.affidavitDetails ? safeObj(existingLegal.affidavitDetails || raw.affidavitDetails) : undefined,
+      clauses: existingLegal.clauses ?? raw.clauses,
+      witnesses: existingLegal.witnesses ?? raw.witnesses,
+      statutoryArticle: existingLegal.statutoryArticle,
+      instrumentStyle: existingLegal.instrumentStyle,
+      preambleText: existingLegal.preambleText,
+      recital: existingLegal.recital,
+      operativeHeading: existingLegal.operativeHeading,
+      verificationClause: existingLegal.verificationClause,
+      closingStatement: existingLegal.closingStatement,
+      includeSecondParty: existingLegal.includeSecondParty,
+      includePropertySchedule: existingLegal.includePropertySchedule,
+      includeWitnesses: existingLegal.includeWitnesses,
+      aiFormatted: Boolean(existingLegal.aiFormatted)
     };
-  }, [order, raw]);
+  }, [order, raw, nestedCtx]);
 
   const templateMeta = legalData.documentType ? LEGAL_TEMPLATES[legalData.documentType] : undefined;
   const formatTemplateMeta = STATUTORY_FORMAT_TEMPLATES.find(
     (f) => f.id === legalData.documentType || f.id === order?.formType
   );
 
+  const pickVal = (...candidates: any[]): string => {
+    for (const c of candidates) {
+      const s = safeStr(c).trim();
+      if (s !== '' && !/^(not provided|not filled|undefined|null|n\/a|na|-+|_+)$/i.test(s)) return s;
+    }
+    return '';
+  };
+
   const party1Raw = safeObj(legalData.party1);
   const party1 = useMemo(
     () => ({
       ...party1Raw,
-      fullName: safeStr(party1Raw.fullName || party1Raw.name || order?.clientName, 'First Party'),
-      relationshipType: safeStr(party1Raw.relationshipType, 'S/o'),
-      relativeName: safeStr(party1Raw.relativeName || party1Raw.fatherName || party1Raw.fatherHusbandName),
-      age: safeStr(party1Raw.age),
-      pan: safeStr(party1Raw.pan || party1Raw.panNumber),
-      phone: safeStr(party1Raw.phone || party1Raw.mobile || order?.clientPhone),
-      email: safeStr(party1Raw.email || order?.clientEmail),
-      address: safeStr(party1Raw.address || party1Raw.fullAddress || raw.address)
+      fullName: pickVal(party1Raw.fullName, party1Raw.name, nestedCtx.party1.fullName, order?.clientName) || 'Deponent / Executant',
+      relationshipType: pickVal(party1Raw.relationshipType, nestedCtx.party1.relationshipType) || 'S/o',
+      relativeName: pickVal(party1Raw.relativeName, party1Raw.fatherName, party1Raw.fatherHusbandName, nestedCtx.party1.relativeName),
+      age: pickVal(party1Raw.age, nestedCtx.party1.ageOrDob, nestedCtx.party1.age),
+      pan: pickVal(party1Raw.pan, party1Raw.panNumber, nestedCtx.party1.pan),
+      phone: pickVal(party1Raw.phone, party1Raw.mobile, nestedCtx.party1.phone, order?.clientPhone),
+      email: pickVal(party1Raw.email, nestedCtx.party1.email, order?.clientEmail),
+      address: pickVal(party1Raw.address, party1Raw.fullAddress, nestedCtx.party1.address, raw.address),
+      entityType: pickVal(party1Raw.entityType, nestedCtx.party1.entityType),
+      aadhaar: pickVal(party1Raw.aadhaar, party1Raw.aadhaarNumber, party1Raw.aadhaarLast4, nestedCtx.party1.aadhaar),
+      pincode: pickVal(party1Raw.pincode, nestedCtx.party1.pincode),
+      signedByPoa: Boolean(party1Raw.signedByPoa ?? nestedCtx.party1.signedByPoa),
+      poaHolderName: pickVal(party1Raw.poaHolderName, nestedCtx.party1.poaHolderName),
+      propertyOwnershipProofType: pickVal(party1Raw.propertyOwnershipProofType, nestedCtx.party1.propertyOwnershipProofType)
     }),
-    [party1Raw, order?.clientName, order?.clientPhone, order?.clientEmail, raw.address]
+    [party1Raw, nestedCtx, order?.clientName, order?.clientPhone, order?.clientEmail, raw.address]
   );
 
+  const shouldIncludeSecondParty =
+    nestedCtx.hasRealParty2 && legalData.includeSecondParty !== false;
+
   const party2 = useMemo(() => {
+    if (!shouldIncludeSecondParty) return undefined;
     const p2 = safeObj(legalData.party2);
-    if (Object.keys(p2).length === 0) return undefined;
+    const fullName = pickVal(p2.fullName, p2.name, nestedCtx.party2?.fullName);
+    const phone = pickVal(p2.phone, p2.mobile, nestedCtx.party2?.phone);
+    const email = pickVal(p2.email, nestedCtx.party2?.email);
+    const address = pickVal(p2.address, p2.fullAddress, nestedCtx.party2?.address);
+    if (!fullName && !phone && !email && !address) return undefined;
     return {
       ...p2,
-      fullName: safeStr(p2.fullName || p2.name, 'Second Party'),
-      relationshipType: safeStr(p2.relationshipType, 'S/o'),
-      relativeName: safeStr(p2.relativeName || p2.fatherName || p2.fatherHusbandName),
-      age: safeStr(p2.age),
-      pan: safeStr(p2.pan || p2.panNumber),
-      phone: safeStr(p2.phone || p2.mobile),
-      email: safeStr(p2.email),
-      address: safeStr(p2.address || p2.fullAddress)
+      fullName: fullName || 'Second Party',
+      relationshipType: pickVal(p2.relationshipType, nestedCtx.party2?.relationshipType) || 'S/o',
+      relativeName: pickVal(p2.relativeName, p2.fatherName, p2.fatherHusbandName, nestedCtx.party2?.relativeName),
+      age: pickVal(p2.age, nestedCtx.party2?.ageOrDob, nestedCtx.party2?.age),
+      pan: pickVal(p2.pan, p2.panNumber, nestedCtx.party2?.pan),
+      phone,
+      email,
+      address,
+      entityType: pickVal(p2.entityType, nestedCtx.party2?.entityType),
+      aadhaar: pickVal(p2.aadhaar, p2.aadhaarNumber, p2.aadhaarLast4, nestedCtx.party2?.aadhaar),
+      pincode: pickVal(p2.pincode, nestedCtx.party2?.pincode)
     };
-  }, [legalData.party2]);
+  }, [shouldIncludeSecondParty, legalData.party2, nestedCtx.party2]);
 
+  const rawProp = useMemo(() => safeObj(legalData.propertyDetails), [legalData.propertyDetails]);
+  const hasRealPropValues = useMemo(
+    () => Object.values(rawProp).some((v) => !isValueEmpty(v)),
+    [rawProp]
+  );
   const prop = useMemo(() => {
-    const p = safeObj(legalData.propertyDetails);
-    if (Object.keys(p).length === 0) return undefined;
+    if (!hasRealPropValues || legalData.includePropertySchedule === false) return undefined;
     return {
-      ...p,
-      fullAddress: safeStr(p.fullAddress || p.propertyAddress || p.address),
-      premisesType: safeStr(p.premisesType || p.propertyType),
-      monthlyRentOrConsideration: safeStr(p.monthlyRentOrConsideration || p.monthlyRent || p.rentAmount),
-      securityDeposit: safeStr(p.securityDeposit || p.depositAmount),
-      agreementDurationMonths: safeStr(p.agreementDurationMonths || p.durationMonths),
-      lockInPeriodMonths: safeStr(p.lockInPeriodMonths || p.lockInPeriod),
-      noticePeriodDays: safeStr(p.noticePeriodDays || p.noticePeriod, '30'),
-      utilityChargesBorneBy: safeStr(p.utilityChargesBorneBy || p.electricityWaterCharges)
+      ...rawProp,
+      fullAddress: pickVal(rawProp.fullAddress, rawProp.propertyAddress, rawProp.address),
+      premisesType: pickVal(rawProp.premisesType, rawProp.propertyType),
+      monthlyRentOrConsideration: pickVal(rawProp.monthlyRentOrConsideration, rawProp.monthlyRent, rawProp.rentAmount),
+      securityDeposit: pickVal(rawProp.securityDeposit, rawProp.depositAmount),
+      agreementDurationMonths: pickVal(rawProp.agreementDurationMonths, rawProp.durationMonths),
+      lockInPeriodMonths: pickVal(rawProp.lockInPeriodMonths, rawProp.lockInPeriod),
+      noticePeriodDays: pickVal(rawProp.noticePeriodDays, rawProp.noticePeriod),
+      utilityChargesBorneBy: pickVal(rawProp.utilityChargesBorneBy, rawProp.electricityWaterCharges)
     };
-  }, [legalData.propertyDetails]);
+  }, [rawProp, hasRealPropValues, legalData.includePropertySchedule]);
 
   const affidavit = useMemo(() => {
     const a = safeObj(legalData.affidavitDetails);
@@ -312,16 +327,45 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
           ? rawStmts.split(/\n+/).map((s) => s.trim()).filter(Boolean)
           : []);
     return {
-      deponentName: safeStr(a.deponentName),
-      reasonForAffidavit: safeStr(a.reasonForAffidavit, 'General Legal Verification'),
-      oldName: safeStr(a.oldName),
-      newName: safeStr(a.newName),
-      gapDuration: safeStr(a.gapDuration),
-      educationalInstitution: safeStr(a.educationalInstitution),
+      deponentName: pickVal(a.deponentName),
+      reasonForAffidavit: pickVal(a.reasonForAffidavit),
+      oldName: pickVal(a.oldName),
+      newName: pickVal(a.newName),
+      gapDuration: pickVal(a.gapDuration),
+      educationalInstitution: pickVal(a.educationalInstitution),
       declarationStatements: statements
     };
   }, [legalData.affidavitDetails]);
 
+  const titleAndTypeLower = `${safeStr(legalData.documentTitle)} ${safeStr(order?.formName)} ${safeStr(order?.formType)}`.toLowerCase();
+  const isAffidavitDoc =
+    legalData.instrumentStyle === 'affidavit' ||
+    titleAndTypeLower.includes('affidavit') ||
+    titleAndTypeLower.includes('sworn') ||
+    Boolean(affidavit);
+  const isNocOrDeclarationDoc =
+    legalData.instrumentStyle === 'noc' ||
+    legalData.instrumentStyle === 'declaration' ||
+    titleAndTypeLower.includes('noc') ||
+    titleAndTypeLower.includes('no objection') ||
+    titleAndTypeLower.includes('declaration');
+  const isUnilateralDoc = !party2 && (isAffidavitDoc || isNocOrDeclarationDoc || legalData.includeSecondParty === false);
+
+  // Genuine witnesses ONLY (strictly zero fake placeholders)
+  const witnesses = useMemo(() => {
+    if (legalData.includeWitnesses === false) return [];
+    return nestedCtx.witnesses;
+  }, [legalData.includeWitnesses, nestedCtx.witnesses]);
+
+  // Checked declarations only (never "[ ] Not Selected", never "Checkbox 1 is selected")
+  const confirmedDeclarationTexts = useMemo(() => {
+    return inspection.checkboxes
+      .filter((cb) => cb.checked && cb.label && !/^checkbox\s*\d+$/i.test(cb.label.trim()))
+      .map((cb) => cb.label.replace(/^[^:]+:\s*/, '').trim())
+      .filter(Boolean);
+  }, [inspection.checkboxes]);
+
+  // Formal clauses: prefer AI-generated clauses; if AI hasn't run yet, compose clean formal legal clauses from submitted data & confirmed declarations
   const clauses = useMemo(() => {
     const rawClauses = legalData.clauses;
     let parsedList = safeArr(rawClauses);
@@ -331,7 +375,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         .split(/\n+/)
         .map((line) => line.trim())
         .filter(Boolean)
-        .map((line, idx) => ({ id: `str-clause-${idx}`, title: `Condition ${idx + 1}`, body: line }));
+        .map((line, idx) => ({ id: `str-clause-${idx}`, title: `Clause ${idx + 1}`, body: line }));
     }
 
     if (parsedList.length > 0) {
@@ -352,52 +396,82 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         .filter((c): c is { id: string; title: string; body: string } => Boolean(c && (c.title || c.body)));
     }
 
+    const builtClauses: Array<{ id: string; title: string; body: string }> = [];
+
+    // Weave real block4 inputs into formal legal statements if AI hasn't formatted yet
+    const renderedCoreNorm = new Set([
+      'state', 'stateut', 'stampdutypaidby', 'stamppapermode', 'stamppaperoverride',
+      'stampdutyvalue', 'stampdutyamount', 'executiondate', 'executionplace',
+      'verificationdate', 'verificationplace', 'fullname', 'name', 'entitytype',
+      'fatherhusbandname', 'age', 'dob', 'ageordob', 'pan', 'pannumber', 'phone',
+      'email', 'address', 'fulladdress', 'witnesses'
+    ]);
+    const extraParticularParts: string[] = [];
+    nestedCtx.block4Entries.forEach((entry) => {
+      const nk = normalizeDedupKey(entry.key);
+      if (renderedCoreNorm.has(nk)) return;
+      const valStr = safeStr(entry.value).trim();
+      if (!valStr) return;
+      if (Array.isArray(entry.value)) {
+        entry.value.forEach((pt, idx) => {
+          const s = safeStr(pt).trim();
+          if (s) {
+            builtClauses.push({
+              id: `b4-pt-${idx}`,
+              title: `${entry.label} (${idx + 1})`,
+              body: s
+            });
+          }
+        });
+      } else {
+        extraParticularParts.push(`${entry.label}: ${valStr}`);
+      }
+    });
+
+    if (extraParticularParts.length > 0) {
+      builtClauses.push({
+        id: 'b4-summary',
+        title: isAffidavitDoc ? 'Particulars & Solemn Statement' : 'Subject Matter & Material Particulars',
+        body: `${isAffidavitDoc ? 'That the Deponent hereby declares and affirms the following material particulars: ' : 'The material particulars governing this instrument are recorded as follows: '}${extraParticularParts.join('; ')}.`
+      });
+    }
+
+    if (confirmedDeclarationTexts.length > 0) {
+      confirmedDeclarationTexts.forEach((declText, idx) => {
+        builtClauses.push({
+          id: `decl-clause-${idx}`,
+          title: isAffidavitDoc ? `Affirmation ${builtClauses.length + 1}` : `Covenant ${builtClauses.length + 1}`,
+          body: declText.endsWith('.') ? declText : `${declText}.`
+        });
+      });
+    }
+
+    if (builtClauses.length > 0) {
+      return builtClauses;
+    }
+
     if (formatTemplateMeta?.mandatoryClauses?.length) {
       return formatTemplateMeta.mandatoryClauses.map((c: string, idx: number) => ({
         id: `tpl-${idx}`,
         title: c,
-        body: `Both parties hereby agree and undertake to comply with all covenants, terms, and statutory obligations relating to ${c.toLowerCase()} in accordance with ${formatTemplateMeta.actReference || templateMeta?.article || 'applicable Indian law'}.`
+        body: `All covenants, statements, and obligations relating to ${c.toLowerCase()} shall be honored in accordance with ${formatTemplateMeta.actReference || templateMeta?.article || 'applicable Indian law'}.`
       }));
     }
 
-    return [
-      { id: 'c1', title: 'Terms & Undertakings', body: 'The parties agree that all conditions and covenants enumerated herein shall be strictly complied with during the subsistence of this instrument.' },
-      { id: 'c2', title: 'Consideration & Payment Obligations', body: `The consideration, monthly rent, security deposit, and applicable stamp duty of ₹${Number(order?.stampDutyValue || 0)}/- shall be honored as mutually settled between the parties.` },
-      { id: 'c3', title: 'Peaceful Possession & Non-Interference', body: 'The Second Party shall observe all residential/commercial rules and maintain the premises/subject matter in good condition without unauthorized alterations or subletting.' },
-      { id: 'c4', title: 'Termination & Notice Period', body: 'Either party may terminate this arrangement by serving prior written notice as stipulated herein, subject to settlement of all outstanding dues.' },
-      { id: 'c5', title: 'Dispute Jurisdiction', body: 'Any disputes arising out of this agreement shall be subject to the exclusive jurisdiction of the competent civil courts.' }
-    ];
-  }, [legalData.clauses, formatTemplateMeta, templateMeta, order?.stampDutyValue]);
-
-  const witnesses = useMemo(() => {
-    const wArr = safeArr(legalData.witnesses);
-    if (wArr.length > 0) {
-      return wArr.map((w: any, idx: number) => {
-        if (typeof w === 'string') {
-          return { name: w, address: 'Address: __________________________', phone: '' };
-        }
-        const obj = safeObj(w);
-        return {
-          name: safeStr(obj.name || obj.fullName, `Witness ${idx + 1}: ____________________`),
-          address: safeStr(obj.address, 'Address: __________________________'),
-          phone: safeStr(obj.phone)
-        };
-      });
+    if (isAffidavitDoc) {
+      return [
+        { id: 'aff-1', title: 'Identity & Competency', body: `That I am a citizen of India and competent to swear and execute this Affidavit on oath.` },
+        { id: 'aff-2', title: 'Truth & Bona Fides', body: `That the statements and particulars set forth hereinabove are true, correct, and made in good faith for lawful record and statutory compliance.` },
+        { id: 'aff-3', title: 'Non-Concealment', body: `That nothing material has been concealed or misrepresented herein, and this Affidavit is executed voluntarily without any coercion or undue influence.` }
+      ];
     }
-    if (typeof legalData.witnesses === 'string' && legalData.witnesses.trim()) {
-      return legalData.witnesses
-        .split(/[\n,;]+/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .map((name) => ({ name, address: 'Address: __________________________', phone: '' }));
-    }
-    return [
-      { name: 'Witness 1: ____________________', address: 'Address: __________________________', phone: '' },
-      { name: 'Witness 2: ____________________', address: 'Address: __________________________', phone: '' }
-    ];
-  }, [legalData.witnesses]);
 
-  const inspection = useMemo(() => extractCompleteOrderInspection(order), [order]);
+    return [
+      { id: 'c1', title: 'Terms & Undertakings', body: 'All conditions, representations, and covenants enumerated herein shall remain binding and enforceable under applicable Indian law.' },
+      { id: 'c2', title: 'Statutory Compliance', body: 'All applicable central, state, and local statutory requirements shall be duly complied with.' },
+      { id: 'c3', title: 'Dispute Jurisdiction', body: `Any disputes arising out of this instrument shall be subject to the exclusive jurisdiction of the competent civil courts at ${safeStr(legalData.executionPlace || legalData.state, 'New Delhi')}.` }
+    ];
+  }, [legalData.clauses, legalData.executionPlace, legalData.state, nestedCtx.block4Entries, confirmedDeclarationTexts, formatTemplateMeta, templateMeta, isAffidavitDoc]);
 
   const rawFormData = useMemo(() => {
     const fd = safeObj(raw.formData);
@@ -407,28 +481,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     return safeObj(raw.answers);
   }, [raw]);
 
-  const pickVal = (...candidates: any[]): string => {
-    for (const c of candidates) {
-      const s = safeStr(c).trim();
-      if (s !== '' && s !== 'Not Provided' && s !== 'undefined' && s !== 'null') return s;
-    }
-    return '';
-  };
-
-  const p1Email = pickVal(party1.email, order?.clientEmail, raw.clientEmail, raw.email, raw.landlordEmail, rawFormData.email, rawFormData.clientEmail);
-  const p1EntityType = pickVal(party1Raw.entityType, raw.landlordEntityType, raw.firstPartyEntityType, rawFormData.entityType);
-  const p1Aadhaar = pickVal(party1Raw.aadhaar, party1Raw.aadhaarNumber, party1Raw.aadhaarLast4, raw.landlordAadhaar, rawFormData.aadhaar);
-  const p1Pincode = pickVal(party1Raw.pincode, raw.landlordPincode, rawFormData.pincode);
-  const p1SignedByPoa = Boolean(party1Raw.signedByPoa ?? raw.signedByPoa ?? rawFormData.signedByPoa);
-  const p1PoaHolder = pickVal(party1Raw.poaHolderName, raw.poaHolderName, raw.poaDetails, rawFormData.poaHolderName);
-  const p1OwnershipProof = pickVal(party1Raw.propertyOwnershipProofType, raw.propertyOwnershipProofType, raw.proofOfPropertyOwnerType, raw.ownershipProofType, rawFormData.propertyOwnershipProofType);
-
   const p2Raw = safeObj(legalData.party2);
-  const p2Email = pickVal(party2?.email, raw.tenantEmail, rawFormData.tenantEmail);
-  const p2EntityType = pickVal(p2Raw.entityType, raw.lesseeEntityType, raw.secondPartyEntityType);
-  const p2Aadhaar = pickVal(p2Raw.aadhaar, p2Raw.aadhaarNumber, p2Raw.aadhaarLast4, raw.tenantAadhaar);
-  const p2Pincode = pickVal(p2Raw.pincode, raw.tenantPincode);
-
   const rawOccupants = p2Raw.occupantDetails ?? raw.occupantDetails ?? raw.familyMemberDetails ?? raw.occupants ?? rawFormData.occupantDetails;
   const formattedOccupants = useMemo(() => {
     if (!rawOccupants) return '';
@@ -452,19 +505,18 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     return safeStr(rawOccupants);
   }, [rawOccupants]);
 
-  const propRaw = safeObj(legalData.propertyDetails);
-  const leaseCommencementDate = pickVal(propRaw.leaseCommencementDate, raw.leaseCommencementDate, raw.commencementDate, raw.startDate, rawFormData.leaseCommencementDate);
-  const leaseEndDate = pickVal(propRaw.leaseEndDate, raw.leaseEndDate, raw.expiryDate, raw.endDate, rawFormData.leaseEndDate);
-  const leaseTenure = pickVal(propRaw.leaseTenure, prop?.agreementDurationMonths ? `${prop.agreementDurationMonths} Months` : '', raw.leaseTenure, raw.leaseDuration);
-  const maintenanceCharges = pickVal(propRaw.maintenanceCharges, raw.maintenanceCharges, raw.monthlyMaintenance, rawFormData.maintenanceCharges);
-  const purposeOfTenancy = pickVal(raw.purposeOfTenancy, raw.specificPurpose, raw.tenancyPurpose, raw.purpose, rawFormData.purposeOfTenancy);
-  const documentCategory = pickVal(raw.documentCategory, raw.rentCategory, raw.leaseCategory, rawFormData.documentCategory, prop?.premisesType);
-  const stampPaperMode = pickVal(raw.stampPaperMode, raw.stampProcurementMode, raw.procurementMode, rawFormData.stampPaperMode);
-  const stampDutyPaidBy = pickVal(order?.stampDutyPaidBy, raw.stampDutyPaidBy, stampData?.stampDutyPaidBy, rawFormData.stampDutyPaidBy);
+  const leaseCommencementDate = pickVal(rawProp.leaseCommencementDate, raw.leaseCommencementDate, raw.commencementDate, raw.startDate, rawFormData.leaseCommencementDate);
+  const leaseEndDate = pickVal(rawProp.leaseEndDate, raw.leaseEndDate, raw.expiryDate, raw.endDate, rawFormData.leaseEndDate);
+  const leaseTenure = pickVal(rawProp.leaseTenure, prop?.agreementDurationMonths ? `${prop.agreementDurationMonths} Months` : '', raw.leaseTenure, raw.leaseDuration);
+  const maintenanceCharges = pickVal(rawProp.maintenanceCharges, raw.maintenanceCharges, raw.monthlyMaintenance, rawFormData.maintenanceCharges);
+  const purposeOfTenancy = pickVal(raw.purposeOfTenancy, raw.specificPurpose, raw.tenancyPurpose, rawFormData.purposeOfTenancy);
+  const documentCategory = pickVal(nestedCtx.documentCategory, raw.documentCategory, raw.rentCategory, raw.leaseCategory, rawFormData.documentCategory, prop?.premisesType);
+  const stampPaperMode = pickVal(nestedCtx.stampPaperMode, raw.stampPaperMode, raw.stampProcurementMode, raw.procurementMode, rawFormData.stampPaperMode);
+  const stampDutyPaidBy = pickVal(nestedCtx.stampDutyPaidBy, order?.stampDutyPaidBy, raw.stampDutyPaidBy, stampData?.stampDutyPaidBy, rawFormData.stampDutyPaidBy);
 
   const safeFormName = safeStr(order?.formName, 'Legal Document');
   const safeOrderId = safeStr(order?.id, 'CTC-ORDER');
-  const safeStampDutyVal = Number(order?.stampDutyValue ?? legalData.stampDutyAmount ?? 0) || 0;
+  const safeStampDutyVal = Number(nestedCtx.stampDutyValue ?? order?.stampDutyValue ?? legalData.stampDutyAmount ?? 0) || 0;
 
   // Responsive scale so 794px A4 sheets fit gracefully on any screen without horizontal scrolling
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -490,13 +542,17 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     };
   }, [hasUploadedStamp, showEStampOverlay, safeOrderId]);
 
-  // Build granular atomic blocks so ANY document (short or 10+ pages) flows seamlessly across A4 sheets
+  // Build pure Indian legal document blocks (NO raw data boxes, NO checkbox grids, NO unsubmitted placeholders)
   const blocks = useMemo(() => {
     const list: Array<{ id: string; estHeight: number; node: React.ReactNode }> = [];
+    const execDate = safeStr(legalData.executionDate, new Date().toISOString().split('T')[0]);
+    const execPlace = safeStr(legalData.executionPlace || legalData.state, 'New Delhi');
+    const stateName = safeStr(legalData.state, 'Delhi');
 
+    // 1. Formal Legal Title & Statutory Subline
     list.push({
       id: 'title',
-      estHeight: 74,
+      estHeight: 68,
       node: (
         <div className="text-center pb-3">
           <div className="inline-block border-y-2 border-slate-900 py-1 px-6">
@@ -505,111 +561,125 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
             </h2>
           </div>
           <div className="text-[11px] text-slate-600 uppercase tracking-widest mt-1.5">
-            {documentCategory ? `${documentCategory} • ` : ''}
             {legalData.statutoryArticle ? `${legalData.statutoryArticle} • ` : ''}
-            Executed at {safeStr(legalData.executionPlace || legalData.state, 'New Delhi')}, {safeStr(legalData.state, 'Delhi')} on {safeStr(legalData.executionDate, new Date().toISOString().split('T')[0])}
+            {stateName}
+            {safeStampDutyVal > 0 ? ` • Stamp Duty: ₹${safeStampDutyVal}/-` : ''}
+            {stampDutyPaidBy ? ` (Paid by ${stampDutyPaidBy})` : ''}
           </div>
-          {(stampPaperMode || stampDutyPaidBy || purposeOfTenancy) && (
-            <div className="text-[10.5px] text-slate-700 mt-1">
-              {purposeOfTenancy ? <>Purpose: <strong>{purposeOfTenancy}</strong></> : null}
-              {purposeOfTenancy && (stampPaperMode || stampDutyPaidBy) ? ' • ' : ''}
-              {stampPaperMode ? <>Stamp Mode: <strong>{stampPaperMode}</strong></> : null}
-              {stampPaperMode && stampDutyPaidBy ? ' • ' : ''}
-              {stampDutyPaidBy ? <>Stamp Duty Paid By: <strong>{stampDutyPaidBy}</strong></> : null}
-            </div>
-          )}
         </div>
       )
     });
 
-    list.push({
-      id: 'preamble',
-      estHeight: 62,
-      node: (
-        <p className="text-justify pb-3">
-          <strong>THIS {(safeStr(legalData.documentTitle || safeFormName)).toUpperCase().includes('AFFIDAVIT') ? 'AFFIDAVIT' : 'DEED / AGREEMENT'}</strong> is made and entered into at <strong>{safeStr(legalData.executionPlace || legalData.state, 'New Delhi')}</strong> ({safeStr(legalData.state, 'Delhi')}) on this <strong>{safeStr(legalData.executionDate, new Date().toISOString().split('T')[0])}</strong> (Stamp Duty: <strong>₹{safeStampDutyVal}/-</strong>{stampDutyPaidBy ? `, borne by ${stampDutyPaidBy}` : ''}), by and between:
-        </p>
-      )
-    });
+    // 2. Preamble / Opening & Parties (Adapts cleanly between Unilateral Affidavit/NOC and Bilateral Agreement)
+    if (isUnilateralDoc) {
+      const openingSentence = legalData.preambleText
+        ? safeStr(legalData.preambleText)
+        : isAffidavitDoc
+        ? `I, ${party1.fullName}${party1.entityType ? ` (${party1.entityType})` : ''}${party1.relativeName ? `, ${party1.relationshipType} ${party1.relativeName}` : ''}${party1.age ? `, aged ${party1.age}` : ''}${party1.pan ? `, holding PAN ${party1.pan}` : ''}${party1.aadhaar ? `, Aadhaar No. ${party1.aadhaar.length <= 4 ? `XXXX-XXXX-${party1.aadhaar}` : party1.aadhaar}` : ''}${party1.address ? `, residing at ${party1.address}${party1.pincode && !party1.address.includes(party1.pincode) ? ` - ${party1.pincode}` : ''}` : ''}${party1.phone ? ` (Mob: ${party1.phone})` : ''}${party1.email ? ` (Email: ${party1.email})` : ''}, do hereby solemnly affirm and declare on oath at ${execPlace}, ${stateName} on this ${execDate} as under:`
+        : `TO WHOMSOEVER IT MAY CONCERN — I, ${party1.fullName}${party1.entityType ? ` (${party1.entityType})` : ''}${party1.relativeName ? `, ${party1.relationshipType} ${party1.relativeName}` : ''}${party1.age ? `, aged ${party1.age}` : ''}${party1.pan ? `, PAN: ${party1.pan}` : ''}${party1.address ? `, residing at ${party1.address}${party1.pincode && !party1.address.includes(party1.pincode) ? ` - ${party1.pincode}` : ''}` : ''}${party1.phone ? `, Mobile: ${party1.phone}` : ''}${party1.email ? `, Email: ${party1.email}` : ''}, do hereby state, certify, and declare at ${execPlace}, ${stateName} on this ${execDate} as follows:`;
 
-    list.push({
-      id: 'party1',
-      estHeight: 88,
-      node: (
-        <div className="pl-3.5 border-l-2 border-slate-500 py-0.5 mb-2.5 text-justify">
-          <p>
-            <strong>{party1.fullName}</strong>
-            {p1EntityType && <> ({p1EntityType})</>}
-            {party1.relativeName && (
-              <>, {party1.relationshipType} {party1.relativeName}</>
-            )}
-            {party1.age && <>, aged about {party1.age} years</>}
-            {party1.pan && <>, bearing PAN: <strong>{party1.pan}</strong></>}
-            {p1Aadhaar && <>, Aadhaar No.: <strong>{p1Aadhaar.length <= 4 ? `XXXX-XXXX-${p1Aadhaar}` : p1Aadhaar}</strong></>}
-            {party1.phone && <>, Mobile: <strong>{party1.phone}</strong></>}
-            {p1Email && <>, Email ID: <strong>{p1Email}</strong></>}
-            {party1.address ? <>, permanently residing at <em>{party1.address}{p1Pincode && !party1.address.includes(p1Pincode) ? ` — PIN: ${p1Pincode}` : ''}</em></> : null}
-            {(p1SignedByPoa || p1PoaHolder) && (
-              <>, acting through Power of Attorney (POA) Holder: <strong>{p1PoaHolder || 'Authorized POA Holder'}</strong></>
-            )}
-            {p1OwnershipProof && (
-              <>, Property Ownership Proof: <strong>{p1OwnershipProof}</strong></>
-            )}{' '}
-            (hereinafter referred to as the <strong>&quot;FIRST PARTY&quot;</strong>, which expression shall unless repugnant to the context include their legal heirs, executors, administrators, and assigns);
-          </p>
-        </div>
-      )
-    });
-
-    if (party2) {
       list.push({
-        id: 'party2',
-        estHeight: 96,
+        id: 'unilateral_preamble',
+        estHeight: Math.max(66, Math.ceil(openingSentence.length / 82) * 19 + 20),
         node: (
-          <div className="space-y-1.5 mb-3">
-            <div className="text-center font-bold tracking-wider text-xs uppercase text-slate-600">
-              — AND —
-            </div>
-            <div className="pl-3.5 border-l-2 border-slate-500 py-0.5 text-justify">
-              <p>
-                <strong>{party2.fullName}</strong>
-                {p2EntityType && <> ({p2EntityType})</>}
-                {party2.relativeName && (
-                  <>, {party2.relationshipType} {party2.relativeName}</>
-                )}
-                {party2.age && <>, aged about {party2.age} years</>}
-                {party2.pan && <>, bearing PAN: <strong>{party2.pan}</strong></>}
-                {p2Aadhaar && <>, Aadhaar No.: <strong>{p2Aadhaar.length <= 4 ? `XXXX-XXXX-${p2Aadhaar}` : p2Aadhaar}</strong></>}
-                {party2.phone && <>, Mobile: <strong>{party2.phone}</strong></>}
-                {p2Email && <>, Email ID: <strong>{p2Email}</strong></>}
-                {party2.address ? <>, permanently residing at <em>{party2.address}{p2Pincode && !party2.address.includes(p2Pincode) ? ` — PIN: ${p2Pincode}` : ''}</em></> : null}
-                {formattedOccupants ? <>, Permitted Occupants / Family Members: <strong>{formattedOccupants}</strong></> : null}{' '}
-                (hereinafter referred to as the <strong>&quot;SECOND PARTY&quot;</strong>, which expression shall include their permitted successors and assigns).
-              </p>
-            </div>
+          <p className="text-justify pb-3 leading-relaxed">
+            {openingSentence}
+          </p>
+        )
+      });
+    } else {
+      list.push({
+        id: 'preamble',
+        estHeight: 60,
+        node: (
+          <p className="text-justify pb-3">
+            {legalData.preambleText ? (
+              safeStr(legalData.preambleText)
+            ) : (
+              <>
+                <strong>THIS {safeStr(legalData.documentTitle || safeFormName).toUpperCase()}</strong> is made and executed at <strong>{execPlace}</strong> ({stateName}) on this <strong>{execDate}</strong>
+                {safeStampDutyVal > 0 ? <> (Stamp Duty: <strong>₹{safeStampDutyVal}/-</strong>{stampDutyPaidBy ? `, paid by ${stampDutyPaidBy}` : ''}{stampPaperMode ? `, ${stampPaperMode}` : ''})</> : null}
+                {party2 ? ', by and between:' : ':'}
+              </>
+            )}
+          </p>
+        )
+      });
+
+      list.push({
+        id: 'party1',
+        estHeight: 84,
+        node: (
+          <div className="pl-3.5 border-l-2 border-slate-500 py-0.5 mb-2.5 text-justify">
+            <p>
+              <strong>{party1.fullName}</strong>
+              {party1.entityType && <> ({party1.entityType})</>}
+              {party1.relativeName && <>, {party1.relationshipType} {party1.relativeName}</>}
+              {party1.age && <>, aged {party1.age}</>}
+              {party1.pan && <>, bearing PAN: <strong>{party1.pan}</strong></>}
+              {party1.aadhaar && <>, Aadhaar No.: <strong>{party1.aadhaar.length <= 4 ? `XXXX-XXXX-${party1.aadhaar}` : party1.aadhaar}</strong></>}
+              {party1.phone && <>, Mobile: <strong>{party1.phone}</strong></>}
+              {party1.email && <>, Email: <strong>{party1.email}</strong></>}
+              {party1.address ? <>, residing at <em>{party1.address}{party1.pincode && !party1.address.includes(party1.pincode) ? ` — PIN: ${party1.pincode}` : ''}</em></> : null}
+              {(party1.signedByPoa || party1.poaHolderName) && (
+                <>, acting through Power of Attorney (POA) Holder: <strong>{party1.poaHolderName || 'Authorized POA Holder'}</strong></>
+              )}
+              {party1.propertyOwnershipProofType && (
+                <>, Ownership Proof: <strong>{party1.propertyOwnershipProofType}</strong></>
+              )}{' '}
+              (hereinafter referred to as the <strong>&quot;FIRST PARTY&quot;</strong>, which expression shall unless repugnant to the context include their legal heirs, executors, administrators, and assigns){party2 ? ';' : '.'}
+            </p>
           </div>
         )
       });
+
+      if (party2) {
+        list.push({
+          id: 'party2',
+          estHeight: 92,
+          node: (
+            <div className="space-y-1.5 mb-3">
+              <div className="text-center font-bold tracking-wider text-xs uppercase text-slate-600">
+                — AND —
+              </div>
+              <div className="pl-3.5 border-l-2 border-slate-500 py-0.5 text-justify">
+                <p>
+                  <strong>{party2.fullName}</strong>
+                  {party2.entityType && <> ({party2.entityType})</>}
+                  {party2.relativeName && <>, {party2.relationshipType} {party2.relativeName}</>}
+                  {party2.age && <>, aged {party2.age}</>}
+                  {party2.pan && <>, bearing PAN: <strong>{party2.pan}</strong></>}
+                  {party2.aadhaar && <>, Aadhaar No.: <strong>{party2.aadhaar.length <= 4 ? `XXXX-XXXX-${party2.aadhaar}` : party2.aadhaar}</strong></>}
+                  {party2.phone && <>, Mobile: <strong>{party2.phone}</strong></>}
+                  {party2.email && <>, Email: <strong>{party2.email}</strong></>}
+                  {party2.address ? <>, residing at <em>{party2.address}{party2.pincode && !party2.address.includes(party2.pincode) ? ` — PIN: ${party2.pincode}` : ''}</em></> : null}
+                  {formattedOccupants ? <>, Permitted Occupants: <strong>{formattedOccupants}</strong></> : null}{' '}
+                  (hereinafter referred to as the <strong>&quot;SECOND PARTY&quot;</strong>, which expression shall include their permitted successors and assigns).
+                </p>
+              </div>
+            </div>
+          )
+        });
+      }
     }
 
-    // Recitals (split individually so Page 1 breaks smoothly at exact Bottom Limit)
-    list.push({
-      id: 'recitals_header',
-      estHeight: 26,
-      node: (
-        <h4 className="font-bold text-xs uppercase tracking-wider text-slate-800 pb-1">
-          WHEREAS:
-        </h4>
-      )
-    });
-
+    // 3. Recitals (when applicable)
     if (prop) {
+      list.push({
+        id: 'recitals_header',
+        estHeight: 24,
+        node: (
+          <h4 className="font-bold text-xs uppercase tracking-wider text-slate-800 pb-1">
+            WHEREAS:
+          </h4>
+        )
+      });
       list.push({
         id: 'recital_a',
         estHeight: 42,
         node: (
           <p className="text-justify pb-1">
-            A. The First Party is the lawful owner{p1OwnershipProof ? ` (evidenced by ${p1OwnershipProof})` : ''} and in physical possession of the immovable property situated at <strong>{prop.fullAddress || 'the scheduled premises'}</strong> ({prop.premisesType || documentCategory || 'Premises'}).
+            A. The First Party is the lawful owner{party1.propertyOwnershipProofType ? ` (evidenced by ${party1.propertyOwnershipProofType})` : ''} and in possession of the premises situated at <strong>{prop.fullAddress || 'the scheduled premises'}</strong>{prop.premisesType || documentCategory ? ` (${prop.premisesType || documentCategory})` : ''}.
           </p>
         )
       });
@@ -617,192 +687,104 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         id: 'recital_b',
         estHeight: 42,
         node: (
-          <p className="text-justify pb-1">
-            B. The Second Party has approached the First Party with a request to take the said premises on lease/tenancy{purposeOfTenancy ? ` specifically for ${purposeOfTenancy}` : ' for bona fide purposes'}{leaseCommencementDate ? `, commencing from ${leaseCommencementDate}` : ''}{leaseEndDate ? ` until ${leaseEndDate}` : ''}.
-          </p>
-        )
-      });
-      list.push({
-        id: 'recital_c',
-        estHeight: 36,
-        node: (
           <p className="text-justify pb-2.5">
-            C. Both parties have mutually agreed upon the monthly rent, security deposit, maintenance, utilities, tenure, and covenants as recorded hereinafter.
+            B. The Second Party has agreed to take the said premises on lease/tenancy{purposeOfTenancy ? ` for ${purposeOfTenancy}` : ''}{leaseCommencementDate ? `, commencing from ${leaseCommencementDate}` : ''}{leaseEndDate ? ` until ${leaseEndDate}` : ''}, on the rent, deposit, and covenants recorded hereinafter.
           </p>
         )
       });
-    } else if (affidavit) {
-      list.push({
-        id: 'recital_affidavit_intro',
-        estHeight: 50,
-        node: (
-          <p className="text-justify pb-1.5">
-            {affidavit.deponentName ? <>Deponent: <strong>{affidavit.deponentName}</strong>. </> : null}
-            That the deponent makes this sworn affirmation for the specific reason: <strong>{affidavit.reasonForAffidavit}</strong>.
-            {affidavit.oldName || affidavit.newName ? <> Former Name: <strong>{affidavit.oldName || '—'}</strong>; New / Corrected Name: <strong>{affidavit.newName || '—'}</strong>.</> : null}
-            {affidavit.gapDuration ? <> Gap Duration: <strong>{affidavit.gapDuration}</strong>.</> : null}
-            {affidavit.educationalInstitution ? <> Educational Institution: <strong>{affidavit.educationalInstitution}</strong>.</> : null}
-          </p>
-        )
-      });
-      affidavit.declarationStatements.forEach((stmt: string, idx: number) => {
+    } else if (legalData.recital && safeStr(legalData.recital).trim()) {
+      if (!isUnilateralDoc) {
         list.push({
-          id: `affidavit_stmt_${idx}`,
-          estHeight: 38,
+          id: 'recitals_header',
+          estHeight: 24,
           node: (
-            <p className="text-justify pb-1.5">
-              <strong>({idx + 1})</strong> {stmt}
-            </p>
+            <h4 className="font-bold text-xs uppercase tracking-wider text-slate-800 pb-1">
+              WHEREAS:
+            </h4>
           )
         });
-      });
-    } else if (legalData.recital) {
+      }
       list.push({
         id: 'recital_ai',
-        estHeight: Math.max(48, Math.ceil(safeStr(legalData.recital).length / 85) * 18 + 20),
+        estHeight: Math.max(46, Math.ceil(safeStr(legalData.recital).length / 85) * 18 + 18),
         node: (
           <p className="text-justify pb-2.5 whitespace-pre-line">
             {safeStr(legalData.recital)}
           </p>
         )
       });
-    } else {
+    } else if (affidavit) {
       list.push({
-        id: 'recital_generic',
-        estHeight: 40,
+        id: 'recital_affidavit_intro',
+        estHeight: 46,
         node: (
-          <p className="text-justify pb-2.5">
-            The parties hereto are desirous of recording their mutual covenants, warranties, and obligations in writing under these presents.
+          <p className="text-justify pb-2">
+            {affidavit.reasonForAffidavit ? <>This Affidavit is solemnly affirmed for: <strong>{affidavit.reasonForAffidavit}</strong>. </> : null}
+            {affidavit.oldName || affidavit.newName ? <>Former Name: <strong>{affidavit.oldName}</strong>; Adopted / New Name: <strong>{affidavit.newName}</strong>. </> : null}
+            {affidavit.gapDuration ? <>Gap Period: <strong>{affidavit.gapDuration}</strong>. </> : null}
+            {affidavit.educationalInstitution ? <>Institution: <strong>{affidavit.educationalInstitution}</strong>.</> : null}
           </p>
         )
       });
     }
 
-    if (Array.isArray(legalData.keyParticulars) && legalData.keyParticulars.length > 0 && !prop) {
-      const kpChunks = chunkArray(legalData.keyParticulars.filter((k: any) => k?.label && k?.value), 4);
-      kpChunks.forEach((kpRow, idx) => {
-        list.push({
-          id: `ai_particulars_row_${idx}`,
-          estHeight: 54,
-          node: (
-            <div className="mb-2 bg-slate-50/90 p-2 rounded border border-slate-200 text-xs">
-              <div className="grid grid-cols-2 gap-2">
-                {kpRow.map((m: any, mIdx: number) => (
-                  <div key={mIdx}>
-                    <span className="text-slate-500 block">{safeStr(m.label)}:</span>
-                    <strong className="text-slate-900 break-words">{safeStr(m.value)}</strong>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )
-        });
-      });
-    }
-
-    const rawSections = safeObj(raw.documentSections || legalData.documentSections);
-    const rawMainDoc = safeObj(rawSections['Main Document'] || rawSections.mainDocument || rawSections.main_document);
-    const structuredBlocks = safeArr(legalData.structuredBlocks || raw.structuredBlocks || rawMainDoc.structuredBlocks);
-
-    if (structuredBlocks.length > 0) {
-      structuredBlocks.forEach((blk: any, bIdx: number) => {
-        if (!blk || typeof blk !== 'object') return;
-        const blkTitle = safeStr(blk.title || blk.heading || blk.name || blk.sectionTitle, `Document Section ${bIdx + 1}`);
-        const blkBody = safeStr(blk.body || blk.content || blk.text || blk.description);
-        const blkFields = blk.fields && typeof blk.fields === 'object' && !Array.isArray(blk.fields)
-          ? Object.entries(blk.fields).filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== '')
-          : [];
-        const blkItems = safeArr(blk.items || blk.points || blk.clauses || blk.entries);
-        if (!blkBody && blkFields.length === 0 && blkItems.length === 0) return;
-
-        list.push({
-          id: `structured_block_${bIdx}`,
-          estHeight: Math.max(58, 36 + (blkBody ? Math.ceil(blkBody.length / 80) * 18 : 0) + blkFields.length * 16 + blkItems.length * 20),
-          node: (
-            <div className="mb-2.5 bg-slate-50/80 p-2.5 rounded border border-slate-200 text-xs">
-              <div className="font-bold uppercase tracking-wider text-slate-900 border-b border-slate-200 pb-1 mb-1.5">
-                {blkTitle}
-              </div>
-              {blkBody && (
-                <p className="text-slate-800 text-justify whitespace-pre-line mb-1.5">{blkBody}</p>
-              )}
-              {blkFields.length > 0 && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1">
-                  {blkFields.map(([fk, fv]) => (
-                    <div key={fk} className="border-b border-dotted border-slate-200 pb-0.5">
-                      <span className="text-slate-500">{fk.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ')}: </span>
-                      <strong className="text-slate-900 break-words">{safeStr(fv)}</strong>
-                    </div>
-                  ))}
-                </div>
-              )}
-              {blkItems.length > 0 && (
-                <ul className="list-disc pl-4 space-y-0.5 text-slate-800 mt-1">
-                  {blkItems.map((it: any, itIdx: number) => (
-                    <li key={itIdx} className="break-words">{safeStr(it)}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )
-        });
-      });
-    }
+    // 4. Operative Heading
+    const defaultOperativeHeading = isAffidavitDoc
+      ? 'I, THE ABOVE-NAMED DEPONENT, DO HEREBY SOLEMNLY AFFIRM AND STATE ON OATH AS FOLLOWS:'
+      : isUnilateralDoc
+      ? 'NOW THIS DECLARATION / INSTRUMENT RECORDS AS UNDER:'
+      : 'NOW THEREFORE THIS AGREEMENT WITNESSETH AND IT IS HEREBY MUTUALLY AGREED AS UNDER:';
 
     list.push({
       id: 'witnesseth_header',
       estHeight: 34,
       node: (
         <h4 className="font-bold text-xs uppercase tracking-wider text-slate-900 mb-2 border-b border-slate-300 pb-1">
-          {safeStr(legalData.operativeHeading, 'NOW THEREFORE THIS AGREEMENT WITNESSETH AND IT IS HEREBY MUTUALLY AGREED AS UNDER:')}
+          {safeStr(legalData.operativeHeading, defaultOperativeHeading)}
         </h4>
       )
     });
 
+    // Clean Lease Particulars ONLY when genuine property terms exist
     if (prop) {
-      const propMetrics: Array<{ label: string; value: string }> = [
-        { label: 'Monthly Rent:', value: `₹ ${prop.monthlyRentOrConsideration || '—'}/-` },
-        { label: 'Security Deposit:', value: `₹ ${prop.securityDeposit || '—'}/-` },
-        { label: 'Duration:', value: leaseTenure || `${prop.agreementDurationMonths || '11'} Months` },
-        { label: 'Notice Period:', value: `${prop.noticePeriodDays || '30'} Days` }
-      ];
-      if (leaseCommencementDate) propMetrics.push({ label: 'Start Date:', value: leaseCommencementDate });
-      if (leaseEndDate) propMetrics.push({ label: 'End Date:', value: leaseEndDate });
-      if (maintenanceCharges) propMetrics.push({ label: 'Maintenance:', value: maintenanceCharges });
-      if (prop.lockInPeriodMonths) propMetrics.push({ label: 'Lock-In Period:', value: `${prop.lockInPeriodMonths} Months` });
-      if (prop.utilityChargesBorneBy) propMetrics.push({ label: 'Utilities Borne By:', value: prop.utilityChargesBorneBy });
+      const propLines: string[] = [];
+      if (prop.monthlyRentOrConsideration) propLines.push(`Monthly Rent: ₹${prop.monthlyRentOrConsideration}/-`);
+      if (prop.securityDeposit) propLines.push(`Security Deposit: ₹${prop.securityDeposit}/-`);
+      if (leaseTenure) propLines.push(`Tenure: ${leaseTenure}`);
+      if (leaseCommencementDate) propLines.push(`Commencement: ${leaseCommencementDate}`);
+      if (leaseEndDate) propLines.push(`Expiry: ${leaseEndDate}`);
+      if (maintenanceCharges) propLines.push(`Maintenance: ${maintenanceCharges}`);
+      if (prop.lockInPeriodMonths) propLines.push(`Lock-In: ${prop.lockInPeriodMonths} Months`);
+      if (prop.noticePeriodDays) propLines.push(`Notice Period: ${prop.noticePeriodDays} Days`);
+      if (prop.utilityChargesBorneBy) propLines.push(`Utilities Borne By: ${prop.utilityChargesBorneBy}`);
 
-      const propRows = chunkArray(propMetrics, 4);
-      propRows.forEach((rowItems, rIdx) => {
+      if (propLines.length > 0) {
         list.push({
-          id: `prop_terms_row_${rIdx}`,
-          estHeight: 54,
+          id: 'prop_summary_prose',
+          estHeight: 48,
           node: (
-            <div className="mb-2 bg-slate-50/90 p-2 rounded border border-slate-200 text-xs">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono">
-                {rowItems.map((m, mIdx) => (
-                  <div key={mIdx}>
-                    <span className="text-slate-500 block">{m.label}</span>
-                    <strong className="text-slate-900 break-words">{m.value}</strong>
-                  </div>
-                ))}
-              </div>
-            </div>
+            <p className="text-justify pb-2.5 text-[13px]">
+              <strong>Principal Lease Terms:</strong> {propLines.join(' • ')}.
+            </p>
           )
         });
-      });
+      }
     }
 
-    // Clauses (long clauses split cleanly into readable paragraph blocks)
+    // 5. Formal Numbered Clauses / Affirmations (No raw boxes, no checkbox dumps)
     clauses.forEach((clause, index) => {
       const segments = splitLongClauseText(clause.body || '');
       segments.forEach((seg, segIdx) => {
         list.push({
           id: `clause-${clause.id || index}-seg-${segIdx}`,
-          estHeight: Math.max(40, Math.ceil(seg.length / 85) * 20 + 16),
+          estHeight: Math.max(38, Math.ceil(seg.length / 85) * 20 + 16),
           node: (
             <div className="pb-2.5 text-justify">
-              {segIdx === 0 && <span className="font-bold">{index + 1}. {clause.title}: </span>}
+              {segIdx === 0 && (
+                <span className="font-bold">
+                  {index + 1}. {clause.title ? `${clause.title}: ` : ''}
+                </span>
+              )}
               <span>{seg}</span>
             </div>
           )
@@ -810,264 +792,119 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       });
     });
 
-    // Embed Selected / Ticked Checkboxes in granular 2-row chunks (4 items per block) so unlimited lists paginate cleanly
-    if (inspection.checkboxes.length > 0) {
+    // 6. Verification Block (For Affidavits / Verified Declarations)
+    const verClauseText = pickVal(
+      legalData.verificationClause,
+      isAffidavitDoc
+        ? `VERIFICATION: Verified at ${nestedCtx.verificationPlace || execPlace}, ${stateName} on this ${nestedCtx.verificationDate || execDate} that the contents of paragraphs 1 to ${clauses.length} of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom.`
+        : ''
+    );
+    if (verClauseText) {
       list.push({
-        id: 'checkboxes_header',
-        estHeight: 30,
+        id: 'verification_clause',
+        estHeight: Math.max(50, Math.ceil(verClauseText.length / 85) * 19 + 18),
         node: (
-          <h4 className="font-bold text-xs uppercase tracking-wider text-slate-900 mb-1.5 border-b border-slate-300 pb-0.5 pt-1">
-            Confirmed Declarations, Amenities &amp; Submitted Options:
-          </h4>
+          <div className="pt-2 pb-2.5 text-justify">
+            <p>{verClauseText}</p>
+          </div>
         )
       });
-
-      const cbChunks = chunkArray(inspection.checkboxes, 4);
-      cbChunks.forEach((chunk, chunkIdx) => {
-        list.push({
-          id: `checkbox_chunk_${chunkIdx}`,
-          estHeight: 56,
-          node: (
-            <div className="mb-1.5 grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] bg-slate-50/80 p-2 rounded border border-slate-200">
-              {chunk.map((cb, idx) => (
-                <div key={`${cb.key}-${chunkIdx}-${idx}`} className="flex items-start gap-1.5">
-                  <span className="font-mono font-bold text-slate-900">{cb.checked ? '[✓]' : '[ ]'}</span>
-                  <span className={cb.checked ? 'text-slate-900 font-semibold' : 'text-slate-500'}>
-                    {safeStr(cb.label)} <span className="text-[10px]">({cb.checked ? 'Confirmed' : 'Not Selected'})</span>
-                  </span>
-                </div>
-              ))}
-            </div>
-          )
-        });
-      });
     }
 
-    // Embed ALL Additional / Custom & Remaining Unique Submitted Form Particulars (Zero Duplicates, granular 2-item row chunks!)
-    const renderedCoreKeysNorm = new Set([
-      'documentcategory', 'rentcategory', 'leasecategory', 'agreementcategory', 'state', 'stateut',
-      'stateorut', 'unionterritory', 'jurisdictionstate', 'purposeoftenancy', 'specificpurpose',
-      'tenancypurpose', 'purpose', 'stamppapermode', 'stampprocurementmode', 'procurementmode',
-      'stamppapervalue', 'stampdutyvalue', 'stampdutyamount', 'stampvalue', 'stampdutypaidby',
-      'stamppaidby', 'costpaidby', 'executiondate', 'agreementdate', 'executionplace',
-      'placeofexecution', 'city', 'landlordentitytype', 'lessorentitytype', 'firstpartyentitytype',
-      'party1entitytype', 'party1fullname', 'landlordname', 'lessorname', 'firstpartyname',
-      'firstparty', 'clientname', 'applicantname', 'party1relativename', 'landlordfathername',
-      'lessorfathername', 'party1age', 'landlordage', 'party1address', 'landlordaddress',
-      'lessoraddress', 'party1phone', 'landlordphone', 'landlordmobile', 'clientphone',
-      'party1email', 'landlordemail', 'lessoremail', 'clientemail', 'party1aadhaar',
-      'landlordaadhaar', 'party1pan', 'landlordpan', 'party1pincode', 'landlordpincode',
-      'party1poa', 'signedbypoa', 'party1poaholdername', 'poaholdername', 'poadetails',
-      'propertyownershipprooftype', 'proofofpropertyownertype', 'ownershipprooftype',
-      'lesseeentitytype', 'tenantentitytype', 'secondpartyentitytype', 'party2entitytype',
-      'party2fullname', 'tenantname', 'lesseename', 'secondpartyname', 'secondparty',
-      'party2relativename', 'tenantfathername', 'party2age', 'tenantage', 'party2address',
-      'tenantaddress', 'lesseeaddress', 'party2phone', 'tenantphone', 'tenantmobile',
-      'party2email', 'tenantemail', 'lesseeemail', 'party2aadhaar', 'tenantaadhaar',
-      'party2pan', 'tenantpan', 'party2pincode', 'tenantpincode', 'occupantdetails',
-      'familymemberdetails', 'occupants', 'rentedpropertyaddress', 'propertyaddress',
-      'premisesaddress', 'premisestype', 'propertytype', 'leasetenure', 'leaseduration',
-      'agreementdurationmonths', 'durationmonths', 'tenure', 'leasecommencementdate',
-      'commencementdate', 'startdate', 'leaseenddate', 'expirydate', 'enddate',
-      'monthlyrent', 'monthlyrentorconsideration', 'rentamount', 'rent', 'securitydeposit',
-      'depositamount', 'deposit', 'maintenancecharges', 'monthlymaintenance', 'lockinperiodmonths',
-      'lockinperiod', 'noticeperioddays', 'noticeperiod', 'utilitychargesborneby',
-      'electricitywatercharges', 'deponentname', 'reasonforaffidavit', 'oldname', 'newname',
-      'gapduration', 'educationalinstitution', 'declarationstatements',
-      'id', 'orderid', 'docketid', 'referencecode', 'formname', 'formtype', 'documenttitle',
-      'documenttype', 'category', 'subcategory', 'status', 'source', 'createdat', 'updatedat',
-      'receivedat', 'hmacverified', 'isdecrypted', 'signatureverified',
-      'structuredblocks', 'documentsections', 'maindocument', 'proofofdocument'
-    ]);
+    // 7. Closing Statement (Strictly omits witnesses unless genuine witness details were submitted)
+    const defaultClosing = witnesses.length > 0
+      ? `IN WITNESS WHEREOF, ${party2 ? 'the parties hereto have' : 'the Executant has'} set ${party2 ? 'their' : 'their'} hand hereunto at ${execPlace} on this ${execDate} in the presence of the witnesses named below:`
+      : isAffidavitDoc
+      ? `Solemnly affirmed and signed by the Deponent at ${execPlace}, ${stateName} on this ${execDate}.`
+      : party2
+      ? `IN WITNESS WHEREOF, the First Party and the Second Party have executed and signed this instrument at ${execPlace}, ${stateName} on this ${execDate}.`
+      : `IN WITNESS WHEREOF, the Executant has signed and executed this instrument at ${execPlace}, ${stateName} on this ${execDate}.`;
 
-    const renderedValuesNorm = new Set<string>();
-    [
-      safeOrderId, order?.referenceCode, safeFormName, legalData.documentTitle,
-      legalData.state, legalData.executionDate, legalData.executionPlace,
-      safeStampDutyVal, legalData.stampDutyAmount, documentCategory,
-      purposeOfTenancy, stampPaperMode, stampDutyPaidBy,
-      party1.fullName, p1EntityType, party1.relativeName, party1.age, party1.pan,
-      p1Aadhaar, party1.phone, order?.clientPhone, p1Email, order?.clientEmail,
-      party1.address, p1Pincode, p1PoaHolder, p1OwnershipProof,
-      party2?.fullName, p2EntityType, party2?.relativeName, party2?.age, party2?.pan,
-      p2Aadhaar, party2?.phone, p2Email, party2?.address, p2Pincode, formattedOccupants,
-      prop?.fullAddress, prop?.premisesType, prop?.monthlyRentOrConsideration,
-      prop?.securityDeposit, prop?.agreementDurationMonths, leaseTenure,
-      leaseCommencementDate, leaseEndDate, maintenanceCharges,
-      prop?.lockInPeriodMonths, prop?.noticePeriodDays, prop?.utilityChargesBorneBy,
-      affidavit?.deponentName, affidavit?.reasonForAffidavit, affidavit?.oldName,
-      affidavit?.newName, affidavit?.gapDuration, affidavit?.educationalInstitution
-    ].forEach((val) => {
-      const nv = normalizeDedupValue(val);
-      if (nv && nv.length >= 2) renderedValuesNorm.add(nv);
-    });
-
-    const seenScheduleLabels = new Set<string>();
-    const seenScheduleValuePairs = new Set<string>();
-    const extraSubmittedEntries: Array<{ id: string; label: string; value: string }> = [];
-
-    for (const sec of inspection.sections) {
-      for (const f of sec.fields) {
-        if (f.isEmpty) continue;
-        const nk = normalizeDedupKey(f.key);
-        const labelStr = safeStr(f.label, f.key);
-        const nl = normalizeDedupKey(labelStr);
-        if (order?.category !== 'registration' && renderedCoreKeysNorm.has(nk)) continue;
-
-        const rawStr = safeStr(f.value);
-        if (!rawStr) continue;
-        if (rawStr.startsWith('data:') && rawStr.includes(';base64,')) continue;
-
-        const nv = normalizeDedupValue(rawStr);
-        if (!nv || nv === 'not provided' || nv === 'na' || nv === '—') continue;
-
-        if (order?.category !== 'registration' && renderedValuesNorm.has(nv)) continue;
-        if (seenScheduleLabels.has(nl) || seenScheduleValuePairs.has(`${nl}:${nv}`) || seenScheduleValuePairs.has(nv)) {
-          continue;
-        }
-        seenScheduleLabels.add(nl);
-        seenScheduleValuePairs.add(`${nl}:${nv}`);
-        seenScheduleValuePairs.add(nv);
-
-        extraSubmittedEntries.push({
-          id: `${sec.id}_${f.key}_${extraSubmittedEntries.length}`,
-          label: labelStr,
-          value: rawStr
-        });
-      }
-    }
-
-    if (extraSubmittedEntries.length > 0) {
-      list.push({
-        id: 'particulars_header',
-        estHeight: 30,
-        node: (
-          <h4 className="font-bold text-xs uppercase tracking-wider text-slate-900 mb-1.5 border-b border-slate-300 pb-0.5 pt-1">
-            Schedule of Additional Submitted Particulars:
-          </h4>
-        )
-      });
-
-      const entryChunks = chunkArray(extraSubmittedEntries, 4);
-      entryChunks.forEach((chunk, chunkIdx) => {
-        list.push({
-          id: `particulars_chunk_${chunkIdx}`,
-          estHeight: 68,
-          node: (
-            <div className="mb-1.5 grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-[11px] bg-slate-50/70 p-2 rounded border border-slate-200">
-              {chunk.map((item) => (
-                <div key={item.id} className="border-b border-dotted border-slate-300 pb-1">
-                  <span className="text-slate-600 font-semibold">{item.label}: </span>
-                  <span className="text-slate-950 font-bold break-words">{item.value}</span>
-                </div>
-              ))}
-            </div>
-          )
-        });
-      });
-    }
+    const closingStatement = pickVal(legalData.closingStatement) || defaultClosing;
 
     list.push({
-      id: 'jurisdiction',
-      estHeight: 54,
-      node: (
-        <div className="pb-3 pt-1 text-justify">
-          <span className="font-bold">{clauses.length + 1}. Jurisdiction &amp; Governing Law: </span>
-          <span>
-            This deed shall be governed by and construed in accordance with the substantive laws of India, and the Civil Courts at <strong>{safeStr(legalData.executionPlace || legalData.state, 'New Delhi')}, {safeStr(legalData.state, 'Delhi')}</strong> shall have exclusive jurisdiction over any disputes arising hereunder.
-          </span>
-        </div>
-      )
-    });
-
-    list.push({
-      id: 'witness_whereof',
-      estHeight: 48,
+      id: 'closing_statement',
+      estHeight: 44,
       node: (
         <p className="text-justify pt-2 pb-3">
-          <strong>IN WITNESS WHEREOF</strong>, the parties hereto have set their hands and signed this instrument on the day, month, and year first written above in the presence of the following witnesses:
+          {closingStatement}
         </p>
       )
     });
 
+    // 8. Signature Block (Unilateral vs Bilateral — never prints a fake Second Party when absent)
     list.push({
       id: 'party_signatures',
       estHeight: 82,
-      node: (
+      node: party2 ? (
         <div className="pt-5 pb-3 grid grid-cols-2 gap-8 text-center">
           <div className="border-t border-slate-800 pt-2">
             <div className="font-bold text-slate-900">{party1.fullName}</div>
             <div className="text-[11px] text-slate-500 uppercase">First Party / Executant</div>
             {order?.esignStatus?.party1Signed && (
               <div className="mt-1 text-[10px] text-emerald-600 font-mono flex items-center justify-center gap-1">
-                <Shield className="w-3 h-3" /> Digitally Signed (Aadhaar OTP)
+                <Shield className="w-3 h-3" /> Digitally Signed
               </div>
             )}
           </div>
-
-          {party2 ? (
-            <div className="border-t border-slate-800 pt-2">
-              <div className="font-bold text-slate-900">{party2.fullName}</div>
-              <div className="text-[11px] text-slate-500 uppercase">Second Party / Acceptor</div>
-              {order?.esignStatus?.party2Signed && (
-                <div className="mt-1 text-[10px] text-emerald-600 font-mono flex items-center justify-center gap-1">
-                  <Shield className="w-3 h-3" /> Digitally Signed (Aadhaar OTP)
-                </div>
-              )}
+          <div className="border-t border-slate-800 pt-2">
+            <div className="font-bold text-slate-900">{party2.fullName}</div>
+            <div className="text-[11px] text-slate-500 uppercase">Second Party / Acceptor</div>
+            {order?.esignStatus?.party2Signed && (
+              <div className="mt-1 text-[10px] text-emerald-600 font-mono flex items-center justify-center gap-1">
+                <Shield className="w-3 h-3" /> Digitally Signed
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="pt-6 pb-3 flex justify-end">
+          <div className="w-64 text-center border-t border-slate-800 pt-2">
+            <div className="font-bold text-slate-900">{party1.fullName}</div>
+            <div className="text-[11px] text-slate-500 uppercase">
+              {isAffidavitDoc ? 'DEPONENT' : 'EXECUTANT / DECLARANT'}
             </div>
-          ) : (
-            <div className="border-t border-slate-800 pt-2">
-              <div className="font-bold text-slate-900">NOTARY PUBLIC / ATTESTATION</div>
-              <div className="text-[11px] text-slate-500 uppercase">Seal &amp; Registration Number</div>
-            </div>
-          )}
+            {order?.esignStatus?.party1Signed && (
+              <div className="mt-1 text-[10px] text-emerald-600 font-mono flex items-center justify-center gap-1">
+                <Shield className="w-3 h-3" /> Digitally Signed
+              </div>
+            )}
+          </div>
         </div>
       )
     });
 
-    list.push({
-      id: 'witnesses_signatures',
-      estHeight: 96,
-      node: (
-        <div className="pt-2 space-y-3">
-          <div>
+    // 9. Witnesses Section — RENDERED ONLY IF REAL WITNESS DETAILS ARRIVED IN THE PAYLOAD
+    if (witnesses.length > 0) {
+      list.push({
+        id: 'witnesses_signatures',
+        estHeight: 86,
+        node: (
+          <div className="pt-2 space-y-2">
             <div className="font-bold text-xs uppercase tracking-wider text-slate-700 mb-2">
-              Witnesses to Signatures:
+              Witnesses:
             </div>
             <div className="grid grid-cols-2 gap-6 text-xs text-slate-700">
               {witnesses.map((w, idx) => (
                 <div key={idx} className="border-b border-dotted border-slate-400 pb-2">
                   <p className="font-bold">{idx + 1}. {w.name}</p>
-                  <p className="text-[11px] text-slate-500">{w.address}</p>
-                  {w.phone && <p className="text-[10px] text-slate-400">Phone: {w.phone}</p>}
+                  {w.address && <p className="text-[11px] text-slate-600">{w.address}</p>}
+                  {w.phone && <p className="text-[10px] text-slate-500">Phone: {w.phone}</p>}
                 </div>
               ))}
             </div>
           </div>
-
-          {order?.esignStatus?.certificateHash && (
-            <div className="pt-3 border-t border-slate-300 text-[10px] text-slate-500 font-mono flex items-center justify-between">
-              <div>
-                <span>AUTHENTICATION HASH: </span>
-                <span className="font-bold text-slate-700">{safeStr(order.esignStatus.certificateHash)}</span>
-              </div>
-              <div>
-                <span>PROVIDER: {safeStr(order.esignStatus.provider)}</span>
-              </div>
-            </div>
-          )}
-        </div>
-      )
-    });
+        )
+      });
+    }
 
     return list;
   }, [
     order, legalData, party1, party2, prop, affidavit, clauses, witnesses,
-    inspection, formattedOccupants, stampPaperMode, stampDutyPaidBy,
-    p1Email, p1EntityType, p1Aadhaar, p1Pincode, p1SignedByPoa, p1PoaHolder, p1OwnershipProof,
-    p2Email, p2EntityType, p2Aadhaar, p2Pincode,
+    nestedCtx, formattedOccupants, stampPaperMode, stampDutyPaidBy,
     leaseCommencementDate, leaseEndDate, leaseTenure, maintenanceCharges,
-    purposeOfTenancy, documentCategory, safeFormName, safeOrderId, safeStampDutyVal
+    purposeOfTenancy, documentCategory, safeFormName, safeStampDutyVal,
+    isAffidavitDoc, isUnilateralDoc
   ]);
 
   // Blank region percentages when overlaying on uploaded e-Stamp sheet

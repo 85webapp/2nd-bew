@@ -12,7 +12,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { extractCompleteOrderInspection } from '../utils/formFieldExtractor.ts';
+import { extractCompleteOrderInspection, extractNestedOrderContext, isValueEmpty } from '../utils/formFieldExtractor.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -48,6 +48,17 @@ export interface LegalOrderPayload {
     state?: string;
     executionDate?: string;
     executionPlace?: string;
+    statutoryArticle?: string;
+    instrumentStyle?: string;
+    preambleText?: string;
+    recital?: string;
+    operativeHeading?: string;
+    verificationClause?: string;
+    closingStatement?: string;
+    includeSecondParty?: boolean;
+    includePropertySchedule?: boolean;
+    includeWitnesses?: boolean;
+    aiFormatted?: boolean;
     party1?: {
       fullName: string;
       relativeName?: string;
@@ -97,13 +108,21 @@ function normalizePdfDedupKey(str: string): string {
   return String(str || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
 }
 
-function normalizePdfDedupValue(val: any): string {
-  if (val === undefined || val === null) return '';
-  return String(val)
-    .toLowerCase()
-    .replace(/₹|rs\.?|inr|\/-/gi, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+function safePdfStr(val: any, fallback = ''): string {
+  if (val === undefined || val === null) return fallback;
+  if (typeof val === 'string') return val;
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (Array.isArray(val)) return val.map((v) => safePdfStr(v)).filter(Boolean).join(', ') || fallback;
+  if (typeof val === 'object') {
+    if ('value' in val && val.value !== undefined) return safePdfStr(val.value, fallback);
+    if ('label' in val && val.label !== undefined) return safePdfStr(val.label, fallback);
+    if ('text' in val && val.text !== undefined) return safePdfStr(val.text, fallback);
+    const parts = Object.entries(val)
+      .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== '')
+      .map(([k, v]) => `${k}: ${safePdfStr(v)}`);
+    return parts.length > 0 ? parts.join(', ') : fallback;
+  }
+  return fallback;
 }
 
 function getCloudinaryCredentials(): { cloudName: string; apiKey: string; apiSecret: string } | null {
@@ -204,41 +223,76 @@ export async function generateLegalAgreementPdf(
       const pickVal = (...candidates: any[]): string => {
         for (const c of candidates) {
           if (c !== undefined && c !== null) {
-            const s = String(c).trim();
-            if (s !== '' && s !== 'Not Provided' && s !== 'undefined' && s !== 'null') return s;
+            const s = safePdfStr(c).trim();
+            if (s !== '' && !/^(not provided|not filled|undefined|null|n\/a|na|-+|_+)$/i.test(s)) return s;
           }
         }
         return '';
       };
 
-      const p1: any = order.legalData?.party1 || order.party1 || raw.party1 || { fullName: order.clientName || 'First Party' };
-      const p2: any = order.legalData?.party2 || order.party2 || raw.party2 || null;
-      const prop: any = order.legalData?.propertyDetails || order.propertyDetails || raw.propertyDetails || null;
+      const nestedCtx = extractNestedOrderContext(order as any);
+      const inspection = extractCompleteOrderInspection(order as any);
+
+      const p1Raw: any = order.legalData?.party1 || order.party1 || raw.party1 || {};
+      const p1 = {
+        ...p1Raw,
+        fullName: pickVal(p1Raw.fullName, p1Raw.name, nestedCtx.party1.fullName, order.clientName) || 'Deponent / Executant',
+        relationshipType: pickVal(p1Raw.relationshipType, nestedCtx.party1.relationshipType) || 'S/o',
+        relativeName: pickVal(p1Raw.relativeName, p1Raw.fatherName, p1Raw.fatherHusbandName, nestedCtx.party1.relativeName),
+        age: pickVal(p1Raw.age, nestedCtx.party1.ageOrDob, nestedCtx.party1.age),
+        pan: pickVal(p1Raw.pan, p1Raw.panNumber, nestedCtx.party1.pan),
+        phone: pickVal(p1Raw.phone, p1Raw.mobile, nestedCtx.party1.phone, order.clientPhone),
+        email: pickVal(p1Raw.email, nestedCtx.party1.email, order.clientEmail, raw.clientEmail, raw.email),
+        address: pickVal(p1Raw.address, p1Raw.fullAddress, nestedCtx.party1.address, raw.address),
+        entityType: pickVal(p1Raw.entityType, nestedCtx.party1.entityType, raw.landlordEntityType, raw.firstPartyEntityType),
+        aadhaar: pickVal(p1Raw.aadhaar, p1Raw.aadhaarNumber, p1Raw.aadhaarLast4, nestedCtx.party1.aadhaar),
+        pincode: pickVal(p1Raw.pincode, nestedCtx.party1.pincode, raw.landlordPincode, rawFormData.pincode),
+        signedByPoa: Boolean(p1Raw.signedByPoa ?? nestedCtx.party1.signedByPoa ?? raw.signedByPoa),
+        poaHolderName: pickVal(p1Raw.poaHolderName, nestedCtx.party1.poaHolderName, raw.poaHolderName, raw.poaDetails),
+        propertyOwnershipProofType: pickVal(p1Raw.propertyOwnershipProofType, nestedCtx.party1.propertyOwnershipProofType, raw.propertyOwnershipProofType)
+      };
+
+      const shouldIncludeSecondParty = nestedCtx.hasRealParty2 && order.legalData?.includeSecondParty !== false;
+      const p2Raw: any = shouldIncludeSecondParty ? (order.legalData?.party2 || order.party2 || raw.party2 || {}) : null;
+      const p2 = p2Raw
+        ? {
+            ...p2Raw,
+            fullName: pickVal(p2Raw.fullName, p2Raw.name, nestedCtx.party2?.fullName),
+            relationshipType: pickVal(p2Raw.relationshipType, nestedCtx.party2?.relationshipType) || 'S/o',
+            relativeName: pickVal(p2Raw.relativeName, p2Raw.fatherName, p2Raw.fatherHusbandName, nestedCtx.party2?.relativeName),
+            age: pickVal(p2Raw.age, nestedCtx.party2?.ageOrDob, nestedCtx.party2?.age),
+            pan: pickVal(p2Raw.pan, p2Raw.panNumber, nestedCtx.party2?.pan),
+            phone: pickVal(p2Raw.phone, p2Raw.mobile, nestedCtx.party2?.phone),
+            email: pickVal(p2Raw.email, nestedCtx.party2?.email, raw.tenantEmail),
+            address: pickVal(p2Raw.address, p2Raw.fullAddress, nestedCtx.party2?.address),
+            entityType: pickVal(p2Raw.entityType, nestedCtx.party2?.entityType, raw.lesseeEntityType),
+            aadhaar: pickVal(p2Raw.aadhaar, p2Raw.aadhaarNumber, p2Raw.aadhaarLast4, nestedCtx.party2?.aadhaar),
+            pincode: pickVal(p2Raw.pincode, nestedCtx.party2?.pincode, raw.tenantPincode)
+          }
+        : null;
+      const hasValidP2 = Boolean(p2 && (p2.fullName || p2.phone || p2.email || p2.address));
+
+      const rawProp: any = order.legalData?.propertyDetails || order.propertyDetails || raw.propertyDetails || null;
+      const hasRealProp = Boolean(
+        rawProp &&
+          typeof rawProp === 'object' &&
+          Object.values(rawProp).some((v) => !isValueEmpty(v)) &&
+          order.legalData?.includePropertySchedule !== false
+      );
+      const prop = hasRealProp ? rawProp : null;
       const aff: any = order.legalData?.affidavitDetails || order.affidavitDetails || raw.affidavitDetails || null;
 
-      const state = order.legalData?.state || order.state || raw.state || 'Delhi';
-      const duty = Number(order.stampDutyValue ?? order.stampDutyAmount ?? order.legalData?.stampDutyAmount ?? 500);
-      const docTitle = (order.legalData?.documentTitle || order.formName || order.documentTitle || 'LEGAL AGREEMENT & INDENTURE').toUpperCase();
-      const execDate = order.legalData?.executionDate || raw.executionDate || new Date().toISOString().split('T')[0];
-      const execPlace = order.legalData?.executionPlace || raw.executionPlace || state || 'New Delhi';
+      const state = pickVal(order.legalData?.state, nestedCtx.state, order.state, raw.state) || 'Delhi';
+      const duty = Number(order.stampDutyValue ?? order.stampDutyAmount ?? order.legalData?.stampDutyAmount ?? nestedCtx.stampDutyValue ?? 0) || 0;
+      const docTitle = (order.legalData?.documentTitle || order.formName || order.documentTitle || 'LEGAL INSTRUMENT').toUpperCase();
+      const execDate = pickVal(order.legalData?.executionDate, nestedCtx.executionDate, raw.executionDate) || new Date().toISOString().split('T')[0];
+      const execPlace = pickVal(order.legalData?.executionPlace, nestedCtx.executionPlace, raw.executionPlace, state) || 'New Delhi';
 
-      const documentCategory = pickVal(raw.documentCategory, raw.rentCategory, raw.leaseCategory, rawFormData.documentCategory, prop?.premisesType);
-      const purposeOfTenancy = pickVal(raw.purposeOfTenancy, raw.specificPurpose, raw.tenancyPurpose, raw.purpose, rawFormData.purposeOfTenancy);
-      const stampPaperMode = pickVal(raw.stampPaperMode, raw.stampProcurementMode, raw.procurementMode, rawFormData.stampPaperMode);
-      const stampDutyPaidBy = pickVal(order.stampDutyPaidBy, raw.stampDutyPaidBy, order.stampData?.stampDutyPaidBy, rawFormData.stampDutyPaidBy);
+      const documentCategory = pickVal(nestedCtx.documentCategory, raw.documentCategory, raw.rentCategory, raw.leaseCategory, prop?.premisesType);
+      const purposeOfTenancy = pickVal(raw.purposeOfTenancy, raw.specificPurpose, raw.tenancyPurpose, rawFormData.purposeOfTenancy);
+      const stampPaperMode = pickVal(nestedCtx.stampPaperMode, raw.stampPaperMode, raw.stampProcurementMode, raw.procurementMode);
+      const stampDutyPaidBy = pickVal(nestedCtx.stampDutyPaidBy, order.stampDutyPaidBy, raw.stampDutyPaidBy, order.stampData?.stampDutyPaidBy);
 
-      const p1Email = pickVal(p1.email, order.clientEmail, raw.clientEmail, raw.email, raw.landlordEmail, rawFormData.email, rawFormData.clientEmail);
-      const p1EntityType = pickVal(p1.entityType, raw.landlordEntityType, raw.firstPartyEntityType, rawFormData.entityType);
-      const p1Aadhaar = pickVal(p1.aadhaar, p1.aadhaarNumber, p1.aadhaarLast4, raw.landlordAadhaar, rawFormData.aadhaar);
-      const p1Pincode = pickVal(p1.pincode, raw.landlordPincode, rawFormData.pincode);
-      const p1SignedByPoa = Boolean(p1.signedByPoa ?? raw.signedByPoa ?? rawFormData.signedByPoa);
-      const p1PoaHolder = pickVal(p1.poaHolderName, raw.poaHolderName, raw.poaDetails, rawFormData.poaHolderName);
-      const p1OwnershipProof = pickVal(p1.propertyOwnershipProofType, raw.propertyOwnershipProofType, raw.proofOfPropertyOwnerType, raw.ownershipProofType, rawFormData.propertyOwnershipProofType);
-
-      const p2Email = pickVal(p2?.email, raw.tenantEmail, rawFormData.tenantEmail);
-      const p2EntityType = pickVal(p2?.entityType, raw.lesseeEntityType, raw.secondPartyEntityType);
-      const p2Aadhaar = pickVal(p2?.aadhaar, p2?.aadhaarNumber, p2?.aadhaarLast4, raw.tenantAadhaar);
-      const p2Pincode = pickVal(p2?.pincode, raw.tenantPincode);
       const rawOccupants = p2?.occupantDetails ?? raw.occupantDetails ?? raw.familyMemberDetails ?? raw.occupants ?? rawFormData.occupantDetails;
       let formattedOccupants = '';
       if (typeof rawOccupants === 'string') {
@@ -265,404 +319,310 @@ export async function generateLegalAgreementPdf(
           .join(', ');
       }
 
-      const inspection = extractCompleteOrderInspection(order as any);
+      const titleAndTypeLower = `${docTitle} ${order.formType || ''}`.toLowerCase();
+      const isAffidavitDoc =
+        order.legalData?.instrumentStyle === 'affidavit' ||
+        titleAndTypeLower.includes('affidavit') ||
+        titleAndTypeLower.includes('sworn') ||
+        Boolean(aff);
+      const isNocOrDeclarationDoc =
+        order.legalData?.instrumentStyle === 'noc' ||
+        order.legalData?.instrumentStyle === 'declaration' ||
+        titleAndTypeLower.includes('noc') ||
+        titleAndTypeLower.includes('no objection') ||
+        titleAndTypeLower.includes('declaration');
+      const isUnilateralDoc = !hasValidP2 && (isAffidavitDoc || isNocOrDeclarationDoc || order.legalData?.includeSecondParty === false);
+
+      const submittedWitnesses = order.legalData?.includeWitnesses === false ? [] : nestedCtx.witnesses;
+      const confirmedDeclarationTexts = inspection.checkboxes
+        .filter((cb) => cb.checked && cb.label && !/^checkbox\s*\d+$/i.test(cb.label.trim()))
+        .map((cb) => cb.label.replace(/^[^:]+:\s*/, '').trim())
+        .filter(Boolean);
 
       // Embed uploaded e-Stamp image across Page 1 if available (PNG / JPEG buffer)
       if (isOverlay && stampImageBuffer) {
         try {
           doc.image(stampImageBuffer, 0, 0, { width: 595.28, height: 841.89 });
         } catch {
-          // If unsupported image format, continue with clean continuation offset
+          // Ignore unsupported image format
         }
       }
 
-      // If in overlay mode without a scan image, show an unobtrusive guideline marker
       if (isOverlay && !stampImageBuffer) {
         doc.font('Helvetica').fontSize(7.5).fillColor('#94a3b8');
         doc.text('— [e-STAMP CERTIFICATE CONTINUATION AREA] —', 45, Math.max(24, startY - 18), { align: 'center', width: 505 });
         doc.moveTo(45, Math.max(32, startY - 8)).lineTo(550, Math.max(32, startY - 8)).lineWidth(0.5).stroke('#cbd5e1');
       }
 
-      // Title
+      // Title & Statutory Subline
       doc.y = startY;
       doc.font('Times-Bold').fontSize(14).fillColor('#0f172a').text(docTitle, 45, doc.y, { align: 'center', width: 505 });
       doc.moveDown(0.35);
 
-      // Sub-heading with full category, state, duty, mode, paidBy, purpose
       const subParts = [
-        documentCategory || null,
         order.legalData?.statutoryArticle || null,
-        `Jurisdiction: ${state}`,
-        `Stamp Duty: ₹${duty}/-`,
-        stampDutyPaidBy ? `Paid By: ${stampDutyPaidBy}` : null,
-        stampPaperMode ? `Mode: ${stampPaperMode}` : null
+        state,
+        duty > 0 ? `Stamp Duty: ₹${duty}/-` : null,
+        stampDutyPaidBy ? `Paid by ${stampDutyPaidBy}` : null,
+        stampPaperMode ? stampPaperMode : null
       ].filter(Boolean);
-      doc.font('Times-Roman').fontSize(9).fillColor('#475569').text(subParts.join(' • '), 45, doc.y, { align: 'center', width: 505 });
-      if (purposeOfTenancy) {
-        doc.moveDown(0.2);
-        doc.font('Times-Bold').fontSize(9).fillColor('#334155').text(`Purpose of Tenancy: ${purposeOfTenancy}`, 45, doc.y, { align: 'center', width: 505 });
+      if (subParts.length > 0) {
+        doc.font('Times-Roman').fontSize(9).fillColor('#475569').text(subParts.join(' • '), 45, doc.y, { align: 'center', width: 505 });
       }
-      doc.moveDown(0.85);
+      doc.moveDown(0.8);
 
-      // Recital
-      ensurePageSpace(50);
-      doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(
-        `THIS AGREEMENT / INSTRUMENT is made and entered into on this ${execDate} at ${execPlace}, ${state}, by and between:`,
-        { align: 'justify' }
-      );
-      doc.moveDown(0.6);
+      // Preamble & Parties (Unilateral vs Bilateral)
+      ensurePageSpace(60);
+      if (isUnilateralDoc) {
+        const openingSentence = pickVal(order.legalData?.preambleText) || (isAffidavitDoc
+          ? `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, aged ${p1.age}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.aadhaar ? `, Aadhaar No. ${p1.aadhaar.length <= 4 ? `XXXX-XXXX-${p1.aadhaar}` : p1.aadhaar}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}${p1.email ? ` (Email: ${p1.email})` : ''}, do hereby solemnly affirm and declare on oath at ${execPlace}, ${state} on this ${execDate} as under:`
+          : `TO WHOMSOEVER IT MAY CONCERN — I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, aged ${p1.age}` : ''}${p1.pan ? `, PAN: ${p1.pan}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? `, Mobile: ${p1.phone}` : ''}${p1.email ? `, Email: ${p1.email}` : ''}, do hereby state, certify, and declare at ${execPlace}, ${state} on this ${execDate} as follows:`);
 
-      // First Party Box (including Email ID, Entity Type, Age, PAN, Aadhaar, Mobile, Address, PIN, POA, Ownership Proof)
-      ensurePageSpace(70);
-      const p1Parts: string[] = [p1.fullName || order.clientName || 'First Party'];
-      if (p1EntityType) p1Parts.push(`(${p1EntityType})`);
-      if (p1.relativeName) p1Parts.push(`${p1.relationshipType || 'S/o'} ${p1.relativeName}`);
-      if (p1.age) p1Parts.push(`aged about ${p1.age} years`);
-      if (p1.pan) p1Parts.push(`PAN: ${p1.pan}`);
-      if (p1Aadhaar) p1Parts.push(`Aadhaar No.: ${p1Aadhaar.length <= 4 ? `XXXX-XXXX-${p1Aadhaar}` : p1Aadhaar}`);
-      if (p1.phone || order.clientPhone) p1Parts.push(`Mobile: ${p1.phone || order.clientPhone}`);
-      if (p1Email) p1Parts.push(`Email ID: ${p1Email}`);
-      if (p1.address) p1Parts.push(`residing at: ${p1.address}${p1Pincode && !String(p1.address).includes(p1Pincode) ? ` - PIN: ${p1Pincode}` : ''}`);
-      if (p1SignedByPoa || p1PoaHolder) p1Parts.push(`acting via POA Holder: ${p1PoaHolder || 'Authorized POA Holder'}`);
-      if (p1OwnershipProof) p1Parts.push(`Property Ownership Proof: ${p1OwnershipProof}`);
+        doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(openingSentence, { align: 'justify' });
+        doc.moveDown(0.7);
+      } else {
+        const preambleStr = pickVal(order.legalData?.preambleText) ||
+          `THIS ${docTitle} is made and executed at ${execPlace} (${state}) on this ${execDate}${duty > 0 ? ` (Stamp Duty: ₹${duty}/-${stampDutyPaidBy ? `, paid by ${stampDutyPaidBy}` : ''})` : ''}${hasValidP2 ? ', by and between:' : ':'}`;
+        doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(preambleStr, { align: 'justify' });
+        doc.moveDown(0.6);
 
-      doc.font('Times-Bold').fontSize(10).fillColor('#0f172a').text('1. FIRST PARTY (Executant / Lessor / Deponent):');
-      doc.font('Times-Roman').fontSize(9.5).fillColor('#334155').text(
-        `${p1Parts.join(', ')}. (hereinafter referred to as the "FIRST PARTY", which expression shall include their legal heirs, executors, and administrators).`,
-        { align: 'justify' }
-      );
-      doc.moveDown(0.6);
-
-      // Second Party Box (when p2 exists, including Email ID, Entity Type, Age, PAN, Aadhaar, Mobile, Address, PIN, Occupants)
-      if (p2 && (p2.fullName || p2.phone || p2Email || p2.address || prop)) {
         ensurePageSpace(70);
-        const p2Parts: string[] = [p2.fullName || 'Second Party'];
-        if (p2EntityType) p2Parts.push(`(${p2EntityType})`);
-        if (p2.relativeName) p2Parts.push(`${p2.relationshipType || 'S/o'} ${p2.relativeName}`);
-        if (p2.age) p2Parts.push(`aged about ${p2.age} years`);
-        if (p2.pan) p2Parts.push(`PAN: ${p2.pan}`);
-        if (p2Aadhaar) p2Parts.push(`Aadhaar No.: ${p2Aadhaar.length <= 4 ? `XXXX-XXXX-${p2Aadhaar}` : p2Aadhaar}`);
-        if (p2.phone) p2Parts.push(`Mobile: ${p2.phone}`);
-        if (p2Email) p2Parts.push(`Email ID: ${p2Email}`);
-        if (p2.address) p2Parts.push(`residing at: ${p2.address}${p2Pincode && !String(p2.address).includes(p2Pincode) ? ` - PIN: ${p2Pincode}` : ''}`);
-        if (formattedOccupants) p2Parts.push(`Permitted Occupants / Family Members: ${formattedOccupants}`);
+        const p1Parts: string[] = [p1.fullName];
+        if (p1.entityType) p1Parts.push(`(${p1.entityType})`);
+        if (p1.relativeName) p1Parts.push(`${p1.relationshipType} ${p1.relativeName}`);
+        if (p1.age) p1Parts.push(`aged ${p1.age}`);
+        if (p1.pan) p1Parts.push(`PAN: ${p1.pan}`);
+        if (p1.aadhaar) p1Parts.push(`Aadhaar No.: ${p1.aadhaar.length <= 4 ? `XXXX-XXXX-${p1.aadhaar}` : p1.aadhaar}`);
+        if (p1.phone) p1Parts.push(`Mobile: ${p1.phone}`);
+        if (p1.email) p1Parts.push(`Email: ${p1.email}`);
+        if (p1.address) p1Parts.push(`residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - PIN: ${p1.pincode}` : ''}`);
+        if (p1.signedByPoa || p1.poaHolderName) p1Parts.push(`acting through Power of Attorney Holder: ${p1.poaHolderName || 'Authorized POA Holder'}`);
+        if (p1.propertyOwnershipProofType) p1Parts.push(`Ownership Proof: ${p1.propertyOwnershipProofType}`);
 
-        doc.font('Times-Bold').fontSize(10).fillColor('#0f172a').text('2. SECOND PARTY (Acceptor / Lessee / Beneficiary):');
+        doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text('1. FIRST PARTY:');
         doc.font('Times-Roman').fontSize(9.5).fillColor('#334155').text(
-          `${p2Parts.join(', ')}. (hereinafter referred to as the "SECOND PARTY", which expression shall include their legal successors and permitted assigns).`,
+          `${p1Parts.join(', ')} (hereinafter referred to as the "FIRST PARTY", which expression shall include their legal heirs, executors, and administrators).`,
           { align: 'justify' }
         );
-        doc.moveDown(0.75);
-      }
+        doc.moveDown(0.55);
 
-      // Property & Lease Particulars Schedule (if applicable)
-      const leaseCommencementDate = pickVal(prop?.leaseCommencementDate, raw.leaseCommencementDate, raw.commencementDate, raw.startDate, rawFormData.leaseCommencementDate);
-      const leaseEndDate = pickVal(prop?.leaseEndDate, raw.leaseEndDate, raw.expiryDate, raw.endDate, rawFormData.leaseEndDate);
-      const leaseTenure = pickVal(prop?.leaseTenure, prop?.agreementDurationMonths ? `${prop.agreementDurationMonths} Months` : '', raw.leaseTenure, raw.leaseDuration);
-      const maintenanceCharges = pickVal(prop?.maintenanceCharges, raw.maintenanceCharges, raw.monthlyMaintenance, rawFormData.maintenanceCharges);
+        if (hasValidP2 && p2) {
+          ensurePageSpace(70);
+          const p2Parts: string[] = [p2.fullName || 'Second Party'];
+          if (p2.entityType) p2Parts.push(`(${p2.entityType})`);
+          if (p2.relativeName) p2Parts.push(`${p2.relationshipType} ${p2.relativeName}`);
+          if (p2.age) p2Parts.push(`aged ${p2.age}`);
+          if (p2.pan) p2Parts.push(`PAN: ${p2.pan}`);
+          if (p2.aadhaar) p2Parts.push(`Aadhaar No.: ${p2.aadhaar.length <= 4 ? `XXXX-XXXX-${p2.aadhaar}` : p2.aadhaar}`);
+          if (p2.phone) p2Parts.push(`Mobile: ${p2.phone}`);
+          if (p2.email) p2Parts.push(`Email: ${p2.email}`);
+          if (p2.address) p2Parts.push(`residing at ${p2.address}${p2.pincode && !String(p2.address).includes(p2.pincode) ? ` - PIN: ${p2.pincode}` : ''}`);
+          if (formattedOccupants) p2Parts.push(`Permitted Occupants: ${formattedOccupants}`);
 
-      if (prop || leaseCommencementDate || purposeOfTenancy) {
-        ensurePageSpace(90);
-        doc.font('Times-Bold').fontSize(10).fillColor('#0f172a').text('PREMISES & LEASE TENURE PARTICULARS:');
-        doc.font('Times-Roman').fontSize(9).fillColor('#334155');
-        const propLines: string[] = [];
-        if (prop?.fullAddress) propLines.push(`• Rented Property Address: ${prop.fullAddress}`);
-        if (prop?.premisesType || documentCategory) propLines.push(`• Premises / Category Type: ${prop?.premisesType || documentCategory}`);
-        if (prop?.monthlyRentOrConsideration !== undefined && prop?.monthlyRentOrConsideration !== '') propLines.push(`• Monthly Rent / Consideration: ₹${prop.monthlyRentOrConsideration}/-`);
-        if (prop?.securityDeposit !== undefined && prop?.securityDeposit !== '') propLines.push(`• Refundable Security Deposit: ₹${prop.securityDeposit}/-`);
-        if (maintenanceCharges) propLines.push(`• Monthly Maintenance Charges: ${maintenanceCharges}`);
-        if (leaseTenure) propLines.push(`• Lease Tenure / Duration: ${leaseTenure}`);
-        if (leaseCommencementDate) propLines.push(`• Lease Commencement Date: ${leaseCommencementDate}`);
-        if (leaseEndDate) propLines.push(`• Lease End / Expiry Date: ${leaseEndDate}`);
-        if (prop?.lockInPeriodMonths !== undefined && prop?.lockInPeriodMonths !== '') propLines.push(`• Lock-In Period: ${prop.lockInPeriodMonths} Months`);
-        if (prop?.noticePeriodDays !== undefined && prop?.noticePeriodDays !== '') propLines.push(`• Notice Period: ${prop.noticePeriodDays} Days`);
-        if (prop?.utilityChargesBorneBy) propLines.push(`• Electricity / Water Utilities Borne By: ${prop.utilityChargesBorneBy}`);
-        propLines.forEach((line) => doc.text(line, { align: 'left' }));
-        doc.moveDown(0.7);
-      }
-
-      // Affidavit details if present
-      if (aff) {
-        ensurePageSpace(80);
-        doc.font('Times-Bold').fontSize(10).fillColor('#0f172a').text('SWORN AFFIDAVIT PARTICULARS:');
-        doc.font('Times-Roman').fontSize(9).fillColor('#334155');
-        if (aff.deponentName) doc.text(`• Deponent: ${aff.deponentName}`);
-        if (aff.reasonForAffidavit) doc.text(`• Reason / Purpose: ${aff.reasonForAffidavit}`);
-        if (aff.oldName || aff.newName) doc.text(`• Former Name: ${aff.oldName || '—'}  |  New Name: ${aff.newName || '—'}`);
-        if (aff.gapDuration) doc.text(`• Gap Duration: ${aff.gapDuration}`);
-        if (aff.educationalInstitution) doc.text(`• Institution: ${aff.educationalInstitution}`);
-        if (Array.isArray(aff.declarationStatements)) {
-          aff.declarationStatements.forEach((stmt: string, i: number) => {
-            doc.text(`  (${i + 1}) ${stmt}`, { align: 'justify' });
-          });
+          doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text('2. SECOND PARTY:');
+          doc.font('Times-Roman').fontSize(9.5).fillColor('#334155').text(
+            `${p2Parts.join(', ')} (hereinafter referred to as the "SECOND PARTY", which expression shall include their permitted successors and assigns).`,
+            { align: 'justify' }
+          );
+          doc.moveDown(0.7);
         }
-        doc.moveDown(0.7);
       }
 
-      // AI-structured recital & format particulars if present
-      if (order.legalData?.recital) {
-        ensurePageSpace(70);
+      // Recitals / Property prose when genuine property or AI recital exists
+      const leaseCommencementDate = pickVal(prop?.leaseCommencementDate, raw.leaseCommencementDate, raw.commencementDate, raw.startDate);
+      const leaseEndDate = pickVal(prop?.leaseEndDate, raw.leaseEndDate, raw.expiryDate, raw.endDate);
+      const leaseTenure = pickVal(prop?.leaseTenure, prop?.agreementDurationMonths ? `${prop.agreementDurationMonths} Months` : '', raw.leaseTenure, raw.leaseDuration);
+      const maintenanceCharges = pickVal(prop?.maintenanceCharges, raw.maintenanceCharges, raw.monthlyMaintenance);
+
+      if (prop) {
+        ensurePageSpace(75);
         doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text('WHEREAS:');
-        doc.font('Times-Roman').fontSize(9.5).fillColor('#334155').text(String(order.legalData.recital), { align: 'justify' });
+        doc.font('Times-Roman').fontSize(9.5).fillColor('#334155');
+        doc.text(
+          `A. The First Party is the lawful owner${p1.propertyOwnershipProofType ? ` (evidenced by ${p1.propertyOwnershipProofType})` : ''} and in possession of the premises situated at ${prop.fullAddress || 'the scheduled premises'}${prop.premisesType || documentCategory ? ` (${prop.premisesType || documentCategory})` : ''}.`,
+          { align: 'justify' }
+        );
+        doc.moveDown(0.25);
+        doc.text(
+          `B. The Second Party has agreed to take the said premises on lease/tenancy${purposeOfTenancy ? ` for ${purposeOfTenancy}` : ''}${leaseCommencementDate ? `, commencing from ${leaseCommencementDate}` : ''}${leaseEndDate ? ` until ${leaseEndDate}` : ''}, on the terms recorded hereinafter.`,
+          { align: 'justify' }
+        );
+        doc.moveDown(0.65);
+      } else if (order.legalData?.recital && String(order.legalData.recital).trim()) {
+        ensurePageSpace(60);
+        if (!isUnilateralDoc) {
+          doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text('WHEREAS:');
+        }
+        doc.font('Times-Roman').fontSize(9.5).fillColor('#334155').text(String(order.legalData.recital).trim(), { align: 'justify' });
         doc.moveDown(0.65);
       }
 
-      if (Array.isArray(order.legalData?.keyParticulars) && order.legalData.keyParticulars.length > 0) {
-        ensurePageSpace(80);
-        doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text('KEY INSTRUMENT PARTICULARS:');
-        doc.font('Times-Roman').fontSize(9).fillColor('#334155');
-        order.legalData.keyParticulars.forEach((kp: any) => {
-          if (kp?.label && kp?.value) {
-            ensurePageSpace(24);
-            doc.font('Times-Bold').text(`• ${kp.label}: `, 50, doc.y, { continued: true });
-            doc.font('Times-Roman').text(String(kp.value));
-          }
-        });
-        doc.moveDown(0.65);
-      }
-
-      const rawSectionsPdf = raw.documentSections && typeof raw.documentSections === 'object' ? raw.documentSections : {};
-      const rawMainDocPdf = rawSectionsPdf['Main Document'] || rawSectionsPdf.mainDocument || rawSectionsPdf.main_document || {};
-      const structuredBlocksPdf = Array.isArray(order.legalData?.structuredBlocks)
-        ? order.legalData.structuredBlocks
-        : (Array.isArray(raw.structuredBlocks)
-            ? raw.structuredBlocks
-            : (Array.isArray(rawMainDocPdf?.structuredBlocks) ? rawMainDocPdf.structuredBlocks : []));
-
-      if (structuredBlocksPdf.length > 0) {
-        structuredBlocksPdf.forEach((blk: any, bIdx: number) => {
-          if (!blk || typeof blk !== 'object') return;
-          const blkTitle = String(blk.title || blk.heading || blk.name || blk.sectionTitle || `Document Section ${bIdx + 1}`);
-          const blkBody = blk.body || blk.content || blk.text || blk.description;
-          const blkFields = blk.fields && typeof blk.fields === 'object' && !Array.isArray(blk.fields)
-            ? Object.entries(blk.fields).filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== '')
-            : [];
-          const blkItems = Array.isArray(blk.items || blk.points || blk.clauses || blk.entries)
-            ? (blk.items || blk.points || blk.clauses || blk.entries)
-            : [];
-          if (!blkBody && blkFields.length === 0 && blkItems.length === 0) return;
-
-          ensurePageSpace(65);
-          doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(`${blkTitle.toUpperCase()}:`);
-          if (blkBody) {
-            doc.font('Times-Roman').fontSize(9).fillColor('#334155').text(String(blkBody), { align: 'justify' });
-          }
-          if (blkFields.length > 0) {
-            blkFields.forEach(([fk, fv]) => {
-              ensurePageSpace(22);
-              const label = fk.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ');
-              const valStr = typeof fv === 'object' ? JSON.stringify(fv) : String(fv);
-              doc.font('Times-Bold').fontSize(8.8).fillColor('#1e293b').text(`• ${label}: `, 50, doc.y, { continued: true });
-              doc.font('Times-Roman').fillColor('#334155').text(valStr);
-            });
-          }
-          if (blkItems.length > 0) {
-            blkItems.forEach((it: any) => {
-              ensurePageSpace(22);
-              const itemText = typeof it === 'object' ? (it.title || it.label || it.text || JSON.stringify(it)) : String(it);
-              doc.font('Times-Roman').fontSize(8.8).fillColor('#334155').text(`• ${itemText}`, 50, doc.y, { align: 'left' });
-            });
-          }
-          doc.moveDown(0.5);
-        });
-      }
-
-      // Operative Part & Terms
-      ensurePageSpace(70);
-      doc.font('Times-Bold').fontSize(10.5).fillColor('#0f172a').text(
-        order.legalData?.operativeHeading || 'NOW THIS AGREEMENT WITNESSETH AS UNDER:'
+      // Operative Heading
+      ensurePageSpace(60);
+      const defaultOpHeading = isAffidavitDoc
+        ? 'I, THE ABOVE-NAMED DEPONENT, DO HEREBY SOLEMNLY AFFIRM AND STATE ON OATH AS FOLLOWS:'
+        : isUnilateralDoc
+        ? 'NOW THIS DECLARATION / INSTRUMENT RECORDS AS UNDER:'
+        : 'NOW THEREFORE THIS AGREEMENT WITNESSETH AND IT IS HEREBY MUTUALLY AGREED AS UNDER:';
+      doc.font('Times-Bold').fontSize(10).fillColor('#0f172a').text(
+        pickVal(order.legalData?.operativeHeading) || defaultOpHeading
       );
       doc.moveDown(0.5);
 
-      const defaultClauses = [
-        {
-          title: 'PURPOSE & SCOPE',
-          body: 'The First Party agrees to provide the specified property / legal rights / services to the Second Party, and the Second Party agrees to accept the same under the covenants set forth herein.'
-        },
-        {
-          title: 'CONSIDERATION & DEPOSIT',
-          body: `The agreed financial consideration / rent / security deposit stands at the value agreed upon by both parties, with the applicable stamp duty of ₹${duty}/- duly provided as per statutory norms.`
-        },
-        {
-          title: 'COVENANTS & STATUTORY COMPLIANCE',
-          body: 'Both parties agree to comply with all prevailing central, state, and municipal regulations, ensuring non-encumbrance and rightful enjoyment of privileges without breach.'
-        },
-        {
-          title: 'DURATION & TERMINATION',
-          body: 'This agreement remains in full legal effect for the agreed tenure unless terminated earlier by mutual written consent or a written notice period of not less than 30 days.'
-        },
-        {
-          title: 'JURISDICTION & DISPUTE RESOLUTION',
-          body: `Any dispute or claim arising out of or in connection with this agreement shall be settled through mutual conciliation or arbitration in accordance with Indian law, subject to the exclusive jurisdiction of the competent courts at ${execPlace}.`
+      // Principal Lease Terms prose ONLY if prop has real non-empty values
+      if (prop) {
+        const propSummaryParts: string[] = [];
+        if (!isValueEmpty(prop.monthlyRentOrConsideration)) propSummaryParts.push(`Monthly Rent: ₹${prop.monthlyRentOrConsideration}/-`);
+        if (!isValueEmpty(prop.securityDeposit)) propSummaryParts.push(`Security Deposit: ₹${prop.securityDeposit}/-`);
+        if (leaseTenure) propSummaryParts.push(`Tenure: ${leaseTenure}`);
+        if (leaseCommencementDate) propSummaryParts.push(`Commencement: ${leaseCommencementDate}`);
+        if (leaseEndDate) propSummaryParts.push(`Expiry: ${leaseEndDate}`);
+        if (maintenanceCharges) propSummaryParts.push(`Maintenance: ${maintenanceCharges}`);
+        if (!isValueEmpty(prop.lockInPeriodMonths)) propSummaryParts.push(`Lock-In: ${prop.lockInPeriodMonths} Months`);
+        if (!isValueEmpty(prop.noticePeriodDays)) propSummaryParts.push(`Notice Period: ${prop.noticePeriodDays} Days`);
+        if (!isValueEmpty(prop.utilityChargesBorneBy)) propSummaryParts.push(`Utilities Borne By: ${prop.utilityChargesBorneBy}`);
+        if (propSummaryParts.length > 0) {
+          ensurePageSpace(40);
+          doc.font('Times-Bold').fontSize(9.2).fillColor('#0f172a').text('Principal Lease Terms: ', 45, doc.y, { continued: true });
+          doc.font('Times-Roman').fillColor('#334155').text(`${propSummaryParts.join(' • ')}.`, { align: 'justify' });
+          doc.moveDown(0.5);
         }
-      ];
+      }
 
-      const clausesToPrint = (order.legalData?.clauses && order.legalData.clauses.length > 0)
-        ? order.legalData.clauses
-        : (order.clauses || defaultClauses);
+      // Clauses / Affirmations (prefer AI clauses; otherwise compose formal clauses from real block4 + declarations)
+      let clausesToPrint: Array<{ title: string; body: string }> = [];
+      if (Array.isArray(order.legalData?.clauses) && order.legalData.clauses.length > 0) {
+        clausesToPrint = order.legalData.clauses.map((c: any, idx: number) => ({
+          title: c.title || `CLAUSE ${idx + 1}`,
+          body: safePdfStr(c.body || c.text || c)
+        }));
+      } else if (Array.isArray(order.clauses) && order.clauses.length > 0) {
+        clausesToPrint = order.clauses.map((c: any, idx: number) => ({
+          title: c.title || `CLAUSE ${idx + 1}`,
+          body: safePdfStr(c.body || c.text || c)
+        }));
+      } else {
+        const renderedCoreNorm = new Set([
+          'state', 'stateut', 'stampdutypaidby', 'stamppapermode', 'stamppaperoverride',
+          'stampdutyvalue', 'stampdutyamount', 'executiondate', 'executionplace',
+          'verificationdate', 'verificationplace', 'fullname', 'name', 'entitytype',
+          'fatherhusbandname', 'age', 'dob', 'ageordob', 'pan', 'pannumber', 'phone',
+          'email', 'address', 'fulladdress', 'witnesses'
+        ]);
+        const extraParticularParts: string[] = [];
+        nestedCtx.block4Entries.forEach((entry) => {
+          const nk = normalizePdfDedupKey(entry.key);
+          if (renderedCoreNorm.has(nk)) return;
+          if (Array.isArray(entry.value)) {
+            entry.value.forEach((pt: any, idx: number) => {
+              const s = safePdfStr(pt).trim();
+              if (s) {
+                clausesToPrint.push({
+                  title: `${entry.label} (${idx + 1})`,
+                  body: s
+                });
+              }
+            });
+          } else {
+            const valStr = safePdfStr(entry.value).trim();
+            if (valStr) extraParticularParts.push(`${entry.label}: ${valStr}`);
+          }
+        });
 
-      clausesToPrint.forEach((cl: any, index: number) => {
-        ensurePageSpace(70);
+        if (extraParticularParts.length > 0) {
+          clausesToPrint.unshift({
+            title: isAffidavitDoc ? 'Particulars & Solemn Statement' : 'Subject Matter & Material Particulars',
+            body: `${isAffidavitDoc ? 'That the Deponent hereby declares and affirms the following material particulars: ' : 'The material particulars governing this instrument are recorded as follows: '}${extraParticularParts.join('; ')}.`
+          });
+        }
+
+        confirmedDeclarationTexts.forEach((declText) => {
+          clausesToPrint.push({
+            title: isAffidavitDoc ? `Affirmation ${clausesToPrint.length + 1}` : `Covenant ${clausesToPrint.length + 1}`,
+            body: declText.endsWith('.') ? declText : `${declText}.`
+          });
+        });
+
+        if (clausesToPrint.length === 0) {
+          clausesToPrint = isAffidavitDoc
+            ? [
+                { title: 'Identity & Competency', body: 'That I am a citizen of India and competent to swear and execute this Affidavit on oath.' },
+                { title: 'Truth & Bona Fides', body: 'That the statements and particulars set forth hereinabove are true, correct, and made in good faith for lawful record and statutory compliance.' },
+                { title: 'Non-Concealment', body: 'That nothing material has been concealed or misrepresented herein, and this Affidavit is executed voluntarily without any coercion or undue influence.' }
+              ]
+            : [
+                { title: 'Purpose & Undertakings', body: 'All representations, conditions, and covenants recorded herein shall remain binding and enforceable under applicable Indian law.' },
+                { title: 'Statutory Compliance', body: 'All applicable central, state, and local statutory requirements shall be duly complied with.' },
+                { title: 'Jurisdiction', body: `Any dispute arising out of this instrument shall be subject to the exclusive jurisdiction of competent courts at ${execPlace}.` }
+              ];
+        }
+      }
+
+      clausesToPrint.forEach((cl, index) => {
+        ensurePageSpace(55);
         const title = cl.title || `CLAUSE ${index + 1}`;
-        const body = cl.body || cl.text || String(cl);
+        const body = cl.body || '';
         doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(`${index + 1}. ${title}: `, 45, doc.y, { continued: true });
         doc.font('Times-Roman').fillColor('#334155').text(body, { align: 'justify' });
-        doc.moveDown(0.55);
+        doc.moveDown(0.5);
       });
 
-      // Checkboxes / Confirmed Declarations & Amenities
-      if (inspection.checkboxes.length > 0) {
-        ensurePageSpace(90);
-        doc.moveDown(0.3);
-        doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text('CONFIRMED DECLARATIONS, AMENITIES & SUBMITTED OPTIONS:');
-        doc.moveDown(0.25);
-        inspection.checkboxes.forEach((cb) => {
-          ensurePageSpace(28);
-          doc.font('Times-Roman').fontSize(8.8).fillColor('#334155').text(
-            `${cb.checked ? '[YES]' : '[NO ]'} ${cb.label} — ${cb.checked ? 'Confirmed' : 'Not Selected'}`,
-            50,
-            doc.y
-          );
-        });
-        doc.moveDown(0.6);
-      }
-
-      // Schedule of Additional Unique Submitted Form Particulars (Zero Duplicate Values/Keys)
-      const renderedCoreKeysNorm = new Set([
-        'documentcategory', 'rentcategory', 'leasecategory', 'agreementcategory', 'state', 'stateut',
-        'stateorut', 'unionterritory', 'jurisdictionstate', 'purposeoftenancy', 'specificpurpose',
-        'tenancypurpose', 'purpose', 'stamppapermode', 'stampprocurementmode', 'procurementmode',
-        'stamppapervalue', 'stampdutyvalue', 'stampdutyamount', 'stampvalue', 'stampdutypaidby',
-        'stamppaidby', 'costpaidby', 'executiondate', 'agreementdate', 'executionplace',
-        'placeofexecution', 'city', 'landlordentitytype', 'lessorentitytype', 'firstpartyentitytype',
-        'party1entitytype', 'party1fullname', 'landlordname', 'lessorname', 'firstpartyname',
-        'firstparty', 'clientname', 'applicantname', 'party1relativename', 'landlordfathername',
-        'lessorfathername', 'party1age', 'landlordage', 'party1address', 'landlordaddress',
-        'lessoraddress', 'party1phone', 'landlordphone', 'landlordmobile', 'clientphone',
-        'party1email', 'landlordemail', 'lessoremail', 'clientemail', 'party1aadhaar',
-        'landlordaadhaar', 'party1pan', 'landlordpan', 'party1pincode', 'landlordpincode',
-        'party1poa', 'signedbypoa', 'party1poaholdername', 'poaholdername', 'poadetails',
-        'propertyownershipprooftype', 'proofofpropertyownertype', 'ownershipprooftype',
-        'lesseeentitytype', 'tenantentitytype', 'secondpartyentitytype', 'party2entitytype',
-        'party2fullname', 'tenantname', 'lesseename', 'secondpartyname', 'secondparty',
-        'party2relativename', 'tenantfathername', 'party2age', 'tenantage', 'party2address',
-        'tenantaddress', 'lesseeaddress', 'party2phone', 'tenantphone', 'tenantmobile',
-        'party2email', 'tenantemail', 'lesseeemail', 'party2aadhaar', 'tenantaadhaar',
-        'party2pan', 'tenantpan', 'party2pincode', 'tenantpincode', 'occupantdetails',
-        'familymemberdetails', 'occupants', 'rentedpropertyaddress', 'propertyaddress',
-        'premisesaddress', 'premisestype', 'propertytype', 'leasetenure', 'leaseduration',
-        'agreementdurationmonths', 'durationmonths', 'tenure', 'leasecommencementdate',
-        'commencementdate', 'startdate', 'leaseenddate', 'expirydate', 'enddate',
-        'monthlyrent', 'monthlyrentorconsideration', 'rentamount', 'rent', 'securitydeposit',
-        'depositamount', 'deposit', 'maintenancecharges', 'monthlymaintenance', 'lockinperiodmonths',
-        'lockinperiod', 'noticeperioddays', 'noticeperiod', 'utilitychargesborneby',
-        'electricitywatercharges', 'deponentname', 'reasonforaffidavit', 'oldname', 'newname',
-        'gapduration', 'educationalinstitution', 'declarationstatements',
-        'id', 'orderid', 'docketid', 'referencecode', 'formname', 'formtype', 'documenttitle',
-        'documenttype', 'category', 'subcategory', 'status', 'source', 'createdat', 'updatedat',
-        'receivedat', 'hmacverified', 'isdecrypted', 'signatureverified',
-        'structuredblocks', 'documentsections', 'maindocument', 'proofofdocument'
-      ]);
-
-      const renderedValuesNorm = new Set<string>();
-      [
-        order.id, order.formName, order.legalData?.documentTitle, state, execDate, execPlace,
-        duty, documentCategory, purposeOfTenancy, stampPaperMode, stampDutyPaidBy,
-        p1.fullName, order.clientName, p1EntityType, p1.relativeName, p1.age, p1.pan,
-        p1Aadhaar, p1.phone, order.clientPhone, p1Email, order.clientEmail,
-        p1.address, p1Pincode, p1PoaHolder, p1OwnershipProof,
-        p2?.fullName, p2EntityType, p2?.relativeName, p2?.age, p2?.pan,
-        p2Aadhaar, p2?.phone, p2Email, p2?.address, p2Pincode, formattedOccupants,
-        prop?.fullAddress, prop?.premisesType, prop?.monthlyRentOrConsideration,
-        prop?.securityDeposit, prop?.agreementDurationMonths, leaseTenure,
-        leaseCommencementDate, leaseEndDate, maintenanceCharges,
-        prop?.lockInPeriodMonths, prop?.noticePeriodDays, prop?.utilityChargesBorneBy,
-        aff?.deponentName, aff?.reasonForAffidavit, aff?.oldName,
-        aff?.newName, aff?.gapDuration, aff?.educationalInstitution
-      ].forEach((val) => {
-        const nv = normalizePdfDedupValue(val);
-        if (nv && nv.length >= 2) {
-          renderedValuesNorm.add(nv);
-        }
-      });
-
-      const seenScheduleLabels = new Set<string>();
-      const seenSchedulePairs = new Set<string>();
-      const extraSubmittedEntries: Array<{ label: string; value: string }> = [];
-
-      for (const sec of inspection.sections) {
-        for (const f of sec.fields) {
-          if (f.isEmpty) continue;
-          const nk = normalizePdfDedupKey(f.key);
-          const nl = normalizePdfDedupKey(f.label);
-          if (order.category !== 'registration' && renderedCoreKeysNorm.has(nk)) continue;
-
-          const rawStr = typeof f.value === 'object' ? JSON.stringify(f.value) : String(f.value);
-          if (rawStr.startsWith('data:') && rawStr.includes(';base64,')) continue;
-
-          const nv = normalizePdfDedupValue(rawStr);
-          if (!nv || nv === 'not provided' || nv === 'na' || nv === '—') continue;
-          if (order.category !== 'registration' && renderedValuesNorm.has(nv)) continue;
-          if (seenScheduleLabels.has(nl) || seenSchedulePairs.has(`${nl}:${nv}`) || seenSchedulePairs.has(nv)) continue;
-
-          seenScheduleLabels.add(nl);
-          seenSchedulePairs.add(`${nl}:${nv}`);
-          seenSchedulePairs.add(nv);
-          extraSubmittedEntries.push({ label: f.label, value: rawStr });
-        }
-      }
-
-      if (extraSubmittedEntries.length > 0) {
-        ensurePageSpace(80);
-        doc.moveDown(0.3);
-        doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text('SCHEDULE OF ADDITIONAL SUBMITTED PARTICULARS:');
-        doc.moveDown(0.25);
-        extraSubmittedEntries.forEach((entry) => {
-          ensurePageSpace(28);
-          doc.font('Times-Bold').fontSize(8.8).fillColor('#1e293b').text(`• ${entry.label}: `, 50, doc.y, { continued: true });
-          doc.font('Times-Roman').fillColor('#334155').text(entry.value, { align: 'left' });
-        });
-        doc.moveDown(0.6);
-      }
-
-      // Signature Block
-      ensurePageSpace(140);
-
-      doc.moveDown(1.1);
-      doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(
-        'IN WITNESS WHEREOF, the First Party and the Second Party have set their respective hands and seals hereunto on the day, month, and year first above written:'
+      // Verification Paragraph (for Affidavits / Verified Declarations)
+      const verClauseText = pickVal(
+        order.legalData?.verificationClause,
+        isAffidavitDoc
+          ? `VERIFICATION: Verified at ${nestedCtx.verificationPlace || execPlace}, ${state} on this ${nestedCtx.verificationDate || execDate} that the contents of paragraphs 1 to ${clausesToPrint.length} of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom.`
+          : ''
       );
-      doc.moveDown(2.2);
+      if (verClauseText) {
+        ensurePageSpace(55);
+        doc.moveDown(0.3);
+        doc.font('Times-Roman').fontSize(9.5).fillColor('#1e293b').text(verClauseText, { align: 'justify' });
+        doc.moveDown(0.6);
+      }
+
+      // Closing & Signatures
+      ensurePageSpace(120);
+      doc.moveDown(0.6);
+      const defaultClosing = submittedWitnesses.length > 0
+        ? `IN WITNESS WHEREOF, ${hasValidP2 ? 'the parties hereto have' : 'the Executant has'} set their respective hands hereunto at ${execPlace} on this ${execDate} in the presence of the witnesses named below:`
+        : isAffidavitDoc
+        ? `Solemnly affirmed and signed by the Deponent at ${execPlace}, ${state} on this ${execDate}.`
+        : hasValidP2
+        ? `IN WITNESS WHEREOF, the First Party and the Second Party have executed and signed this instrument at ${execPlace}, ${state} on this ${execDate}.`
+        : `IN WITNESS WHEREOF, the Executant has signed and executed this instrument at ${execPlace}, ${state} on this ${execDate}.`;
+
+      const closingStatement = pickVal(order.legalData?.closingStatement) || defaultClosing;
+      doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(closingStatement, { align: 'justify' });
+      doc.moveDown(2.0);
 
       const sigY = doc.y;
+      if (hasValidP2 && p2) {
+        doc.moveTo(45, sigY + 15).lineTo(220, sigY + 15).lineWidth(0.8).stroke('#334155');
+        doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(p1.fullName, 45, sigY + 22);
+        doc.font('Helvetica').fontSize(8).fillColor('#64748b').text('FIRST PARTY (Executant)', 45, sigY + 34);
 
-      // Executant Signature
-      doc.moveTo(45, sigY + 15).lineTo(220, sigY + 15).lineWidth(0.8).stroke('#334155');
-      doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(p1.fullName || order.clientName || 'First Party', 45, sigY + 22);
-      doc.font('Helvetica').fontSize(8).fillColor('#64748b').text('FIRST PARTY (Executant)', 45, sigY + 34);
-
-      // Acceptor Signature
-      doc.moveTo(375, sigY + 15).lineTo(550, sigY + 15).lineWidth(0.8).stroke('#334155');
-      doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(p2?.fullName || 'Second Party', 375, sigY + 22, { align: 'right', width: 175 });
-      doc.font('Helvetica').fontSize(8).fillColor('#64748b').text('SECOND PARTY (Acceptor)', 375, sigY + 34, { align: 'right', width: 175 });
-
-      // Witness Section
-      doc.y = sigY + 55;
-      ensurePageSpace(65);
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor('#334155').text('WITNESSES:');
-      doc.font('Times-Roman').fontSize(8).fillColor('#64748b');
-      const submittedWitnesses = order.legalData?.witnesses || raw.witnesses;
-      if (Array.isArray(submittedWitnesses) && submittedWitnesses.length > 0) {
-        submittedWitnesses.forEach((w: any, idx: number) => {
-          doc.text(
-            `${idx + 1}. Name: ${w.name || '_______________________'}  Address: ${w.address || '_________________________________'}${w.phone ? `  Phone: ${w.phone}` : ''}`,
-            45,
-            doc.y + 4
-          );
-        });
+        doc.moveTo(375, sigY + 15).lineTo(550, sigY + 15).lineWidth(0.8).stroke('#334155');
+        doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(p2.fullName || 'Second Party', 375, sigY + 22, { align: 'right', width: 175 });
+        doc.font('Helvetica').fontSize(8).fillColor('#64748b').text('SECOND PARTY (Acceptor)', 375, sigY + 34, { align: 'right', width: 175 });
       } else {
-        doc.text('1. Name: _______________________  Address: _________________________________', 45, doc.y + 4);
-        doc.text('2. Name: _______________________  Address: _________________________________', 45, doc.y + 16);
+        doc.moveTo(355, sigY + 15).lineTo(550, sigY + 15).lineWidth(0.8).stroke('#334155');
+        doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(p1.fullName, 355, sigY + 22, { align: 'center', width: 195 });
+        doc.font('Helvetica').fontSize(8).fillColor('#64748b').text(isAffidavitDoc ? 'DEPONENT' : 'EXECUTANT / DECLARANT', 355, sigY + 34, { align: 'center', width: 195 });
+      }
+
+      // Witnesses — rendered ONLY if real witness details were submitted
+      if (submittedWitnesses.length > 0) {
+        doc.y = sigY + 55;
+        ensurePageSpace(65);
+        doc.font('Helvetica-Bold').fontSize(8.5).fillColor('#334155').text('WITNESSES:');
+        doc.font('Times-Roman').fontSize(8.5).fillColor('#475569');
+        submittedWitnesses.forEach((w, idx) => {
+          const wParts = [w.name];
+          if (w.address) wParts.push(`Address: ${w.address}`);
+          if (w.phone) wParts.push(`Phone: ${w.phone}`);
+          doc.text(`${idx + 1}. ${wParts.join('  •  ')}`, 45, doc.y + 4);
+        });
       }
 
       // Add multi-page footers cleanly across every generated page

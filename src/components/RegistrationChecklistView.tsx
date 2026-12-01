@@ -8,6 +8,7 @@
 
 import React, { useState } from 'react';
 import { Order, RegistrationDocumentChecklist } from '../types';
+import { extractNestedOrderContext } from '../utils/formFieldExtractor';
 import { 
   Building2, 
   CreditCard, 
@@ -84,19 +85,42 @@ export const RegistrationChecklistView: React.FC<RegistrationChecklistViewProps>
     onUpdateOrder(updatedOrder);
   };
 
+  const nestedCtx = extractNestedOrderContext(order);
+  const pickDossier = (...vals: Array<string | undefined | null>) => {
+    for (const v of vals) {
+      if (typeof v === 'string' && v.trim() && !/^(client|customer|not provided|n\/a|na|unknown|none|null|-+)$/i.test(v.trim())) {
+        return v.trim();
+      }
+    }
+    return '';
+  };
+
+  const resolvedApplicantName = pickDossier(regData.applicantName, nestedCtx.party1.fullName, nestedCtx.clientName, order.clientName) || 'Applicant';
+  const resolvedPhone = pickDossier(regData.contactNumber, nestedCtx.party1.phone, nestedCtx.clientPhone, order.clientPhone) || 'Not Provided';
+  const resolvedEmail = pickDossier(regData.email, nestedCtx.party1.email, nestedCtx.clientEmail, order.clientEmail) || 'Not Provided';
+  const resolvedPan = pickDossier(regData.panNumber, nestedCtx.party1.pan) || 'Not Provided';
+  const resolvedAadhaar = pickDossier(regData.aadhaarNumber, nestedCtx.party1.aadhaar) || 'Not Provided';
+  const resolvedConstitution = pickDossier(regData.constitutionType, nestedCtx.party1.entityType);
+  const resolvedBusinessAddress = pickDossier(regData.businessAddress, nestedCtx.party1.address);
+
   const handleCompleteFiling = () => {
     const updatedOrder: Order = {
       ...order,
       status: 'completed',
       registrationData: {
         ...regData,
+        applicantName: resolvedApplicantName,
+        contactNumber: resolvedPhone,
+        email: resolvedEmail,
+        panNumber: resolvedPan !== 'Not Provided' ? resolvedPan : regData.panNumber,
+        aadhaarNumber: resolvedAadhaar !== 'Not Provided' ? resolvedAadhaar : regData.aadhaarNumber,
         officerNotes,
         filingAckNumber: ackNumber || `ACK-${Date.now()}`
       },
       updatedAt: new Date().toISOString()
     };
     onUpdateOrder(updatedOrder);
-    onSendNotification(`✅ *COMPLIANCE DOSSIER COMPLETED*\n• Lead ID: ${order.id}\n• Client: ${regData.applicantName}\n• Service: ${regData.serviceTitle}\n• Ack/ARN: ${ackNumber || 'Generated'}`);
+    onSendNotification(`✅ *COMPLIANCE DOSSIER COMPLETED*\n• Lead ID: ${order.id}\n• Client: ${resolvedApplicantName}\n• Service: ${regData.serviceTitle}\n• Ack/ARN: ${ackNumber || 'Generated'}`);
   };
 
   const verifiedCount = checklist.filter(d => d.verified).length;
@@ -120,7 +144,7 @@ export const RegistrationChecklistView: React.FC<RegistrationChecklistViewProps>
             {regData.serviceTitle}
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Client: <strong className="text-slate-800">{regData.applicantName}</strong> • Phone: <strong className="text-slate-800">{regData.contactNumber}</strong> • Email: {regData.email}
+            Client: <strong className="text-slate-800">{resolvedApplicantName}</strong> • Phone: <strong className="text-slate-800">{resolvedPhone}</strong> • Email: {resolvedEmail}
           </p>
         </div>
 
@@ -156,23 +180,23 @@ export const RegistrationChecklistView: React.FC<RegistrationChecklistViewProps>
             <div className="space-y-2.5 text-xs">
               <div className="flex justify-between py-1 border-b border-gray-100">
                 <span className="text-slate-500">Applicant Full Name:</span>
-                <span className="font-semibold text-slate-900">{regData.applicantName}</span>
+                <span className="font-semibold text-slate-900">{resolvedApplicantName}</span>
               </div>
               <div className="flex justify-between py-1 border-b border-gray-100">
                 <span className="text-slate-500">Income Tax PAN:</span>
-                <span className="font-mono font-bold text-slate-900">{regData.panNumber}</span>
+                <span className="font-mono font-bold text-slate-900">{resolvedPan}</span>
               </div>
               <div className="flex justify-between py-1 border-b border-gray-100">
                 <span className="text-slate-500">Aadhaar (UIDAI):</span>
-                <span className="font-mono text-slate-900">{regData.aadhaarNumber}</span>
+                <span className="font-mono text-slate-900">{resolvedAadhaar}</span>
               </div>
               <div className="flex justify-between py-1 border-b border-gray-100">
                 <span className="text-slate-500">Registered Phone:</span>
-                <span className="font-semibold text-slate-900">{regData.contactNumber}</span>
+                <span className="font-semibold text-slate-900">{resolvedPhone}</span>
               </div>
               <div className="flex justify-between py-1 border-b border-gray-100">
                 <span className="text-slate-500">Email Address:</span>
-                <span className="text-slate-900">{regData.email}</span>
+                <span className="text-slate-900">{resolvedEmail}</span>
               </div>
               {regData.taxYearOrAssessmentYear && (
                 <div className="flex justify-between py-1">
@@ -184,7 +208,7 @@ export const RegistrationChecklistView: React.FC<RegistrationChecklistViewProps>
           </div>
 
           {/* Business & Commercial Profile (if available) */}
-          {(regData.businessName || regData.constitutionType || regData.businessAddress) && (
+          {(regData.businessName || resolvedConstitution || resolvedBusinessAddress) && (
             <div className="bg-white rounded-xl border border-gray-200 p-5 shadow-xs">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600 mb-3 flex items-center gap-2">
                 <Building2 className="w-4 h-4 text-blue-600" />
@@ -197,10 +221,10 @@ export const RegistrationChecklistView: React.FC<RegistrationChecklistViewProps>
                     <span className="font-semibold text-slate-900">{regData.businessName}</span>
                   </div>
                 )}
-                {regData.constitutionType && (
+                {resolvedConstitution && (
                   <div className="flex justify-between py-1 border-b border-gray-100">
                     <span className="text-slate-500">Constitution:</span>
-                    <span className="font-semibold text-slate-900">{regData.constitutionType}</span>
+                    <span className="font-semibold text-slate-900">{resolvedConstitution}</span>
                   </div>
                 )}
                 {regData.annualTurnover && (
@@ -209,10 +233,10 @@ export const RegistrationChecklistView: React.FC<RegistrationChecklistViewProps>
                     <span className="font-semibold text-slate-900">{regData.annualTurnover}</span>
                   </div>
                 )}
-                {regData.businessAddress && (
+                {resolvedBusinessAddress && (
                   <div className="py-1">
                     <span className="text-slate-500 block mb-0.5">Principal Business Address:</span>
-                    <span className="text-slate-800 leading-snug">{regData.businessAddress}</span>
+                    <span className="text-slate-800 leading-snug">{resolvedBusinessAddress}</span>
                   </div>
                 )}
               </div>

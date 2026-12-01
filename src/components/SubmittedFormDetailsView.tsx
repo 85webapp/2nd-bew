@@ -29,6 +29,24 @@ interface SubmittedFormDetailsViewProps {
   order: Order;
 }
 
+function formatReadableInlineValue(v: any): string {
+  if (v === undefined || v === null) return '—';
+  if (typeof v === 'boolean') return v ? 'Yes' : 'No';
+  if (typeof v === 'string' || typeof v === 'number') return String(v);
+  if (Array.isArray(v)) {
+    return v.map((item) => formatReadableInlineValue(item)).filter((s) => s && s !== '—').join(', ') || '—';
+  }
+  if (typeof v === 'object') {
+    if ('value' in v && v.value !== undefined) return formatReadableInlineValue(v.value);
+    if ('label' in v && v.label !== undefined) return String(v.label);
+    return Object.entries(v)
+      .filter(([, sv]) => !isValueEmpty(sv))
+      .map(([sk, sv]) => `${humanizeFieldName(sk)}: ${formatReadableInlineValue(sv)}`)
+      .join(' • ') || '—';
+  }
+  return String(v);
+}
+
 function renderStructuredValue(val: any): React.ReactNode {
   if (isValueEmpty(val)) {
     return null;
@@ -52,36 +70,32 @@ function renderStructuredValue(val: any): React.ReactNode {
   }
 
   if (typeof val === 'boolean') {
-    return <span>{val ? 'Yes (Checked)' : 'No (Unchecked)'}</span>;
+    return <span>{val ? 'Yes' : 'No'}</span>;
   }
 
   if (Array.isArray(val)) {
     return (
       <div className="space-y-2 w-full">
         {val.map((item, idx) => {
-          if (item === null || item === undefined || item === '') return null;
+          if (isValueEmpty(item) && typeof item !== 'boolean') return null;
           if (typeof item === 'object' && !Array.isArray(item)) {
             return (
               <div
                 key={idx}
                 className="rounded-md border border-slate-200 bg-white p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs"
               >
-                {Object.entries(item).map(([subK, subV]) => (
-                  <div key={subK}>
-                    <span className="text-[11px] font-semibold text-slate-500 block">
-                      {humanizeFieldName(subK)}
-                    </span>
-                    <span className="font-semibold text-slate-900 break-words">
-                      {isValueEmpty(subV) && typeof subV !== 'boolean'
-                        ? '—'
-                        : typeof subV === 'boolean'
-                        ? (subV ? '☑ Ticked' : '☐ Not Ticked')
-                        : typeof subV === 'object'
-                        ? JSON.stringify(subV)
-                        : String(subV)}
-                    </span>
-                  </div>
-                ))}
+                {Object.entries(item)
+                  .filter(([, subV]) => !isValueEmpty(subV) || typeof subV === 'boolean')
+                  .map(([subK, subV]) => (
+                    <div key={subK}>
+                      <span className="text-[11px] font-semibold text-slate-500 block">
+                        {humanizeFieldName(subK)}
+                      </span>
+                      <span className="font-semibold text-slate-900 break-words">
+                        {formatReadableInlineValue(subV)}
+                      </span>
+                    </div>
+                  ))}
               </div>
             );
           }
@@ -90,7 +104,7 @@ function renderStructuredValue(val: any): React.ReactNode {
               key={idx}
               className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900"
             >
-              {idx + 1}. {String(item)}
+              {idx + 1}. {formatReadableInlineValue(item)}
             </div>
           );
         })}
@@ -101,22 +115,18 @@ function renderStructuredValue(val: any): React.ReactNode {
   if (typeof val === 'object') {
     return (
       <div className="rounded-md border border-slate-200 bg-white p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs w-full">
-        {Object.entries(val).map(([subK, subV]) => (
-          <div key={subK}>
-            <span className="text-[11px] font-semibold text-slate-500 block">
-              {humanizeFieldName(subK)}
-            </span>
-            <span className="font-semibold text-slate-900 break-words">
-              {isValueEmpty(subV) && typeof subV !== 'boolean'
-                ? '—'
-                : typeof subV === 'boolean'
-                ? (subV ? '☑ Ticked' : '☐ Not Ticked')
-                : typeof subV === 'object'
-                ? JSON.stringify(subV)
-                : String(subV)}
-            </span>
-          </div>
-        ))}
+        {Object.entries(val)
+          .filter(([, subV]) => !isValueEmpty(subV) || typeof subV === 'boolean')
+          .map(([subK, subV]) => (
+            <div key={subK}>
+              <span className="text-[11px] font-semibold text-slate-500 block">
+                {humanizeFieldName(subK)}
+              </span>
+              <span className="font-semibold text-slate-900 break-words">
+                {formatReadableInlineValue(subV)}
+              </span>
+            </div>
+          ))}
       </div>
     );
   }

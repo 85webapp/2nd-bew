@@ -11,11 +11,12 @@
  * - Full printable agreement rendered cleanly below
  */
 
-import React, { useState } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { Order } from '../types';
 import { DocumentRenderer, DocumentErrorBoundary } from './DocumentRenderer';
 import { RegistrationChecklistView } from './RegistrationChecklistView';
 import { SubmittedFormDetailsView } from './SubmittedFormDetailsView';
+import { extractNestedOrderContext } from '../utils/formFieldExtractor';
 import { 
   ArrowLeft, 
   Printer, 
@@ -41,10 +42,13 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
   onSendNotification
 }) => {
   const [viewSection, setViewSection] = useState<'all' | 'form' | 'document'>('all');
+  const nestedCtx = useMemo(() => extractNestedOrderContext(order), [order]);
   const isLegal = order.category === 'legal';
   const hasStamp = Boolean(order.stampData?.verified);
-  const stateName = order.state || order.legalData?.state || order.rawPayload?.state || 'NCT of Delhi';
-  const stampDuty = order.stampDutyValue;
+  const stateName = nestedCtx.state || order.state || order.legalData?.state || order.rawPayload?.state || 'NCT of Delhi';
+  const stampDuty = nestedCtx.stampDutyValue || order.stampDutyValue;
+  const displayEmail = nestedCtx.clientEmail || order.clientEmail;
+  const displayPhone = nestedCtx.clientPhone || (order.clientPhone && order.clientPhone !== 'Not Provided' ? order.clientPhone : '');
 
   const isPdfOrDoc = (url: string, kind?: string) => {
     if (kind === 'pdf' || kind === 'file') return true;
@@ -82,6 +86,44 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
   const activeOverlay = hasUploadedStamp && preferOverlay;
   const [isAiFormatting, setIsAiFormatting] = useState(false);
   const [aiFormatStatus, setAiFormatStatus] = useState<string | null>(null);
+  const autoFormattedIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (!isLegal || order.legalData?.aiFormatted || !onUpdateOrder) return;
+    if (!order.id || autoFormattedIdsRef.current.has(order.id)) return;
+    autoFormattedIdsRef.current.add(order.id);
+
+    let cancelled = false;
+    (async () => {
+      try {
+        setIsAiFormatting(true);
+        const res = await fetch('/api/ai/draft-legal', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ order, forceRegenerate: false })
+        });
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (cancelled || !data?.success || !data?.legalData) return;
+        onUpdateOrder({
+          ...order,
+          legalData: {
+            ...(order.legalData || ({} as any)),
+            ...data.legalData
+          },
+          updatedAt: new Date().toISOString()
+        });
+      } catch {
+        // Silent fallback to structured template rendering
+      } finally {
+        if (!cancelled) setIsAiFormatting(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [order.id, isLegal, order.legalData?.aiFormatted]);
 
   const handleRunAiLegalFormat = async () => {
     if (!onUpdateOrder) return;
@@ -233,12 +275,21 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
               <span className="text-slate-400">State:</span>{' '}
               <strong className="text-slate-900">{stateName}</strong>
             </div>
-            {order.clientEmail && (
+            {displayEmail && (
               <>
                 <span className="text-slate-300">•</span>
                 <div>
                   <span className="text-slate-400">Email:</span>{' '}
-                  <strong className="text-slate-900">{order.clientEmail}</strong>
+                  <strong className="text-slate-900">{displayEmail}</strong>
+                </div>
+              </>
+            )}
+            {displayPhone && (
+              <>
+                <span className="text-slate-300">•</span>
+                <div>
+                  <span className="text-slate-400">Phone:</span>{' '}
+                  <strong className="text-slate-900">{displayPhone}</strong>
                 </div>
               </>
             )}

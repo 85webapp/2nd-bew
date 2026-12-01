@@ -47,12 +47,8 @@ const CONSENT_STRIP_KEYS = new Set([
   'draft_reference_id',
   'proofofdocument',
   'proof_of_document',
-  'proofdocument',
-  'checkbox1',
-  'checkbox2',
-  'checkbox3',
-  'checkbox4',
-  'checkbox5',
+  'proofsummary',
+  'proof_summary',
   'allaccepted',
   'all_accepted'
 ]);
@@ -118,10 +114,10 @@ function extractLabel(val) {
   return undefined;
 }
 
-export function stripConsentFromOrderPayload(input) {
+export function stripConsentFromOrderPayload(input, insideFormBlock = false) {
   if (!input || typeof input !== 'object') return input;
   if (Array.isArray(input)) {
-    return input.map((item) => stripConsentFromOrderPayload(item));
+    return input.map((item) => stripConsentFromOrderPayload(item, insideFormBlock));
   }
 
   const out = {};
@@ -130,8 +126,24 @@ export function stripConsentFromOrderPayload(input) {
     if (CONSENT_STRIP_KEYS.has(nk)) {
       continue;
     }
+    if (nk === 'proofdocument' && v && typeof v === 'object') {
+      continue;
+    }
+    if (!insideFormBlock && CHECKBOX_SUB_KEYS.has(nk)) {
+      continue;
+    }
 
-    if (nk === 'checkboxes' && v && typeof v === 'object' && !Array.isArray(v)) {
+    const childInsideForm =
+      insideFormBlock ||
+      nk === 'blocks' ||
+      /^block\d+/.test(nk) ||
+      nk === 'declarations' ||
+      nk === 'clauses' ||
+      nk === 'formdata' ||
+      nk === 'fields' ||
+      nk === 'answers';
+
+    if (nk === 'checkboxes' && v && typeof v === 'object' && !Array.isArray(v) && !insideFormBlock) {
       const cleanedBoxes = {};
       for (const [bk, bv] of Object.entries(v)) {
         if (!CHECKBOX_SUB_KEYS.has(normKey(bk))) {
@@ -151,7 +163,7 @@ export function stripConsentFromOrderPayload(input) {
           const secLabel = normKey(sec.title || sec.name || sec.section || sec.type || sec.id || '');
           return !secLabel.includes('proofofdocument') && secLabel !== 'proofdocument' && !secLabel.includes('consentproof');
         })
-        .map((sec) => stripConsentFromOrderPayload(sec));
+        .map((sec) => stripConsentFromOrderPayload(sec, childInsideForm));
       if (keptSections.length > 0) {
         out[k] = keptSections;
       }
@@ -159,7 +171,7 @@ export function stripConsentFromOrderPayload(input) {
     }
 
     if (v && typeof v === 'object') {
-      out[k] = stripConsentFromOrderPayload(v);
+      out[k] = stripConsentFromOrderPayload(v, childInsideForm);
     } else {
       out[k] = v;
     }
