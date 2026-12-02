@@ -34,19 +34,27 @@ import {
   User, 
   Phone,
   KeyRound,
-  Inbox
+  Inbox,
+  RefreshCw,
+  AlertCircle
 } from 'lucide-react';
 
 interface OrdersViewProps {
   orders: Order[];
   onSelectOrderForView: (order: Order) => void;
   onOpenUnlocker?: () => void;
+  onRefreshOrders?: () => void;
+  isRefreshing?: boolean;
+  syncWarning?: string | null;
 }
 
 export const OrdersView: React.FC<OrdersViewProps> = ({
   orders,
   onSelectOrderForView,
-  onOpenUnlocker
+  onOpenUnlocker,
+  onRefreshOrders,
+  isRefreshing = false,
+  syncWarning = null
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<OrderCategory>('legal');
   const [searchQuery, setSearchQuery] = useState('');
@@ -77,13 +85,27 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       }
     }
 
-    // 3. Search query (null-safe across all fields)
+    // 3. Search query (null-safe across flat and nested fields)
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
-      const p1 = (order.legalData?.party1?.fullName || order.registrationData?.applicantName || order.clientName || '').toLowerCase();
+      const nestedCtx = extractNestedOrderContext(order);
+      const p1 = (
+        order.legalData?.party1?.fullName ||
+        order.registrationData?.applicantName ||
+        nestedCtx.party1.fullName ||
+        nestedCtx.clientName ||
+        order.clientName ||
+        ''
+      ).toLowerCase();
       const fn = (order.formName || '').toLowerCase();
       const id = (order.id || '').toLowerCase();
-      const phone = (order.clientPhone || '').toLowerCase();
+      const phone = (
+        order.legalData?.party1?.phone ||
+        nestedCtx.party1.phone ||
+        nestedCtx.clientPhone ||
+        order.clientPhone ||
+        ''
+      ).toLowerCase();
       if (!p1.includes(q) && !fn.includes(q) && !id.includes(q) && !phone.includes(q)) return false;
     }
 
@@ -184,10 +206,22 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             </div>
           )}
 
+          {onRefreshOrders && (
+            <button
+              onClick={onRefreshOrders}
+              disabled={isRefreshing}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-white hover:bg-slate-50 text-slate-700 border border-gray-300 transition-colors cursor-pointer disabled:opacity-50"
+              title="Refresh Orders from Main Database"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              <span className="hidden sm:inline">Refresh</span>
+            </button>
+          )}
+
           {onOpenUnlocker && (
             <button
               onClick={onOpenUnlocker}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 transition-colors"
+              className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 transition-colors cursor-pointer"
               title="Unlock Inbound Order from Website A"
             >
               <KeyRound className="w-3.5 h-3.5" />
@@ -197,6 +231,24 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         </div>
 
       </div>
+
+      {syncWarning && (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span className="truncate font-medium">Main Database Sync Notice: {syncWarning}</span>
+          </div>
+          {onRefreshOrders && (
+            <button
+              onClick={onRefreshOrders}
+              disabled={isRefreshing}
+              className="px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold shrink-0 cursor-pointer"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
 
       {/* 3. Orders List */}
       <div className="space-y-3.5">

@@ -5,13 +5,14 @@
  * Neon PostgreSQL Backend Storage for Main Document Orders
  * File: api/_neonMainDoc.js (underscore prefix keeps this helper private on Vercel)
  *
- * - Reads Neon PostgreSQL connection string strictly from server-side process.env
- *   (NEON_DATABASE_URL / NEON_POSTGRES_URL / MAIN_DOCUMENT_DATABASE_URL / DATABASE_URL / POSTGRES_URL).
+ * - Reads Main Document Neon PostgreSQL connection string strictly from server-side process.env
+ *   (DATABASE_URL / NEON_DATABASE_URL / NEON_POSTGRES_URL / MAIN_DOCUMENT_DATABASE_URL / POSTGRES_URL / ...).
+ * - Supports multi-candidate failover if the primary env host fails DNS/connection/auth.
  * - Never hardcodes any database URL, host, user, or password.
  * - Never exposes connection strings or credentials in logs or API responses.
  * - Automatically executes CREATE TABLE IF NOT EXISTS (and safe column migrations/indexes)
- *   on startup or first query so manual SQL creation and column typos are avoided.
- * - Strictly separates Main Document data from Proof of Document (Proof stays on Second Supabase).
+ *   AND adapts seamlessly to pre-existing `public.orders` schemas (UUID/INT IDs, missing unique indexes, extra NOT NULL cols).
+ * - Strictly separates Main Document data from Proof of Document (Proof stays on PROOF_DATABASE_URL).
  */
 
 import crypto from 'crypto';
@@ -21,15 +22,37 @@ const { Pool } = pg;
 
 const POOL_CACHE = new Map();
 const SCHEMA_READY_PROMISES = new Map();
+let LAST_WORKING_POOL_KEY = null;
 
 function stripWrappingQuotes(val) {
   let clean = String(val || '').trim();
+  if (!clean) return '';
+
+  // Handle pasted env assignments like DATABASE_URL="postgresql://..."
+  const assignMatch = clean.match(/^[A-Z0-9_]+\s*=\s*(.+)$/i);
+  if (assignMatch && !/^postgres(?:ql)?:\/\//i.test(clean)) {
+    clean = assignMatch[1].trim();
+  }
+
+  // Handle pasted Neon CLI strings like `psql 'postgresql://...'`
+  const psqlMatch = clean.match(/^psql\s+(['"]?)(postgres(?:ql)?:\/\/.+?)\1\s*$/i);
+  if (psqlMatch) {
+    clean = psqlMatch[2].trim();
+  }
+
   if (
     (clean.startsWith('"') && clean.endsWith('"')) ||
     (clean.startsWith("'") && clean.endsWith("'"))
   ) {
     clean = clean.slice(1, -1).trim();
   }
+
+  // Extract first postgres(ql):// URL if extra trailing flags were included
+  const urlMatch = clean.match(/postgres(?:ql)?:\/\/[^\s'"]+/i);
+  if (urlMatch) {
+    clean = urlMatch[0].trim();
+  }
+
   return clean;
 }
 
@@ -44,22 +67,34 @@ function isDeadSupabaseHost(hostname) {
   return /bqmkzqpreijgorruudpk\.supabase\.co/i.test(String(hostname || ''));
 }
 
-export function resolveNeonConnectionConfig() {
+export function resolveAllNeonConnectionConfigs() {
   const candidates = [
     ['DATABASE_URL', process.env.DATABASE_URL],
     ['NEON_DATABASE_URL', process.env.NEON_DATABASE_URL],
     ['NEON_POSTGRES_URL', process.env.NEON_POSTGRES_URL],
     ['MAIN_DOCUMENT_DATABASE_URL', process.env.MAIN_DOCUMENT_DATABASE_URL],
+    ['MAIN_DATABASE_URL', process.env.MAIN_DATABASE_URL],
+    ['MAIN_DB_URL', process.env.MAIN_DB_URL],
+    ['MAIN_NEON_DATABASE_URL', process.env.MAIN_NEON_DATABASE_URL],
+    ['FIRST_DATABASE_URL', process.env.FIRST_DATABASE_URL],
+    ['ORDERS_DATABASE_URL', process.env.ORDERS_DATABASE_URL],
+    ['NEON_DB_URL', process.env.NEON_DB_URL],
+    ['NEON_URL', process.env.NEON_URL],
     ['POSTGRES_URL', process.env.POSTGRES_URL],
     ['POSTGRES_PRISMA_URL', process.env.POSTGRES_PRISMA_URL],
     ['POSTGRES_URL_NON_POOLING', process.env.POSTGRES_URL_NON_POOLING],
     ['PG_CONNECTION_STRING', process.env.PG_CONNECTION_STRING],
-    ['POSTGRESQL_URL', process.env.POSTGRESQL_URL]
+    ['POSTGRESQL_URL', process.env.POSTGRESQL_URL],
+    ['SUPABASE_CONNECTION_STRING', process.env.SUPABASE_CONNECTION_STRING]
   ];
 
+  const resolved = [];
+  const seenUrls = new Set();
+
   for (const [envName, rawVal] of candidates) {
+    if (/proof|consent|second/i.test(envName)) continue;
     const clean = stripWrappingQuotes(rawVal);
-    if (!clean) continue;
+    if (!clean || seenUrls.has(clean)) continue;
 
     try {
       const parsed = new URL(clean);
@@ -69,29 +104,39 @@ export function resolveNeonConnectionConfig() {
       if (isDeadSupabaseHost(parsed.hostname)) {
         continue;
       }
-      return {
+      seenUrls.add(clean);
+      resolved.push({
         connectionString: clean,
         envName,
         hostname: parsed.hostname
-      };
+      });
     } catch {
       // Ignore malformed env values
     }
   }
 
-  return null;
+  return resolved;
+}
+
+export function resolveNeonConnectionConfig() {
+  const all = resolveAllNeonConnectionConfigs();
+  if (all.length === 0) return null;
+  if (LAST_WORKING_POOL_KEY) {
+    const preferred = all.find((c) => getPoolKey(c.connectionString) === LAST_WORKING_POOL_KEY);
+    if (preferred) return preferred;
+  }
+  return all[0];
 }
 
 export function isNeonMainDocConfigured() {
-  return Boolean(resolveNeonConnectionConfig()?.connectionString);
+  return resolveAllNeonConnectionConfigs().length > 0;
 }
 
 function getPoolKey(connectionString) {
   return crypto.createHash('sha256').update(connectionString, 'utf8').digest('hex').slice(0, 16);
 }
 
-function getOrCreateNeonPool() {
-  const cfg = resolveNeonConnectionConfig();
+function getOrCreatePoolForConfig(cfg) {
   if (!cfg) return null;
 
   const key = getPoolKey(cfg.connectionString);
@@ -105,46 +150,128 @@ function getOrCreateNeonPool() {
     isLocalHost = /^(localhost|127\.0\.0\.1|::1)$/i.test(u.hostname);
   } catch {}
 
-  let pool;
   try {
-    pool = new Pool({
+    const pool = new Pool({
       connectionString: cfg.connectionString,
       ssl: isLocalHost ? false : { rejectUnauthorized: false },
       max: 5,
       idleTimeoutMillis: 10000,
-      connectionTimeoutMillis: 4500,
-      query_timeout: 5000,
-      statement_timeout: 5000
+      connectionTimeoutMillis: 10000,
+      query_timeout: 12000,
+      statement_timeout: 12000
     });
 
     pool.on('error', (err) => {
       console.warn('[Neon PostgreSQL] Idle client warning:', redactConnectionCredentials(err?.message || 'Pool error'));
     });
-  } catch {
-    console.warn('[Neon PostgreSQL] DB not connected — mock active');
-    pool = {
-      query: async () => ({ rows: [], rowCount: 0 }),
-      connect: async () => ({ query: async () => ({ rows: [], rowCount: 0 }), release: () => {} }),
-      on: () => {}
-    };
-  }
 
-  POOL_CACHE.set(key, pool);
-  return { pool, key, cfg };
+    POOL_CACHE.set(key, pool);
+    return { pool, key, cfg };
+  } catch (err) {
+    console.warn(
+      `[Neon PostgreSQL] Pool creation failed (${cfg.envName}):`,
+      redactConnectionCredentials(err?.message || 'Pool init error')
+    );
+    return null;
+  }
 }
 
-/**
- * Automatically creates `public.orders` (and missing columns / indexes) on startup or first query.
- */
-export async function ensureMainDocumentTablesReady() {
-  const poolBundle = getOrCreateNeonPool();
-  if (!poolBundle) {
-    return { ok: false, configured: false, error: { message: 'Neon DATABASE_URL is not configured.' } };
+function isRetriableConnectionError(err) {
+  const code = String(err?.code || '').toUpperCase();
+  const msg = String(err?.message || '').toLowerCase();
+  if (
+    ['ENOTFOUND', 'ECONNREFUSED', 'ETIMEDOUT', 'EHOSTUNREACH', 'EAI_AGAIN', 'ECONNRESET', '57P01', '57P03', '28P01', '28000', '3D000'].includes(code)
+  ) {
+    return true;
+  }
+  return (
+    msg.includes('timeout') ||
+    msg.includes('enotfound') ||
+    msg.includes('econnrefused') ||
+    msg.includes('connection terminated') ||
+    msg.includes('password authentication failed') ||
+    msg.includes('does not exist')
+  );
+}
+
+const DESIRED_ORDER_COLUMNS = [
+  ['id', 'TEXT PRIMARY KEY'],
+  ['docket_id', 'TEXT'],
+  ['customer_name', 'TEXT'],
+  ['reference_code', 'TEXT'],
+  ['client_name', 'TEXT'],
+  ['client_phone', 'TEXT'],
+  ['client_email', 'TEXT'],
+  ['form_type', 'TEXT'],
+  ['form_name', 'TEXT'],
+  ['category', 'TEXT'],
+  ['state', 'TEXT'],
+  ['stamp_duty_value', 'NUMERIC DEFAULT 0'],
+  ['status', "TEXT DEFAULT 'received'"],
+  ['photo_url', 'TEXT'],
+  ['media_urls', "JSONB DEFAULT '[]'::jsonb"],
+  ['legal_data', 'JSONB'],
+  ['registration_data', 'JSONB'],
+  ['stamp_data', 'JSONB'],
+  ['structured_blocks', 'JSONB'],
+  ['raw_payload', 'JSONB'],
+  ['payload', 'JSONB'],
+  ['order_data', 'JSONB'],
+  ['data', 'JSONB'],
+  ['source', "TEXT DEFAULT 'Website A'"],
+  ['created_at', 'TIMESTAMPTZ DEFAULT NOW()'],
+  ['updated_at', 'TIMESTAMPTZ DEFAULT NOW()']
+];
+
+const SAFE_IDENTIFIER_RE = /^[a-z_][a-z0-9_]*$/i;
+
+async function inspectOrdersTableSchema(pool) {
+  const colRes = await pool.query(`
+    SELECT column_name, data_type, udt_name, is_nullable, column_default
+    FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'orders'
+    ORDER BY ordinal_position;
+  `);
+
+  const columnsMap = new Map();
+  for (const row of colRes.rows || []) {
+    if (row.column_name && SAFE_IDENTIFIER_RE.test(row.column_name)) {
+      columnsMap.set(row.column_name, {
+        columnName: row.column_name,
+        dataType: String(row.data_type || '').toLowerCase(),
+        udtName: String(row.udt_name || '').toLowerCase(),
+        isNullable: String(row.is_nullable || 'YES').toUpperCase() === 'YES',
+        hasDefault: row.column_default !== null && row.column_default !== undefined
+      });
+    }
   }
 
+  const idxRes = await pool.query(`
+    SELECT a.attname AS col_name
+    FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0]
+    WHERE n.nspname = 'public'
+      AND c.relname = 'orders'
+      AND (i.indisprimary OR i.indisunique)
+      AND i.indnatts = 1;
+  `);
+
+  const uniqueCols = new Set();
+  for (const row of idxRes.rows || []) {
+    if (row.col_name) uniqueCols.add(String(row.col_name));
+  }
+
+  return { columnsMap, uniqueCols };
+}
+
+async function ensureMainDocumentSchemaForBundle(poolBundle) {
   const { pool, key, cfg } = poolBundle;
   if (SCHEMA_READY_PROMISES.has(key)) {
-    return SCHEMA_READY_PROMISES.get(key);
+    const cached = await SCHEMA_READY_PROMISES.get(key);
+    if (cached?.ok) return cached;
+    SCHEMA_READY_PROMISES.delete(key);
   }
 
   const initPromise = (async () => {
@@ -180,47 +307,60 @@ export async function ensureMainDocumentTablesReady() {
         );
       `);
 
-      // Safely add any missing columns if an older `orders` table already existed in Neon
-      await pool.query(`
-        ALTER TABLE public.orders
-          ADD COLUMN IF NOT EXISTS docket_id TEXT,
-          ADD COLUMN IF NOT EXISTS customer_name TEXT,
-          ADD COLUMN IF NOT EXISTS reference_code TEXT,
-          ADD COLUMN IF NOT EXISTS client_name TEXT,
-          ADD COLUMN IF NOT EXISTS client_phone TEXT,
-          ADD COLUMN IF NOT EXISTS client_email TEXT,
-          ADD COLUMN IF NOT EXISTS form_type TEXT,
-          ADD COLUMN IF NOT EXISTS form_name TEXT,
-          ADD COLUMN IF NOT EXISTS category TEXT,
-          ADD COLUMN IF NOT EXISTS state TEXT,
-          ADD COLUMN IF NOT EXISTS stamp_duty_value NUMERIC DEFAULT 0,
-          ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'received',
-          ADD COLUMN IF NOT EXISTS photo_url TEXT,
-          ADD COLUMN IF NOT EXISTS media_urls JSONB DEFAULT '[]'::jsonb,
-          ADD COLUMN IF NOT EXISTS legal_data JSONB,
-          ADD COLUMN IF NOT EXISTS registration_data JSONB,
-          ADD COLUMN IF NOT EXISTS stamp_data JSONB,
-          ADD COLUMN IF NOT EXISTS structured_blocks JSONB,
-          ADD COLUMN IF NOT EXISTS raw_payload JSONB,
-          ADD COLUMN IF NOT EXISTS payload JSONB,
-          ADD COLUMN IF NOT EXISTS order_data JSONB,
-          ADD COLUMN IF NOT EXISTS data JSONB,
-          ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'Website A',
-          ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW(),
-          ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
-      `);
+      let schemaInfo = await inspectOrdersTableSchema(pool);
 
-      await pool.query(`CREATE INDEX IF NOT EXISTS idx_orders_created_at ON public.orders (created_at DESC);`);
-      await pool.query(`CREATE INDEX IF NOT EXISTS idx_orders_docket_id ON public.orders (docket_id);`);
+      const missingAlters = [];
+      for (const [colName, colDef] of DESIRED_ORDER_COLUMNS) {
+        if (!schemaInfo.columnsMap.has(colName)) {
+          const safeDef = colName === 'id' ? 'TEXT' : colDef;
+          missingAlters.push(`ADD COLUMN IF NOT EXISTS ${colName} ${safeDef}`);
+        }
+      }
 
-      return { ok: true, configured: true, envName: cfg.envName };
+      if (missingAlters.length > 0) {
+        try {
+          await pool.query(`ALTER TABLE public.orders ${missingAlters.join(', ')};`);
+        } catch {
+          // Run individually so one column quirk never blocks other columns
+          for (const clause of missingAlters) {
+            try {
+              await pool.query(`ALTER TABLE public.orders ${clause};`);
+            } catch {}
+          }
+        }
+        schemaInfo = await inspectOrdersTableSchema(pool);
+      }
+
+      const idCol = schemaInfo.columnsMap.get('id');
+      const idIsText = idCol && (idCol.dataType === 'text' || idCol.dataType.includes('char'));
+      if (idIsText && !schemaInfo.uniqueCols.has('id')) {
+        try {
+          await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_id_unique ON public.orders (id);`);
+          schemaInfo.uniqueCols.add('id');
+        } catch {
+          // If pre-existing duplicates prevent unique index, upsert falls back to SELECT -> UPDATE / INSERT
+        }
+      }
+
+      if (schemaInfo.columnsMap.has('created_at')) {
+        try {
+          await pool.query(`CREATE INDEX IF NOT EXISTS idx_orders_created_at ON public.orders (created_at DESC);`);
+        } catch {}
+      }
+      if (schemaInfo.columnsMap.has('docket_id')) {
+        try {
+          await pool.query(`CREATE INDEX IF NOT EXISTS idx_orders_docket_id ON public.orders (docket_id);`);
+        } catch {}
+      }
+
+      LAST_WORKING_POOL_KEY = key;
+      return { ok: true, configured: true, envName: cfg.envName, poolBundle, schemaInfo };
     } catch (err) {
-      // Clear cached promise so subsequent requests can retry initialization cleanly
       SCHEMA_READY_PROMISES.delete(key);
       return {
         ok: false,
         configured: true,
-        networkError: true,
+        networkError: isRetriableConnectionError(err),
         error: {
           message: redactConnectionCredentials(err?.message || 'Neon table initialization failed'),
           code: err?.code || undefined
@@ -231,6 +371,63 @@ export async function ensureMainDocumentTablesReady() {
 
   SCHEMA_READY_PROMISES.set(key, initPromise);
   return initPromise;
+}
+
+/**
+ * Automatically creates/verifies `public.orders` across candidate Neon env configs.
+ */
+export async function ensureMainDocumentTablesReady() {
+  const configs = resolveAllNeonConnectionConfigs();
+  if (configs.length === 0) {
+    return { ok: false, configured: false, error: { message: 'Neon DATABASE_URL is not configured.' } };
+  }
+
+  // Try last working config first
+  const ordered = [...configs];
+  if (LAST_WORKING_POOL_KEY) {
+    ordered.sort((a, b) => {
+      const ka = getPoolKey(a.connectionString) === LAST_WORKING_POOL_KEY ? 0 : 1;
+      const kb = getPoolKey(b.connectionString) === LAST_WORKING_POOL_KEY ? 0 : 1;
+      return ka - kb;
+    });
+  }
+
+  let lastFailure = null;
+  for (const cfg of ordered) {
+    const bundle = getOrCreatePoolForConfig(cfg);
+    if (!bundle) {
+      lastFailure = {
+        ok: false,
+        configured: true,
+        networkError: true,
+        error: { message: `Unable to initialize PostgreSQL pool from ${cfg.envName}.` }
+      };
+      continue;
+    }
+
+    const res = await ensureMainDocumentSchemaForBundle(bundle);
+    if (res.ok) {
+      return res;
+    }
+    lastFailure = res;
+    if (!res.networkError) {
+      return res;
+    }
+    console.warn(`[Neon PostgreSQL] Candidate ${cfg.envName} failed (${res.error?.message}); checking next candidate if any.`);
+  }
+
+  return lastFailure || {
+    ok: false,
+    configured: true,
+    networkError: true,
+    error: { message: 'Unable to connect to Neon PostgreSQL.' }
+  };
+}
+
+export function resetNeonMainDocCachesForTest() {
+  POOL_CACHE.clear();
+  SCHEMA_READY_PROMISES.clear();
+  LAST_WORKING_POOL_KEY = null;
 }
 
 function safeJsonParse(val) {
@@ -264,34 +461,56 @@ function toJsonParam(val, fallback = null) {
   return JSON.stringify(val);
 }
 
-const CONSENT_STRIP_KEYS = new Set([
-  'consentproof',
-  'consent_proof',
-  'proofdata',
-  'proof_data',
-  'consentcheckboxes',
-  'consent_checkboxes',
-  'consentdata',
-  'consent_data',
-  'consentlog',
-  'consent_log',
-  'consentmetadata',
-  'proofofdocument',
-  'proof_of_document',
-  'proofsummary',
-  'proof_summary',
-  'part2',
-  'allaccepted',
-  'all_accepted',
-  'noticeversion',
-  'notice_version',
-  'actionevent',
-  'action_event',
-  'consentid',
-  'consent_id',
-  'draftreferenceid',
-  'draft_reference_id'
-].map((k) => k.replace(/[^a-z0-9]/gi, '').toLowerCase()));
+function safeToIso(val, fallback) {
+  if (val) {
+    try {
+      const d = val instanceof Date ? val : new Date(val);
+      if (!Number.isNaN(d.getTime())) {
+        return d.toISOString();
+      }
+    } catch {}
+  }
+  if (fallback) {
+    try {
+      const d2 = fallback instanceof Date ? fallback : new Date(fallback);
+      if (!Number.isNaN(d2.getTime())) {
+        return d2.toISOString();
+      }
+    } catch {}
+  }
+  return new Date().toISOString();
+}
+
+const CONSENT_STRIP_KEYS = new Set(
+  [
+    'consentproof',
+    'consent_proof',
+    'proofdata',
+    'proof_data',
+    'consentcheckboxes',
+    'consent_checkboxes',
+    'consentdata',
+    'consent_data',
+    'consentlog',
+    'consent_log',
+    'consentmetadata',
+    'proofofdocument',
+    'proof_of_document',
+    'proofsummary',
+    'proof_summary',
+    'part2',
+    'allaccepted',
+    'all_accepted',
+    'noticeversion',
+    'notice_version',
+    'actionevent',
+    'action_event',
+    'consentid',
+    'consent_id',
+    'draftreferenceid',
+    'draft_reference_id'
+  ].map((k) => k.replace(/[^a-z0-9]/gi, '').toLowerCase())
+);
 
 const ROOT_CONSENT_CHECKBOX_KEYS = new Set(['checkbox1', 'checkbox2', 'checkbox3', 'checkbox4', 'checkbox5']);
 
@@ -417,7 +636,9 @@ function collectNestedScopes(root) {
       if (!v || typeof v !== 'object') continue;
       if (/proof|availableoptions|consent/i.test(k)) continue;
       if (
-        /^(blocks|sections|steps|structuredblocks|formdata|fields|answers|details|extrafields|maindocument|documentsections)$/i.test(k.replace(/[^a-z0-9]/gi, '')) ||
+        /^(blocks|sections|steps|structuredblocks|formdata|fields|answers|details|extrafields|maindocument|documentsections)$/i.test(
+          k.replace(/[^a-z0-9]/gi, '')
+        ) ||
         /^block\d+_/i.test(k)
       ) {
         queue.push(v);
@@ -487,7 +708,9 @@ export function mapNeonOrderRowToOrder(r) {
   const blocksMap =
     (p.Blocks && typeof p.Blocks === 'object' && !Array.isArray(p.Blocks) ? p.Blocks : null) ||
     (p.blocks && typeof p.blocks === 'object' && !Array.isArray(p.blocks) ? p.blocks : null) ||
-    (p.documentSections?.['Main Document']?.Blocks && typeof p.documentSections['Main Document'].Blocks === 'object' ? p.documentSections['Main Document'].Blocks : null) ||
+    (p.documentSections?.['Main Document']?.Blocks && typeof p.documentSections['Main Document'].Blocks === 'object'
+      ? p.documentSections['Main Document'].Blocks
+      : null) ||
     {};
   const b1 = blocksMap.block1_document_and_stamp_setup || {};
   const b2 = blocksMap.block2_first_party_details || {};
@@ -523,7 +746,7 @@ export function mapNeonOrderRowToOrder(r) {
 
   const allSearchContainers = [...nestedFormContainers, ...(resolvedBlocks ? [resolvedBlocks] : [])];
 
-  const resolvedId = r.docket_id || p.id || p.orderId || r.id;
+  const resolvedId = r.docket_id || p.id || p.orderId || r.reference_code || r.id;
   const resolvedClientName =
     pickNonGenericName(
       r.client_name,
@@ -690,14 +913,17 @@ export function mapNeonOrderRowToOrder(r) {
     p.party2Name,
     p.secondParty,
     p.tenantName,
-    extractFieldFromNestedContainers(
-      allSearchContainers,
-      /^(party.?2.?name|second.?party|tenant.?name|buyer.?name|licensee.?name)$/i
-    )
+    extractFieldFromNestedContainers(allSearchContainers, /^(party.?2.?name|second.?party|tenant.?name|buyer.?name|licensee.?name)$/i)
   );
 
-  // Filter out empty or placeholder witnesses
-  const rawWits = safeJsonParse(rLegal?.witnesses) || rLegal?.witnesses || safeJsonParse(pLegal?.witnesses) || pLegal?.witnesses || safeJsonParse(p.witnesses) || p.witnesses || b5.witnesses;
+  const rawWits =
+    safeJsonParse(rLegal?.witnesses) ||
+    rLegal?.witnesses ||
+    safeJsonParse(pLegal?.witnesses) ||
+    pLegal?.witnesses ||
+    safeJsonParse(p.witnesses) ||
+    p.witnesses ||
+    b5.witnesses;
   const cleanedWitnesses = Array.isArray(rawWits)
     ? rawWits.filter((w) => {
         if (typeof w === 'string') return !isPlaceholderWitnessVal(w);
@@ -721,11 +947,16 @@ export function mapNeonOrderRowToOrder(r) {
     ...(p1EntityType ? { entityType: p1EntityType } : {})
   };
 
-  const rawParty2 = existingBaseLegal?.party2 || safeJsonParse(p.party2) || (resolvedParty2Name ? { fullName: resolvedParty2Name, phone: '', email: '', address: '' } : undefined);
+  const rawParty2 =
+    existingBaseLegal?.party2 ||
+    safeJsonParse(p.party2) ||
+    (resolvedParty2Name ? { fullName: resolvedParty2Name, phone: '', email: '', address: '' } : undefined);
   const hasRealParty2 = Boolean(
     rawParty2 &&
       typeof rawParty2 === 'object' &&
-      Object.values(rawParty2).some((v) => typeof v === 'string' && v.trim() && !/^(second party|none|na|n\/a|not provided)$/i.test(v.trim()))
+      Object.values(rawParty2).some(
+        (v) => typeof v === 'string' && v.trim() && !/^(second party|none|na|n\/a|not provided)$/i.test(v.trim())
+      )
   );
 
   const baseLegalData =
@@ -759,6 +990,9 @@ export function mapNeonOrderRowToOrder(r) {
       }
     : null;
 
+  const createdAtIso = safeToIso(r.created_at, p.createdAt);
+  const updatedAtIso = safeToIso(r.updated_at || r.created_at, p.updatedAt || createdAtIso);
+
   return {
     id: String(resolvedId),
     referenceCode: String(r.reference_code || r.docket_id || p.referenceCode || resolvedId),
@@ -767,7 +1001,7 @@ export function mapNeonOrderRowToOrder(r) {
     clientEmail: resolvedEmail,
     formType: String(r.form_type || p.formType || 'custom_document'),
     formName: resolvedFormName,
-    category: r.category || p.category || (rReg || pReg ? 'registration' : 'legal'),
+    category: r.category === 'registration' || (!r.category && p.category === 'registration') ? 'registration' : (rReg || pReg ? 'registration' : 'legal'),
     legalGroup: p.legalGroup,
     subCategory: p.subCategory,
     stampDutyPaidBy: resolvedStampDutyPaidBy,
@@ -782,15 +1016,93 @@ export function mapNeonOrderRowToOrder(r) {
     mediaUrls: Array.isArray(rMedia) ? rMedia : Array.isArray(pMedia) ? pMedia : [],
     uploadedFiles: Array.isArray(p.uploadedFiles) ? p.uploadedFiles : [],
     rawPayload: Object.keys(p).length > 0 ? p : stripConsentKeysForMainDoc(r),
-    createdAt: r.created_at ? new Date(r.created_at).toISOString() : (p.createdAt || new Date().toISOString()),
-    updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : (r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString()),
+    createdAt: createdAtIso,
+    updatedAt: updatedAtIso,
     source: r.source || p.source || 'Website A',
     signatureVerified: Boolean(p.hmacVerified ?? true)
   };
 }
 
+function adaptValueForPgColumn(rawVal, colMeta, contextValues) {
+  const { dataType, udtName } = colMeta;
+  const isJson = dataType === 'json' || dataType === 'jsonb' || udtName === 'jsonb' || udtName === 'json';
+  const isArray = dataType === 'array' || udtName.startsWith('_');
+  const isNumeric = dataType === 'numeric' || dataType === 'double precision' || dataType === 'real';
+  const isInt = dataType === 'integer' || dataType === 'bigint' || dataType === 'smallint';
+  const isBool = dataType === 'boolean';
+  const isTs = dataType.includes('timestamp');
+
+  if (isJson) {
+    return { value: toJsonParam(rawVal, null), cast: udtName === 'json' ? '::json' : '::jsonb' };
+  }
+  if (isArray) {
+    if (Array.isArray(rawVal)) {
+      return { value: rawVal.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))), cast: '' };
+    }
+    if (typeof rawVal === 'string') {
+      const parsed = safeJsonParse(rawVal);
+      if (Array.isArray(parsed)) {
+        return { value: parsed.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))), cast: '' };
+      }
+      return { value: rawVal ? [rawVal] : [], cast: '' };
+    }
+    return { value: [], cast: '' };
+  }
+  if (isInt) {
+    return { value: Math.round(Number(rawVal) || 0), cast: '' };
+  }
+  if (isNumeric) {
+    return { value: Number(rawVal) || 0, cast: '' };
+  }
+  if (isBool) {
+    return { value: Boolean(rawVal), cast: '' };
+  }
+  if (isTs) {
+    return { value: rawVal ? safeToIso(rawVal, contextValues.nowIso) : contextValues.nowIso, cast: '::timestamptz' };
+  }
+  if (rawVal === null || rawVal === undefined) {
+    return { value: null, cast: '' };
+  }
+  return { value: typeof rawVal === 'object' ? JSON.stringify(rawVal) : String(rawVal), cast: '' };
+}
+
+function inferDefaultForExtraNotNullColumn(colMeta, contextValues) {
+  const name = colMeta.columnName.toLowerCase();
+  const { dataType, udtName } = colMeta;
+
+  if (dataType === 'uuid' || udtName === 'uuid') {
+    return { value: crypto.randomUUID(), cast: '::uuid' };
+  }
+  if (dataType === 'integer' || dataType === 'bigint' || dataType === 'smallint') {
+    return { value: /amount|duty|price|total/i.test(name) ? Math.round(contextValues.stampDutyValue) : 0, cast: '' };
+  }
+  if (dataType === 'numeric' || dataType === 'double precision' || dataType === 'real') {
+    return { value: /amount|duty|price|total/i.test(name) ? contextValues.stampDutyValue : 0, cast: '' };
+  }
+  if (dataType === 'boolean') {
+    return { value: false, cast: '' };
+  }
+  if (dataType === 'json' || dataType === 'jsonb') {
+    return { value: JSON.stringify(contextValues.payload || {}), cast: udtName === 'json' ? '::json' : '::jsonb' };
+  }
+  if (dataType === 'array' || udtName.startsWith('_')) {
+    return { value: [], cast: '' };
+  }
+  if (dataType.includes('timestamp')) {
+    return { value: contextValues.nowIso, cast: '::timestamptz' };
+  }
+  if (/order_?id|docket|ref/i.test(name)) return { value: contextValues.docketId, cast: '' };
+  if (/title|form|doc|service/i.test(name)) return { value: contextValues.formName, cast: '' };
+  if (/client|customer|applicant|name/i.test(name)) return { value: contextValues.clientName, cast: '' };
+  if (/phone|mobile/i.test(name)) return { value: contextValues.clientPhone, cast: '' };
+  if (/email/i.test(name)) return { value: contextValues.clientEmail, cast: '' };
+  if (/status/i.test(name)) return { value: contextValues.status, cast: '' };
+  return { value: '', cast: '' };
+}
+
 /**
  * Inserts or updates Main Document order row inside Neon PostgreSQL `public.orders`.
+ * Adapts automatically to pre-existing schemas (missing unique index, UUID/INT `id`, extra NOT NULL columns).
  */
 export async function upsertMainDocumentOrderToNeon(fieldMap) {
   const ready = await ensureMainDocumentTablesReady();
@@ -798,129 +1110,220 @@ export async function upsertMainDocumentOrderToNeon(fieldMap) {
     return ready;
   }
 
-  const poolBundle = getOrCreateNeonPool();
-  if (!poolBundle) {
+  const { poolBundle, schemaInfo } = ready;
+  if (!poolBundle || !schemaInfo) {
     return { ok: false, configured: false, error: { message: 'Neon PostgreSQL not configured' } };
   }
 
+  const nowIso = new Date().toISOString();
+  const id = String(fieldMap.id || fieldMap.docket_id || `CTC-2026-${Date.now()}`).trim();
+  const docketId = String(fieldMap.docket_id || id);
+  const customerName = String(fieldMap.customer_name || fieldMap.client_name || 'Client');
+  const referenceCode = String(fieldMap.reference_code || id);
+  const clientName = String(fieldMap.client_name || customerName);
+  const clientPhone = String(fieldMap.client_phone || '');
+  const clientEmail = String(fieldMap.client_email || '');
+  const formType = String(fieldMap.form_type || 'custom_document');
+  const formName = String(fieldMap.form_name || 'Legal Service Agreement');
+  const category = String(fieldMap.category || 'legal');
+  const state = String(fieldMap.state || 'Delhi');
+  const stampDutyValue = Number(fieldMap.stamp_duty_value ?? 0) || 0;
+  const status = String(fieldMap.status || 'received');
+  const photoUrl = fieldMap.photo_url ? String(fieldMap.photo_url) : null;
+  const mediaUrls = stripConsentKeysForMainDoc(fieldMap.media_urls || []);
+  const legalData = stripConsentKeysForMainDoc(fieldMap.legal_data || null);
+  const registrationData = stripConsentKeysForMainDoc(fieldMap.registration_data || null);
+  const stampData = stripConsentKeysForMainDoc(fieldMap.stamp_data || null);
+  const rawPayload = stripConsentKeysForMainDoc(fieldMap.raw_payload || fieldMap.payload || {});
+  const payload = stripConsentKeysForMainDoc(fieldMap.payload || rawPayload);
+  const orderData = stripConsentKeysForMainDoc(fieldMap.order_data || payload);
+  const dataCol = stripConsentKeysForMainDoc(fieldMap.data || payload);
+  const structuredBlocks = stripConsentKeysForMainDoc(
+    fieldMap.structured_blocks ||
+      legalData?.structuredBlocks ||
+      payload?.structuredBlocks ||
+      payload?.documentSections?.['Main Document']?.structuredBlocks ||
+      null
+  );
+  const source = String(fieldMap.source || 'Website A');
+  const createdAt = safeToIso(fieldMap.created_at, nowIso);
+  const updatedAt = safeToIso(fieldMap.updated_at, nowIso);
+
+  const canonicalValues = {
+    id,
+    docket_id: docketId,
+    customer_name: customerName,
+    reference_code: referenceCode,
+    client_name: clientName,
+    client_phone: clientPhone,
+    client_email: clientEmail,
+    form_type: formType,
+    form_name: formName,
+    category,
+    state,
+    stamp_duty_value: stampDutyValue,
+    status,
+    photo_url: photoUrl,
+    media_urls: mediaUrls,
+    legal_data: legalData,
+    registration_data: registrationData,
+    stamp_data: stampData,
+    structured_blocks: structuredBlocks,
+    raw_payload: rawPayload,
+    payload,
+    order_data: orderData,
+    data: dataCol,
+    source,
+    created_at: createdAt,
+    updated_at: updatedAt
+  };
+
+  const contextValues = {
+    id,
+    docketId,
+    customerName,
+    clientName,
+    clientPhone,
+    clientEmail,
+    formName,
+    stampDutyValue,
+    status,
+    payload,
+    nowIso
+  };
+
+  const buildColumnsAndParams = (options = { includeId: true }) => {
+    const entries = [];
+    for (const [colName, colMeta] of schemaInfo.columnsMap.entries()) {
+      if (colName === 'id' && !options.includeId) continue;
+
+      if (colName in canonicalValues) {
+        if (colName === 'id') {
+          const idType = colMeta.dataType;
+          if (idType === 'uuid' || colMeta.udtName === 'uuid') {
+            if (colMeta.hasDefault) continue;
+            entries.push({ colName, value: crypto.randomUUID(), cast: '::uuid' });
+            continue;
+          }
+          if (idType === 'integer' || idType === 'bigint' || idType === 'smallint') {
+            if (colMeta.hasDefault) continue;
+            entries.push({ colName, value: Math.floor(Date.now() % 1000000000), cast: '' });
+            continue;
+          }
+        }
+        const adapted = adaptValueForPgColumn(canonicalValues[colName], colMeta, contextValues);
+        entries.push({ colName, ...adapted });
+      } else if (!colMeta.isNullable && !colMeta.hasDefault) {
+        const fallback = inferDefaultForExtraNotNullColumn(colMeta, contextValues);
+        entries.push({ colName, ...fallback });
+      }
+    }
+    return entries;
+  };
+
+  const idColMeta = schemaInfo.columnsMap.get('id');
+  const idIsText = !idColMeta || idColMeta.dataType === 'text' || idColMeta.dataType.includes('char');
+  const canUseOnConflictId = idIsText && schemaInfo.uniqueCols.has('id');
+
+  const runAdaptiveSelectUpdateOrInsert = async () => {
+    // 1. Check if a row already exists matching id / docket_id / reference_code
+    const whereClauses = [];
+    if (schemaInfo.columnsMap.has('id')) whereClauses.push('id::text = $1');
+    if (schemaInfo.columnsMap.has('docket_id')) whereClauses.push('docket_id = $1');
+    if (schemaInfo.columnsMap.has('reference_code')) whereClauses.push('reference_code = $1');
+
+    let existingRowId = null;
+    if (whereClauses.length > 0) {
+      const lookupRes = await poolBundle.pool.query(
+        `SELECT id FROM public.orders WHERE ${whereClauses.join(' OR ')} LIMIT 1;`,
+        [id]
+      );
+      if (lookupRes.rows && lookupRes.rows.length > 0) {
+        existingRowId = lookupRes.rows[0].id;
+      }
+    }
+
+    if (existingRowId !== null && existingRowId !== undefined) {
+      const updateEntries = buildColumnsAndParams({ includeId: false }).filter(
+        (e) => e.colName !== 'created_at'
+      );
+      const setParts = [];
+      const params = [existingRowId];
+      for (const entry of updateEntries) {
+        params.push(entry.value);
+        const idx = params.length;
+        if (['photo_url', 'legal_data', 'registration_data', 'stamp_data', 'structured_blocks'].includes(entry.colName)) {
+          setParts.push(`${entry.colName} = COALESCE($${idx}${entry.cast}, public.orders.${entry.colName})`);
+        } else {
+          setParts.push(`${entry.colName} = $${idx}${entry.cast}`);
+        }
+      }
+      const updSql = `UPDATE public.orders SET ${setParts.join(', ')} WHERE id = $1 RETURNING *;`;
+      const updRes = await poolBundle.pool.query(updSql, params);
+      const mapped = (updRes.rows || []).map(mapNeonOrderRowToOrder);
+      return { ok: true, configured: true, storage: 'Neon PostgreSQL', data: mapped };
+    }
+
+    // 2. Otherwise INSERT a fresh row with schema-compatible ID & columns
+    const insertEntries = buildColumnsAndParams({ includeId: true });
+    const colsSql = insertEntries.map((e) => e.colName).join(', ');
+    const valsSql = insertEntries.map((e, i) => `$${i + 1}${e.cast}`).join(', ');
+    const params = insertEntries.map((e) => e.value);
+    const insSql = `INSERT INTO public.orders (${colsSql}) VALUES (${valsSql}) RETURNING *;`;
+    const insRes = await poolBundle.pool.query(insSql, params);
+    const mapped = (insRes.rows || []).map(mapNeonOrderRowToOrder);
+    return { ok: true, configured: true, storage: 'Neon PostgreSQL', data: mapped };
+  };
+
   try {
-    const id = String(fieldMap.id || fieldMap.docket_id || `CTC-2026-${Date.now()}`).trim();
-    const docketId = String(fieldMap.docket_id || id);
-    const customerName = String(fieldMap.customer_name || fieldMap.client_name || 'Client');
-    const referenceCode = String(fieldMap.reference_code || id);
-    const clientName = String(fieldMap.client_name || customerName);
-    const clientPhone = String(fieldMap.client_phone || '');
-    const clientEmail = String(fieldMap.client_email || '');
-    const formType = String(fieldMap.form_type || 'custom_document');
-    const formName = String(fieldMap.form_name || 'Legal Service Agreement');
-    const category = String(fieldMap.category || 'legal');
-    const state = String(fieldMap.state || 'Delhi');
-    const stampDutyValue = Number(fieldMap.stamp_duty_value ?? 0) || 0;
-    const status = String(fieldMap.status || 'received');
-    const photoUrl = fieldMap.photo_url ? String(fieldMap.photo_url) : null;
-    const mediaUrls = stripConsentKeysForMainDoc(fieldMap.media_urls || []);
-    const legalData = stripConsentKeysForMainDoc(fieldMap.legal_data || null);
-    const registrationData = stripConsentKeysForMainDoc(fieldMap.registration_data || null);
-    const stampData = stripConsentKeysForMainDoc(fieldMap.stamp_data || null);
-    const rawPayload = stripConsentKeysForMainDoc(fieldMap.raw_payload || fieldMap.payload || {});
-    const payload = stripConsentKeysForMainDoc(fieldMap.payload || rawPayload);
-    const orderData = stripConsentKeysForMainDoc(fieldMap.order_data || payload);
-    const dataCol = stripConsentKeysForMainDoc(fieldMap.data || payload);
-    const structuredBlocks = stripConsentKeysForMainDoc(
-      fieldMap.structured_blocks ||
-        legalData?.structuredBlocks ||
-        payload?.structuredBlocks ||
-        payload?.documentSections?.['Main Document']?.structuredBlocks ||
-        null
-    );
-    const source = String(fieldMap.source || 'Website A');
-    const createdAt = fieldMap.created_at || new Date().toISOString();
-    const updatedAt = fieldMap.updated_at || new Date().toISOString();
+    if (canUseOnConflictId) {
+      const entries = buildColumnsAndParams({ includeId: true });
+      const colsSql = entries.map((e) => e.colName).join(', ');
+      const valsSql = entries.map((e, i) => `$${i + 1}${e.cast}`).join(', ');
+      const params = entries.map((e) => e.value);
+      const updateClauses = entries
+        .filter((e) => e.colName !== 'id' && e.colName !== 'created_at')
+        .map((e) => {
+          if (['photo_url', 'legal_data', 'registration_data', 'stamp_data', 'structured_blocks'].includes(e.colName)) {
+            return `${e.colName} = COALESCE(EXCLUDED.${e.colName}, public.orders.${e.colName})`;
+          }
+          return `${e.colName} = EXCLUDED.${e.colName}`;
+        });
 
-    const queryText = `
-      INSERT INTO public.orders (
-        id, docket_id, customer_name, reference_code, client_name, client_phone,
-        client_email, form_type, form_name, category, state, stamp_duty_value,
-        status, photo_url, media_urls, legal_data, registration_data, stamp_data,
-        structured_blocks, raw_payload, payload, order_data, data, source,
-        created_at, updated_at
-      ) VALUES (
-        $1, $2, $3, $4, $5, $6,
-        $7, $8, $9, $10, $11, $12,
-        $13, $14, $15::jsonb, $16::jsonb, $17::jsonb, $18::jsonb,
-        $19::jsonb, $20::jsonb, $21::jsonb, $22::jsonb, $23::jsonb, $24,
-        $25::timestamptz, $26::timestamptz
-      )
-      ON CONFLICT (id) DO UPDATE SET
-        docket_id = EXCLUDED.docket_id,
-        customer_name = EXCLUDED.customer_name,
-        reference_code = EXCLUDED.reference_code,
-        client_name = EXCLUDED.client_name,
-        client_phone = EXCLUDED.client_phone,
-        client_email = EXCLUDED.client_email,
-        form_type = EXCLUDED.form_type,
-        form_name = EXCLUDED.form_name,
-        category = EXCLUDED.category,
-        state = EXCLUDED.state,
-        stamp_duty_value = EXCLUDED.stamp_duty_value,
-        status = EXCLUDED.status,
-        photo_url = COALESCE(EXCLUDED.photo_url, public.orders.photo_url),
-        media_urls = EXCLUDED.media_urls,
-        legal_data = COALESCE(EXCLUDED.legal_data, public.orders.legal_data),
-        registration_data = COALESCE(EXCLUDED.registration_data, public.orders.registration_data),
-        stamp_data = COALESCE(EXCLUDED.stamp_data, public.orders.stamp_data),
-        structured_blocks = COALESCE(EXCLUDED.structured_blocks, public.orders.structured_blocks),
-        raw_payload = EXCLUDED.raw_payload,
-        payload = EXCLUDED.payload,
-        order_data = EXCLUDED.order_data,
-        data = EXCLUDED.data,
-        source = EXCLUDED.source,
-        updated_at = EXCLUDED.updated_at
-      RETURNING *;
-    `;
+      const queryText = `
+        INSERT INTO public.orders (${colsSql})
+        VALUES (${valsSql})
+        ON CONFLICT (id) DO UPDATE SET
+          ${updateClauses.join(',\n          ')}
+        RETURNING *;
+      `;
 
-    const params = [
-      id,
-      docketId,
-      customerName,
-      referenceCode,
-      clientName,
-      clientPhone,
-      clientEmail,
-      formType,
-      formName,
-      category,
-      state,
-      stampDutyValue,
-      status,
-      photoUrl,
-      toJsonParam(mediaUrls, []),
-      toJsonParam(legalData),
-      toJsonParam(registrationData),
-      toJsonParam(stampData),
-      toJsonParam(structuredBlocks),
-      toJsonParam(rawPayload, {}),
-      toJsonParam(payload, {}),
-      toJsonParam(orderData, {}),
-      toJsonParam(dataCol, {}),
-      source,
-      createdAt,
-      updatedAt
-    ];
+      try {
+        const result = await poolBundle.pool.query(queryText, params);
+        const mapped = (result.rows || []).map(mapNeonOrderRowToOrder);
+        return {
+          ok: true,
+          configured: true,
+          storage: 'Neon PostgreSQL',
+          data: mapped
+        };
+      } catch (conflictErr) {
+        const code = String(conflictErr?.code || '');
+        if (['42P10', '22P02', '23502', '42703', '42804'].includes(code)) {
+          // Schema changed or pre-existing table lacks unique constraint on id -> fall back safely
+          SCHEMA_READY_PROMISES.delete(poolBundle.key);
+          return await runAdaptiveSelectUpdateOrInsert();
+        }
+        throw conflictErr;
+      }
+    }
 
-    const result = await poolBundle.pool.query(queryText, params);
-    const mapped = (result.rows || []).map(mapNeonOrderRowToOrder);
-    return {
-      ok: true,
-      configured: true,
-      storage: 'Neon PostgreSQL',
-      data: mapped
-    };
+    return await runAdaptiveSelectUpdateOrInsert();
   } catch (err) {
     return {
       ok: false,
       configured: true,
-      networkError: true,
+      networkError: isRetriableConnectionError(err),
       error: {
         message: redactConnectionCredentials(err?.message || 'Neon PostgreSQL insert failed'),
         code: err?.code || undefined
@@ -935,16 +1338,31 @@ export async function fetchMainDocumentOrdersFromNeon() {
     return { ok: false, configured: ready.configured, orders: [], error: ready.error };
   }
 
-  const poolBundle = getOrCreateNeonPool();
+  const { poolBundle, schemaInfo } = ready;
   if (!poolBundle) {
     return { ok: false, configured: false, orders: [], error: { message: 'Neon PostgreSQL not configured' } };
   }
 
   try {
+    const orderBySql = schemaInfo?.columnsMap?.has('created_at')
+      ? 'ORDER BY created_at DESC NULLS LAST'
+      : schemaInfo?.columnsMap?.has('updated_at')
+        ? 'ORDER BY updated_at DESC NULLS LAST'
+        : '';
+
     const result = await poolBundle.pool.query(
-      'SELECT * FROM public.orders ORDER BY created_at DESC LIMIT 500;'
+      `SELECT * FROM public.orders ${orderBySql} LIMIT 500;`
     );
-    const orders = (result.rows || []).map(mapNeonOrderRowToOrder);
+
+    const orders = [];
+    for (const row of result.rows || []) {
+      try {
+        orders.push(mapNeonOrderRowToOrder(row));
+      } catch (rowErr) {
+        console.warn('[Neon PostgreSQL] Skipping malformed order row:', rowErr?.message || rowErr);
+      }
+    }
+
     return { ok: true, configured: true, storage: 'Neon PostgreSQL', orders };
   } catch (err) {
     return {
@@ -961,15 +1379,21 @@ export async function fetchMainDocumentOrdersFromNeon() {
 
 export async function getMainDocumentOrderByIdFromNeon(orderId) {
   const ready = await ensureMainDocumentTablesReady();
-  if (!ready.ok) return null;
+  if (!ready.ok || !orderId) return null;
 
-  const poolBundle = getOrCreateNeonPool();
-  if (!poolBundle || !orderId) return null;
+  const { poolBundle, schemaInfo } = ready;
+  if (!poolBundle) return null;
 
   try {
     const cleanId = String(orderId).trim();
+    const whereClauses = [];
+    if (!schemaInfo || schemaInfo.columnsMap.has('id')) whereClauses.push('id::text = $1');
+    if (!schemaInfo || schemaInfo.columnsMap.has('docket_id')) whereClauses.push('docket_id = $1');
+    if (!schemaInfo || schemaInfo.columnsMap.has('reference_code')) whereClauses.push('reference_code = $1');
+    if (whereClauses.length === 0) return null;
+
     const res = await poolBundle.pool.query(
-      'SELECT * FROM public.orders WHERE id = $1 OR docket_id = $1 OR reference_code = $1 LIMIT 1;',
+      `SELECT * FROM public.orders WHERE ${whereClauses.join(' OR ')} LIMIT 1;`,
       [cleanId]
     );
     if (!res.rows || res.rows.length === 0) return null;
@@ -983,7 +1407,7 @@ export async function updateMainDocumentStampInNeon(orderId, orderSnapshot, stam
   const ready = await ensureMainDocumentTablesReady();
   if (!ready.ok) return { saved: false, configured: ready.configured, error: ready.error };
 
-  const poolBundle = getOrCreateNeonPool();
+  const { poolBundle, schemaInfo } = ready;
   if (!poolBundle) return { saved: false, configured: false };
 
   const cleanId = String(orderId).trim();
@@ -995,27 +1419,39 @@ export async function updateMainDocumentStampInNeon(orderId, orderSnapshot, stam
   const nowIso = new Date().toISOString();
 
   try {
-    const updRes = await poolBundle.pool.query(
-      `
-        UPDATE public.orders
-        SET status = $2,
-            stamp_data = $3::jsonb,
-            raw_payload = $4::jsonb,
-            payload = $4::jsonb,
-            order_data = $4::jsonb,
-            data = $4::jsonb,
-            updated_at = $5::timestamptz
-        WHERE id = $1 OR docket_id = $1 OR reference_code = $1
-        RETURNING id;
-      `,
-      [cleanId, 'confirmed_stamp_attached', toJsonParam(stampData), toJsonParam(cleanPayload, {}), nowIso]
-    );
+    const setClauses = [];
+    const params = [cleanId];
 
-    if (updRes.rowCount && updRes.rowCount > 0) {
-      return { saved: true, configured: true, storage: 'Neon PostgreSQL' };
+    const addSet = (colName, val, cast = '') => {
+      if (schemaInfo?.columnsMap?.has(colName)) {
+        params.push(val);
+        setClauses.push(`${colName} = $${params.length}${cast}`);
+      }
+    };
+
+    addSet('status', 'confirmed_stamp_attached');
+    addSet('stamp_data', toJsonParam(stampData), '::jsonb');
+    addSet('raw_payload', toJsonParam(cleanPayload, {}), '::jsonb');
+    addSet('payload', toJsonParam(cleanPayload, {}), '::jsonb');
+    addSet('order_data', toJsonParam(cleanPayload, {}), '::jsonb');
+    addSet('data', toJsonParam(cleanPayload, {}), '::jsonb');
+    addSet('updated_at', nowIso, '::timestamptz');
+
+    const whereClauses = [];
+    if (!schemaInfo || schemaInfo.columnsMap.has('id')) whereClauses.push('id::text = $1');
+    if (!schemaInfo || schemaInfo.columnsMap.has('docket_id')) whereClauses.push('docket_id = $1');
+    if (!schemaInfo || schemaInfo.columnsMap.has('reference_code')) whereClauses.push('reference_code = $1');
+
+    if (setClauses.length > 0 && whereClauses.length > 0) {
+      const updRes = await poolBundle.pool.query(
+        `UPDATE public.orders SET ${setClauses.join(', ')} WHERE ${whereClauses.join(' OR ')} RETURNING id;`,
+        params
+      );
+      if (updRes.rowCount && updRes.rowCount > 0) {
+        return { saved: true, configured: true, storage: 'Neon PostgreSQL' };
+      }
     }
 
-    // If order wasn't stored in Neon yet, upsert full snapshot cleanly
     const upsertRes = await upsertMainDocumentOrderToNeon({
       id: cleanId,
       docket_id: cleanId,
@@ -1056,7 +1492,7 @@ export async function deleteMainDocumentOrdersFromNeon({ mode, ids = [] }) {
     return { ok: false, configured: ready.configured, deletedCount: 0, error: ready.error };
   }
 
-  const poolBundle = getOrCreateNeonPool();
+  const { poolBundle, schemaInfo } = ready;
   if (!poolBundle) {
     return { ok: false, configured: false, deletedCount: 0, error: { message: 'Neon PostgreSQL not configured.' } };
   }
@@ -1090,8 +1526,16 @@ export async function deleteMainDocumentOrdersFromNeon({ mode, ids = [] }) {
         };
       }
 
+      const whereClauses = [];
+      if (!schemaInfo || schemaInfo.columnsMap.has('id')) whereClauses.push('id::text = ANY($1::text[])');
+      if (!schemaInfo || schemaInfo.columnsMap.has('docket_id')) whereClauses.push('docket_id = ANY($1::text[])');
+      if (!schemaInfo || schemaInfo.columnsMap.has('reference_code')) whereClauses.push('reference_code = ANY($1::text[])');
+      if (whereClauses.length === 0) {
+        return { ok: false, configured: true, deletedCount: 0, error: { message: 'No matchable ID column in orders table.' } };
+      }
+
       const res = await poolBundle.pool.query(
-        'DELETE FROM public.orders WHERE id = ANY($1::text[]) OR docket_id = ANY($1::text[]) OR reference_code = ANY($1::text[]) RETURNING id;',
+        `DELETE FROM public.orders WHERE ${whereClauses.join(' OR ')} RETURNING id;`,
         [sanitized]
       );
       return {

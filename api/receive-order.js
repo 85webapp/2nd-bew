@@ -559,7 +559,263 @@ export default async function handler(req, res) {
       }
     }
 
-    // Prepare attachment upload tasks to execute concurrently with Gemini & Second Supabase
+    const normalizeOrderFields = (sourceData, media = { photoUrl: null, mediaUrls: [], uploadedFiles: [] }) => {
+      const blockHints = extractMainDocumentBlockHints(sourceData);
+      const formFields =
+        (sourceData.formData && typeof sourceData.formData === 'object' ? sourceData.formData : null) ||
+        (sourceData.fields && typeof sourceData.fields === 'object' ? sourceData.fields : null) ||
+        (sourceData.answers && typeof sourceData.answers === 'object' ? sourceData.answers : null) ||
+        {};
+      const orderId = (
+        sourceData.orderId ||
+        sourceData.id ||
+        sourceData.docketId ||
+        blockHints.orderid ||
+        resolvedInitialOrderId
+      ).toString().trim();
+
+      const docketId = sourceData.docketId || sourceData.docket_id || sourceData.id || orderId;
+      const party1 = sourceData.legalData?.party1 || sourceData.party1 || {};
+      const party2 = sourceData.legalData?.party2 || sourceData.party2 || undefined;
+
+      const clientName =
+        pickNonGenericName(
+          sourceData.clientName,
+          sourceData.customerName,
+          party1.fullName,
+          party1.name,
+          sourceData.firstParty,
+          formFields.clientName,
+          formFields.customerName,
+          formFields.applicantName,
+          formFields.fullName,
+          formFields.firstParty,
+          formFields.name,
+          blockHints.fulllegalname,
+          blockHints.fullname,
+          blockHints.clientname,
+          blockHints.customername,
+          blockHints.firstparty,
+          blockHints.applicantname,
+          blockHints.deponentname,
+          sourceData.registrationData?.applicantName,
+          initialClientName
+        ) || 'Client';
+      const formName =
+        sourceData.formName ||
+        sourceData.docType ||
+        sourceData.documentTitle ||
+        sourceData.legalData?.documentTitle ||
+        sourceData.serviceName ||
+        sourceData.serviceTitle ||
+        sourceData.documentName ||
+        formFields.formName ||
+        formFields.docType ||
+        formFields.documentTitle ||
+        blockHints.formname ||
+        blockHints.doctype ||
+        blockHints.documenttitle ||
+        blockHints.servicename ||
+        blockHints.documenttype ||
+        sourceData.registrationData?.serviceTitle ||
+        'Legal Service Agreement';
+      const clientPhone =
+        pickNonGenericName(
+          sourceData.clientPhone,
+          party1.phone,
+          formFields.clientPhone,
+          formFields.phone,
+          formFields.mobile,
+          formFields.contactNumber,
+          blockHints.clientphone,
+          blockHints.phone,
+          blockHints.mobile,
+          blockHints.contactnumber,
+          sourceData.registrationData?.contactNumber
+        ) || '';
+      const clientEmail =
+        pickNonGenericName(
+          sourceData.clientEmail,
+          party1.email,
+          formFields.clientEmail,
+          formFields.email,
+          blockHints.clientemail,
+          blockHints.email,
+          blockHints.emailaddress,
+          sourceData.registrationData?.email
+        ) || '';
+      const state =
+        pickNonGenericName(
+          sourceData.state,
+          sourceData.legalData?.state,
+          blockHints.state,
+          blockHints.stateorut,
+          blockHints.stateut
+        ) || 'Delhi';
+      const duty =
+        Number(
+          String(
+            sourceData.stampDutyValue ??
+              sourceData.stampDutyAmount ??
+              sourceData.legalData?.stampDutyAmount ??
+              blockHints.stampdutyvalue ??
+              blockHints.stampdutyamount ??
+              500
+          ).replace(/[^0-9.]/g, '')
+        ) || 0;
+      const category =
+        sourceData.category === 'registration' || (sourceData.registrationData && !sourceData.legalData)
+          ? 'registration'
+          : 'legal';
+      const enrichedParty1 = {
+        fullName: clientName,
+        phone: clientPhone,
+        email: clientEmail,
+        address:
+          pickNonGenericName(
+            party1.address,
+            party1.fullAddress,
+            blockHints.fulladdress,
+            blockHints.address,
+            blockHints.residentialaddress
+          ) || '',
+        ...(pickNonGenericName(
+          party1.relativeName,
+          blockHints.fatherorhusbandname,
+          blockHints.fatherhusbandname,
+          blockHints.fathername
+        )
+          ? {
+              relativeName: pickNonGenericName(
+                party1.relativeName,
+                blockHints.fatherorhusbandname,
+                blockHints.fatherhusbandname,
+                blockHints.fathername
+              )
+            }
+          : {}),
+        ...(pickNonGenericName(party1.age, blockHints.ageordob, blockHints.age, blockHints.dob)
+          ? { age: pickNonGenericName(party1.age, blockHints.ageordob, blockHints.age, blockHints.dob) }
+          : {}),
+        ...(pickNonGenericName(party1.pan, blockHints.pan, blockHints.pannumber)
+          ? { pan: pickNonGenericName(party1.pan, blockHints.pan, blockHints.pannumber) }
+          : {}),
+        ...(pickNonGenericName(party1.entityType, blockHints.entitytype)
+          ? { entityType: pickNonGenericName(party1.entityType, blockHints.entitytype) }
+          : {}),
+        ...party1
+      };
+
+      const structuredBlocks =
+        sourceData.structuredBlocks ||
+        sourceData.legalData?.structuredBlocks ||
+        sourceData.documentSections?.['Main Document']?.structuredBlocks ||
+        sourceData.documentSections?.mainDocument?.structuredBlocks ||
+        undefined;
+
+      const nowIso = new Date().toISOString();
+      const completePayloadObject = {
+        ...sourceData,
+        id: orderId,
+        orderId,
+        docketId,
+        clientName,
+        clientPhone,
+        clientEmail,
+        formName,
+        state,
+        stampDutyAmount: duty,
+        ...(Array.isArray(structuredBlocks) ? { structuredBlocks } : {}),
+        photoUrl: media.photoUrl || sourceData.photoUrl || null,
+        mediaUrls: media.mediaUrls.length > 0 ? media.mediaUrls : (sourceData.mediaUrls || []),
+        uploadedFiles: media.uploadedFiles.length > 0 ? media.uploadedFiles : (sourceData.uploadedFiles || []),
+        hmacVerified,
+        isDecrypted,
+        receivedAt: nowIso
+      };
+
+      const normalizedLegalData = sourceData.legalData
+        ? {
+            ...sourceData.legalData,
+            state,
+            party1: enrichedParty1,
+            ...(Array.isArray(structuredBlocks) && !sourceData.legalData.structuredBlocks ? { structuredBlocks } : {})
+          }
+        : {
+            documentTitle: formName,
+            party1: enrichedParty1,
+            ...(party2 ? { party2 } : {}),
+            clauses: sourceData.clauses,
+            propertyDetails: sourceData.propertyDetails,
+            state,
+            ...(Array.isArray(structuredBlocks) ? { structuredBlocks } : {})
+          };
+
+      const fullFieldMap = {
+        id: orderId,
+        docket_id: docketId,
+        customer_name: clientName,
+        reference_code: sourceData.referenceCode || `WA-RECV-${Date.now()}`,
+        client_name: clientName,
+        client_phone: clientPhone,
+        client_email: clientEmail,
+        form_type: sourceData.formType || sourceData.documentType || 'custom_document',
+        form_name: formName,
+        category,
+        state,
+        stamp_duty_value: duty,
+        status: 'received',
+        photo_url: media.photoUrl,
+        media_urls: completePayloadObject.mediaUrls,
+        structured_blocks: Array.isArray(structuredBlocks) ? structuredBlocks : null,
+        legal_data: normalizedLegalData,
+        registration_data: sourceData.registrationData || null,
+        raw_payload: completePayloadObject,
+        payload: completePayloadObject,
+        order_data: completePayloadObject,
+        data: completePayloadObject,
+        created_at: sourceData.createdAt || nowIso,
+        updated_at: nowIso,
+        source: body.source || sourceData.source || 'Website A'
+      };
+
+      const fallbackFlexibleMap = {
+        id: orderId,
+        docket_id: docketId,
+        customer_name: clientName,
+        client_name: clientName,
+        client_phone: clientPhone,
+        client_email: clientEmail,
+        form_name: formName,
+        category,
+        stamp_duty_value: duty,
+        status: 'received',
+        photo_url: media.photoUrl,
+        legal_data: normalizedLegalData,
+        registration_data: fullFieldMap.registration_data,
+        raw_payload: completePayloadObject,
+        payload: completePayloadObject,
+        created_at: fullFieldMap.created_at,
+        updated_at: nowIso,
+        source: fullFieldMap.source
+      };
+
+      return {
+        orderId,
+        clientName,
+        formName,
+        clientPhone,
+        clientEmail,
+        state,
+        duty,
+        nowIso,
+        completePayloadObject,
+        fullFieldMap,
+        fallbackFlexibleMap
+      };
+    };
+
+    // Prepare attachment upload tasks to execute concurrently with Main DB, Proof DB, and Gemini
     const rawPhoto = decryptedData.photo || decryptedData.applicantPhoto || initialParty1.photo || decryptedData.photoUrl;
     const attachmentItems = [];
     let fileIdx = 0;
@@ -584,14 +840,50 @@ export default async function handler(req, res) {
       }
     }
 
-    // Run Gemini AI formatting (5.5s webhook cap), Neon Proof DB write, and Media uploads IN PARALLEL
-    const [aiSettled, proofSettled, photoSettled, filesSettled] = await Promise.allSettled([
-      process.env.GEMINI_API_KEY?.trim()
-        ? structureLegalDraftWithGemini(decryptedData, { timeoutMs: 5500, singleAttempt: true })
-        : Promise.resolve({ aiFormatted: false, orderData: decryptedData }),
+    const useNeonMainDb = isNeonMainDocConfigured();
+    const initialNormalized = normalizeOrderFields(decryptedData);
+
+    const botToken = process.env.TELEGRAM_BOT_TOKEN;
+    const tgChatId = process.env.TELEGRAM_CHAT_ID;
+    const sendTelegramPromise = (async () => {
+      if (!botToken || !tgChatId) return 'Skipped (Not Configured)';
+      try {
+        const msg = `🔔 *नया ऑर्डर आ चुका है!*\n\n• *ऑर्डर आईडी:* \`${initialNormalized.orderId}\`\n• *ग्राहक का नाम:* *${initialNormalized.clientName}*\n• *सेवा / फॉर्म:* ${initialNormalized.formName}\n• *मोबाइल नंबर:* ${initialNormalized.clientPhone}\n• *राज्य:* ${initialNormalized.state}\n• *स्टाम्प ड्यूटी:* ₹${initialNormalized.duty}/-\n• *स्रोत:* वेबसाइट A\n\n_✓ सारा डेटा प्रोसेस कर दिया गया है_`;
+        const tgCtrl = new AbortController();
+        const tgTimer = setTimeout(() => tgCtrl.abort(), 2500);
+        const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: tgChatId,
+            text: msg,
+            parse_mode: 'Markdown'
+          }),
+          signal: tgCtrl.signal
+        }).finally(() => clearTimeout(tgTimer));
+        if (!tgRes.ok) {
+          const tgErrText = await tgRes.text();
+          console.error('TELEGRAM NOTIFICATION ERROR (API Response):', tgErrText);
+          return 'Error';
+        }
+        return 'Delivered';
+      } catch (tgErr) {
+        console.error('TELEGRAM NOTIFICATION ERROR:', tgErr);
+        return 'Error';
+      }
+    })();
+
+    // Persist Main Document to DATABASE_URL IMMEDIATELY in parallel with Proof DB, Gemini AI, Media, and Telegram
+    const [initialMainDbSettled, proofSettled, aiSettled, photoSettled, filesSettled, tgSettled] = await Promise.allSettled([
+      useNeonMainDb
+        ? upsertMainDocumentOrderToNeon(initialNormalized.fullFieldMap)
+        : insertIntoPrimarySupabaseOrders(initialNormalized.fullFieldMap, initialNormalized.fallbackFlexibleMap),
       consentProof
         ? saveConsentProofToSecondSupabase(consentProof)
         : Promise.resolve({ saved: false, error: null }),
+      process.env.GEMINI_API_KEY?.trim()
+        ? structureLegalDraftWithGemini(decryptedData, { timeoutMs: 4200, singleAttempt: true })
+        : Promise.resolve({ aiFormatted: false, orderData: decryptedData }),
       rawPhoto
         ? uploadMedia(rawPhoto, `ctc_photo_${resolvedInitialOrderId}`)
         : Promise.resolve(null),
@@ -601,7 +893,8 @@ export default async function handler(req, res) {
             (att.rawSrc.startsWith('http') ? att.rawSrc : null);
           return { ...att, uploadedUrl };
         })
-      )
+      ),
+      sendTelegramPromise
     ]);
 
     let aiFormatted = false;
@@ -618,117 +911,6 @@ export default async function handler(req, res) {
     if (consentProof && isNeonProofConfigured() && !consentProofSaveRes.saved) {
       console.error('NEON PROOF POSTGRESQL INSERT ERROR:', consentProofSaveRes.error);
     }
-
-    // Log full received & decrypted payload immediately (sanitized order)
-    console.log('--- RECEIVED & DECRYPTED PAYLOAD (ORDER SANITIZED) ---', decryptedData);
-
-    // 3. Extract & Normalize Fields (including documentSections Main Document + structuredBlocks hints)
-    const blockHints = extractMainDocumentBlockHints(decryptedData);
-    const formFields =
-      (decryptedData.formData && typeof decryptedData.formData === 'object' ? decryptedData.formData : null) ||
-      (decryptedData.fields && typeof decryptedData.fields === 'object' ? decryptedData.fields : null) ||
-      (decryptedData.answers && typeof decryptedData.answers === 'object' ? decryptedData.answers : null) ||
-      {};
-    const orderId = (
-      decryptedData.orderId ||
-      decryptedData.id ||
-      decryptedData.docketId ||
-      blockHints.orderid ||
-      resolvedInitialOrderId
-    ).toString().trim();
-
-    const docketId = decryptedData.docketId || decryptedData.docket_id || decryptedData.id || orderId;
-    const party1 = decryptedData.legalData?.party1 || decryptedData.party1 || {};
-    const party2 = decryptedData.legalData?.party2 || decryptedData.party2 || undefined;
-
-    const clientName =
-      pickNonGenericName(
-        decryptedData.clientName,
-        decryptedData.customerName,
-        party1.fullName,
-        party1.name,
-        decryptedData.firstParty,
-        formFields.clientName,
-        formFields.customerName,
-        formFields.applicantName,
-        formFields.fullName,
-        formFields.firstParty,
-        formFields.name,
-        blockHints.fulllegalname,
-        blockHints.fullname,
-        blockHints.clientname,
-        blockHints.customername,
-        blockHints.firstparty,
-        blockHints.applicantname,
-        blockHints.deponentname,
-        decryptedData.registrationData?.applicantName,
-        initialClientName
-      ) || 'Client';
-    const formName =
-      decryptedData.formName ||
-      decryptedData.docType ||
-      decryptedData.documentTitle ||
-      decryptedData.legalData?.documentTitle ||
-      decryptedData.serviceName ||
-      decryptedData.serviceTitle ||
-      decryptedData.documentName ||
-      formFields.formName ||
-      formFields.docType ||
-      formFields.documentTitle ||
-      blockHints.formname ||
-      blockHints.doctype ||
-      blockHints.documenttitle ||
-      blockHints.servicename ||
-      blockHints.documenttype ||
-      decryptedData.registrationData?.serviceTitle ||
-      'Legal Service Agreement';
-    const clientPhone =
-      pickNonGenericName(
-        decryptedData.clientPhone,
-        party1.phone,
-        formFields.clientPhone,
-        formFields.phone,
-        formFields.mobile,
-        formFields.contactNumber,
-        blockHints.clientphone,
-        blockHints.phone,
-        blockHints.mobile,
-        blockHints.contactnumber,
-        decryptedData.registrationData?.contactNumber
-      ) || '';
-    const clientEmail =
-      pickNonGenericName(
-        decryptedData.clientEmail,
-        party1.email,
-        formFields.clientEmail,
-        formFields.email,
-        blockHints.clientemail,
-        blockHints.email,
-        blockHints.emailaddress,
-        decryptedData.registrationData?.email
-      ) || '';
-    const state = pickNonGenericName(decryptedData.state, decryptedData.legalData?.state, blockHints.state, blockHints.stateorut, blockHints.stateut) || 'Delhi';
-    const duty = Number(String(decryptedData.stampDutyValue ?? decryptedData.stampDutyAmount ?? decryptedData.legalData?.stampDutyAmount ?? blockHints.stampdutyvalue ?? blockHints.stampdutyamount ?? 500).replace(/[^0-9.]/g, '')) || 0;
-    const category = decryptedData.category || (decryptedData.registrationData && !decryptedData.legalData ? 'registration' : 'legal');
-    const enrichedParty1 = {
-      fullName: clientName,
-      phone: clientPhone,
-      email: clientEmail,
-      address: pickNonGenericName(party1.address, party1.fullAddress, blockHints.fulladdress, blockHints.address, blockHints.residentialaddress) || '',
-      ...(pickNonGenericName(party1.relativeName, blockHints.fatherorhusbandname, blockHints.fatherhusbandname, blockHints.fathername)
-        ? { relativeName: pickNonGenericName(party1.relativeName, blockHints.fatherorhusbandname, blockHints.fatherhusbandname, blockHints.fathername) }
-        : {}),
-      ...(pickNonGenericName(party1.age, blockHints.ageordob, blockHints.age, blockHints.dob)
-        ? { age: pickNonGenericName(party1.age, blockHints.ageordob, blockHints.age, blockHints.dob) }
-        : {}),
-      ...(pickNonGenericName(party1.pan, blockHints.pan, blockHints.pannumber)
-        ? { pan: pickNonGenericName(party1.pan, blockHints.pan, blockHints.pannumber) }
-        : {}),
-      ...(pickNonGenericName(party1.entityType, blockHints.entitytype)
-        ? { entityType: pickNonGenericName(party1.entityType, blockHints.entitytype) }
-        : {}),
-      ...party1
-    };
 
     // Collect resolved Media / File / PDF Uploads
     const photoUrl = (photoSettled.status === 'fulfilled' ? photoSettled.value : null) ||
@@ -759,144 +941,36 @@ export default async function handler(req, res) {
       }
     }
 
-    const structuredBlocks =
-      decryptedData.structuredBlocks ||
-      decryptedData.legalData?.structuredBlocks ||
-      decryptedData.documentSections?.['Main Document']?.structuredBlocks ||
-      decryptedData.documentSections?.mainDocument?.structuredBlocks ||
-      undefined;
+    const finalNormalized = normalizeOrderFields(decryptedData, { photoUrl, mediaUrls, uploadedFiles });
+    let dbResult = initialMainDbSettled.status === 'fulfilled'
+      ? initialMainDbSettled.value
+      : { ok: false, networkError: true, error: { message: initialMainDbSettled.reason?.message || 'Main database insert error' } };
 
-    const nowIso = new Date().toISOString();
-    const completePayloadObject = {
-      ...decryptedData,
-      id: orderId,
-      orderId,
-      docketId,
-      clientName,
-      clientPhone,
-      clientEmail,
-      formName,
-      state,
-      stampDutyAmount: duty,
-      ...(Array.isArray(structuredBlocks) ? { structuredBlocks } : {}),
-      photoUrl: photoUrl || decryptedData.photoUrl || null,
-      mediaUrls: mediaUrls.length > 0 ? mediaUrls : (decryptedData.mediaUrls || []),
-      uploadedFiles: uploadedFiles.length > 0 ? uploadedFiles : (decryptedData.uploadedFiles || []),
-      hmacVerified,
-      isDecrypted,
-      receivedAt: nowIso
-    };
-
-    const normalizedLegalData = decryptedData.legalData
-      ? {
-          ...decryptedData.legalData,
-          state,
-          party1: enrichedParty1,
-          ...(Array.isArray(structuredBlocks) && !decryptedData.legalData.structuredBlocks ? { structuredBlocks } : {})
-        }
-      : {
-          documentTitle: formName,
-          party1: enrichedParty1,
-          ...(party2 ? { party2 } : {}),
-          clauses: decryptedData.clauses,
-          propertyDetails: decryptedData.propertyDetails,
-          state,
-          ...(Array.isArray(structuredBlocks) ? { structuredBlocks } : {})
-        };
-
-    const fullFieldMap = {
-      id: orderId,
-      docket_id: docketId,
-      customer_name: clientName,
-      reference_code: decryptedData.referenceCode || `WA-RECV-${Date.now()}`,
-      client_name: clientName,
-      client_phone: clientPhone,
-      client_email: clientEmail,
-      form_type: decryptedData.formType || decryptedData.documentType || 'custom_document',
-      form_name: formName,
-      category,
-      state,
-      stamp_duty_value: duty,
-      status: 'received',
-      photo_url: photoUrl,
-      media_urls: completePayloadObject.mediaUrls,
-      legal_data: normalizedLegalData,
-      registration_data: decryptedData.registrationData || null,
-      raw_payload: completePayloadObject,
-      payload: completePayloadObject,
-      order_data: completePayloadObject,
-      data: completePayloadObject,
-      created_at: decryptedData.createdAt || nowIso,
-      updated_at: nowIso,
-      source: body.source || decryptedData.source || 'Website A'
-    };
-
-    const fallbackFlexibleMap = {
-      id: orderId,
-      docket_id: docketId,
-      customer_name: clientName,
-      client_name: clientName,
-      client_phone: clientPhone,
-      client_email: clientEmail,
-      form_name: formName,
-      category,
-      stamp_duty_value: duty,
-      status: 'received',
-      photo_url: photoUrl,
-      legal_data: normalizedLegalData,
-      registration_data: fullFieldMap.registration_data,
-      raw_payload: completePayloadObject,
-      payload: completePayloadObject,
-      created_at: fullFieldMap.created_at,
-      updated_at: nowIso,
-      source: fullFieldMap.source
-    };
-
-    // 5. Run Primary Supabase save & Instant Telegram Notification IN PARALLEL with strict timeouts
-    const botToken = process.env.TELEGRAM_BOT_TOKEN;
-    const tgChatId = process.env.TELEGRAM_CHAT_ID;
-
-    const sendTelegramPromise = (async () => {
-      if (!botToken || !tgChatId) return 'Skipped (Not Configured)';
+    // If Gemini enriched the draft, media uploaded URLs, or initial save needs retry, update Main DB now
+    const needsEnrichedSync =
+      !dbResult.ok ||
+      aiFormatted ||
+      Boolean(photoUrl) ||
+      mediaUrls.length > 0 ||
+      uploadedFiles.length > 0;
+    if (needsEnrichedSync) {
       try {
-        const msg = `🔔 *नया ऑर्डर आ चुका है!*\n\n• *ऑर्डर आईडी:* \`${orderId}\`\n• *ग्राहक का नाम:* *${clientName}*\n• *सेवा / फॉर्म:* ${formName}\n• *मोबाइल नंबर:* ${clientPhone}\n• *राज्य:* ${state}\n• *स्टाम्प ड्यूटी:* ₹${duty}/-\n• *स्रोत:* वेबसाइट A\n\n_✓ सारा डेटा प्रोसेस कर दिया गया है_`;
-        const tgCtrl = new AbortController();
-        const tgTimer = setTimeout(() => tgCtrl.abort(), 2500);
-        const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            chat_id: tgChatId,
-            text: msg,
-            parse_mode: 'Markdown'
-          }),
-          signal: tgCtrl.signal
-        }).finally(() => clearTimeout(tgTimer));
-        if (!tgRes.ok) {
-          const tgErrText = await tgRes.text();
-          console.error('TELEGRAM NOTIFICATION ERROR (API Response):', tgErrText);
-          return 'Error';
+        const updateRes = useNeonMainDb
+          ? await upsertMainDocumentOrderToNeon(finalNormalized.fullFieldMap)
+          : await insertIntoPrimarySupabaseOrders(finalNormalized.fullFieldMap, finalNormalized.fallbackFlexibleMap);
+        if (updateRes.ok || !dbResult.ok) {
+          dbResult = updateRes;
         }
-        return 'Delivered';
-      } catch (tgErr) {
-        console.error('TELEGRAM NOTIFICATION ERROR:', tgErr);
-        return 'Error';
+      } catch (err) {
+        if (!dbResult.ok) {
+          dbResult = { ok: false, networkError: true, error: { message: err?.message || 'Main database sync error' } };
+        }
       }
-    })();
+    }
 
-    const useNeonMainDb = isNeonMainDocConfigured();
-    const [primaryDbSettled, tgSettled] = await Promise.allSettled([
-      useNeonMainDb
-        ? upsertMainDocumentOrderToNeon(fullFieldMap)
-        : insertIntoPrimarySupabaseOrders(fullFieldMap, fallbackFlexibleMap),
-      sendTelegramPromise
-    ]);
+    console.log('--- RECEIVED & DECRYPTED PAYLOAD (ORDER SANITIZED) ---', decryptedData);
 
-    const dbResult = primaryDbSettled.status === 'fulfilled'
-      ? primaryDbSettled.value
-      : { ok: false, networkError: true, error: { message: primaryDbSettled.reason?.message || 'Main database insert error' } };
     const telegramStatus = tgSettled.status === 'fulfilled' ? tgSettled.value : 'Error';
-
     const mainDbSaved = Boolean(dbResult.ok);
     const dbBackend = useNeonMainDb ? 'Neon PostgreSQL' : 'Primary Supabase';
     let supabaseError = null;
@@ -909,19 +983,19 @@ export default async function handler(req, res) {
         console.error(`[${dbBackend}] Main DB insert returned error; returning graceful response:`, supabaseError);
       }
     } else {
-      console.log(`[${dbBackend}] Main Document order saved successfully:`, orderId);
+      console.log(`[${dbBackend}] Main Document order saved successfully:`, finalNormalized.orderId);
     }
 
     return res.status(200).json({
       success: true,
       status: mainDbSaved ? 'PROCESSED_AND_STORED' : 'PROCESSED_DB_UNREACHABLE',
-      orderId,
-      clientName,
-      formName,
-      clientPhone,
-      clientEmail,
-      state,
-      stampDutyAmount: duty,
+      orderId: finalNormalized.orderId,
+      clientName: finalNormalized.clientName,
+      formName: finalNormalized.formName,
+      clientPhone: finalNormalized.clientPhone,
+      clientEmail: finalNormalized.clientEmail,
+      state: finalNormalized.state,
+      stampDutyAmount: finalNormalized.duty,
       photoUrl,
       mainDbBackend: dbBackend,
       mainDbSaved,
@@ -939,8 +1013,8 @@ export default async function handler(req, res) {
       draftReferenceId: consentProof?.draftReferenceId || null,
       consentProofError: consentProofSaveRes.error || null,
       aiFormatted,
-      order: dbResult.data?.[0] || completePayloadObject,
-      processedAt: nowIso
+      order: dbResult.data?.[0] || finalNormalized.completePayloadObject,
+      processedAt: finalNormalized.nowIso
     });
   } catch (error) {
     console.error('API Error in /api/receive-order:', error);

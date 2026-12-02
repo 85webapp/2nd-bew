@@ -1001,6 +1001,11 @@ async function saveOrderToSupabase(orderRecord: any): Promise<{ saved: boolean; 
     legal_data: orderRecord.legalData || null,
     registration_data: orderRecord.registrationData || null,
     stamp_data: orderRecord.stampData || null,
+    structured_blocks:
+      orderRecord.legalData?.structuredBlocks ||
+      orderRecord.structuredBlocks ||
+      orderRecord.rawPayload?.structuredBlocks ||
+      null,
     raw_payload: fullPayloadObj,
     payload: fullPayloadObj,
     order_data: fullPayloadObj,
@@ -2007,6 +2012,7 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
     const allOrders = sortOrdersDesc(Array.from(orderMap.values()));
     return res.json({
       success: true,
+      configured: true,
       storage: 'Neon PostgreSQL',
       count: allOrders.length,
       orders: allOrders,
@@ -2103,10 +2109,11 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
   });
 });
 
-// Update / Edit Order Endpoint (persists A-to-Z edits to active store & Supabase)
-app.put('/api/orders/:id', async (req: Request, res: Response) => {
-  const orderId = decodeURIComponent(String(req.params.id || ''));
+// Update / Edit Order Endpoint (persists A-to-Z edits to active store & Neon PostgreSQL / Supabase)
+const handlePutOrder = async (req: Request, res: Response) => {
   const incomingOrder = req.body && typeof req.body === 'object' ? (req.body.order || req.body) : null;
+  const rawParamId = req.params.id || req.query?.id || incomingOrder?.id || '';
+  const orderId = decodeURIComponent(String(rawParamId)).trim();
 
   if (!orderId || !incomingOrder || typeof incomingOrder !== 'object') {
     return res.status(400).json({ success: false, error: 'Order ID and updated order object are required' });
@@ -2132,7 +2139,10 @@ app.put('/api/orders/:id', async (req: Request, res: Response) => {
     supabaseSaved: supaRes.saved,
     supabaseError: supaRes.error || null
   });
-});
+};
+
+app.put('/api/orders', handlePutOrder);
+app.put('/api/orders/:id', handlePutOrder);
 
 // Permanent Row Deletion Endpoint (All Data Erase or Selected Data Delete — never drops tables)
 app.post('/api/orders/delete', async (req: Request, res: Response) => {

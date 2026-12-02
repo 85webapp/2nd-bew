@@ -47,6 +47,7 @@ export default async function handler(req, res) {
       if (neonRes.ok) {
         return res.status(200).json({
           success: true,
+          configured: true,
           storage: 'Neon PostgreSQL',
           count: neonRes.orders.length,
           orders: neonRes.orders
@@ -55,6 +56,7 @@ export default async function handler(req, res) {
       console.warn('[GET /api/orders] Neon PostgreSQL read issue:', neonRes.error?.message || neonRes.error);
       return res.status(200).json({
         success: true,
+        configured: Boolean(neonRes.configured ?? true),
         storage: 'Neon PostgreSQL',
         count: 0,
         orders: [],
@@ -63,7 +65,12 @@ export default async function handler(req, res) {
     }
 
     if (candidates.length === 0) {
-      return res.status(200).json({ success: true, count: 0, orders: [] });
+      return res.status(200).json({
+        success: true,
+        configured: false,
+        count: 0,
+        orders: []
+      });
     }
 
     let lastWarning = null;
@@ -119,9 +126,9 @@ export default async function handler(req, res) {
         const rMedia = safeJson(r.media_urls);
         const pMedia = safeJson(p.mediaUrls);
 
-        const resolvedId = r.docket_id || p.id || p.orderId || r.id;
+        const resolvedId = r.docket_id || p.id || p.orderId || r.reference_code || r.id;
         const resolvedClientName = String(r.client_name || r.customer_name || p.clientName || p.party1?.fullName || p.firstParty || 'Client');
-        const resolvedFormName = String(r.form_name || p.formName || p.documentTitle || pLegal?.documentTitle || 'Legal Document');
+        const resolvedFormName = String(r.form_name || r.doc_type || p.formName || p.docType || p.documentTitle || p.serviceName || p.serviceTitle || pLegal?.documentTitle || 'Legal Document');
         const resolvedState = String(r.state || rLegal?.state || p.state || pLegal?.state || 'Delhi');
 
         const baseLegalData = rLegal || pLegal || (p.party1 || p.party2 || p.clauses || p.structuredBlocks ? {
@@ -156,7 +163,7 @@ export default async function handler(req, res) {
           clientEmail: String(r.client_email || p.clientEmail || p.party1?.email || ''),
           formType: String(r.form_type || p.formType || 'custom_document'),
           formName: resolvedFormName,
-          category: r.category || p.category || (rReg || pReg ? 'registration' : 'legal'),
+          category: r.category === 'registration' || (!r.category && p.category === 'registration') ? 'registration' : (rReg || pReg ? 'registration' : 'legal'),
           legalGroup: p.legalGroup,
           subCategory: p.subCategory,
           stampDutyPaidBy: p.stampDutyPaidBy || p.stamp_duty_paid_by,
@@ -177,11 +184,12 @@ export default async function handler(req, res) {
         };
       });
 
-      return res.status(200).json({ success: true, count: orders.length, orders });
+      return res.status(200).json({ success: true, configured: true, count: orders.length, orders });
     }
 
     return res.status(200).json({
       success: true,
+      configured: true,
       count: 0,
       orders: [],
       warning: lastWarning || 'Primary Supabase unreachable'
@@ -230,6 +238,7 @@ export default async function handler(req, res) {
       payload: sanitizedPayload,
       order_data: sanitizedPayload,
       data: sanitizedPayload,
+      created_at: incoming.createdAt || new Date().toISOString(),
       updated_at: incoming.updatedAt || new Date().toISOString()
     };
 

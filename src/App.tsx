@@ -7,7 +7,7 @@
  * Production-Ready without Mock Data
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Order, AuditLog, TelegramNotification } from './types';
 import { INITIAL_ORDERS, INITIAL_AUDIT_LOGS, INITIAL_NOTIFICATIONS } from './utils/mockData';
 import { DEFAULT_MASTER_KEY, autoDecryptFromUrl, decryptPayload } from './utils/crypto';
@@ -98,6 +98,8 @@ export default function App() {
   const [isProfileOpen, setIsProfileOpen] = useState(false);
   const [isUnlockerOpen, setIsUnlockerOpen] = useState(false);
   const [autoDecryptNotice, setAutoDecryptNotice] = useState<string | null>(null);
+  const [ordersSyncWarning, setOrdersSyncWarning] = useState<string | null>(null);
+  const [isSyncingOrders, setIsSyncingOrders] = useState(false);
 
   // Helper to generate next sequential CTC-2026-XXXX ID
   const getNextSequentialId = (currentOrders: Order[]) => {
@@ -207,9 +209,9 @@ export default function App() {
     }
   }, [orders, selectedOrder]);
 
-  // Persist order edits/creation to backend Neon PostgreSQL (/api/orders/:id) + legacy fallback
+  // Persist order edits/creation to backend Neon PostgreSQL (/api/orders) + legacy fallback
   const persistOrderToBackend = (order: Order) => {
-    fetch(`/api/orders/${encodeURIComponent(order.id)}`, {
+    fetch(`/api/orders?id=${encodeURIComponent(order.id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(order)
@@ -278,40 +280,55 @@ export default function App() {
     );
   };
 
-  // Sync with Backend Server (Neon PostgreSQL) on startup and background interval (every 18s when visible)
-  useEffect(() => {
-    const syncRemote = async () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        return;
-      }
-      try {
-        const serverRes = await fetch('/api/orders', {
-          cache: 'no-store',
-          headers: { 'Cache-Control': 'no-cache' }
-        });
-        if (serverRes.ok) {
-          const serverData = await serverRes.json();
-          if (serverData.success && Array.isArray(serverData.orders)) {
-            if (serverData.orders.length > 0) {
-              setOrders((prev) => mergeRemoteOrders(prev, serverData.orders));
-            }
-            return;
-          }
+  const refreshOrders = useCallback(async (force = false) => {
+    if (!force && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
+    if (force) setIsSyncingOrders(true);
+    try {
+      const serverRes = await fetch('/api/orders', {
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache' }
+      });
+      if (serverRes.ok) {
+        const serverData = await serverRes.json();
+        if (serverData.warning) {
+          setOrdersSyncWarning(String(serverData.warning));
+        } else if (serverData.success) {
+          setOrdersSyncWarning(null);
         }
-      } catch {
-        // server fetch fallback
+        if (serverData.success && Array.isArray(serverData.orders)) {
+          if (serverData.orders.length > 0) {
+            setOrders((prev) => mergeRemoteOrders(prev, serverData.orders));
+          }
+          return;
+        }
+      } else {
+        setOrdersSyncWarning(`Orders endpoint returned HTTP ${serverRes.status}`);
       }
+    } catch {
+      // server fetch fallback
+    } finally {
+      if (force) setIsSyncingOrders(false);
+    }
 
-      const remoteOrders = await fetchOrdersFromSupabase();
-      if (remoteOrders.length > 0) {
-        setOrders((prev) => mergeRemoteOrders(prev, remoteOrders));
-      }
-    };
-
-    syncRemote();
-    const interval = setInterval(syncRemote, 18000);
-    return () => clearInterval(interval);
+    const remoteOrders = await fetchOrdersFromSupabase();
+    if (remoteOrders.length > 0) {
+      setOrders((prev) => mergeRemoteOrders(prev, remoteOrders));
+    }
   }, []);
+
+  // Sync with Backend Server (Neon PostgreSQL) on startup, focus, and background interval (every 15s when visible)
+  useEffect(() => {
+    refreshOrders(false);
+    const interval = setInterval(() => refreshOrders(false), 15000);
+    const handleFocus = () => refreshOrders(false);
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [refreshOrders]);
 
   // Auto-decrypt only when pending orders actually exist
   const pendingDecryptionIds = orders
@@ -674,6 +691,9 @@ export default function App() {
                     setViewingOrder(order);
                   }}
                   onOpenUnlocker={() => setIsUnlockerOpen(true)}
+                  onRefreshOrders={() => refreshOrders(true)}
+                  isRefreshing={isSyncingOrders}
+                  syncWarning={ordersSyncWarning}
                 />
               )}
 

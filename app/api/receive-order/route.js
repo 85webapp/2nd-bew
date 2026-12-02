@@ -195,33 +195,66 @@ function decryptPayload(encryptedInput, privateKeyOrPass) {
 
 function extractMainDocumentBlockHints(data) {
   const hints = {};
-  const blocks =
-    data?.structuredBlocks ||
-    data?.legalData?.structuredBlocks ||
-    data?.documentSections?.['Main Document']?.structuredBlocks ||
-    data?.documentSections?.mainDocument?.structuredBlocks ||
-    [];
-  if (!Array.isArray(blocks)) return hints;
-  for (const blk of blocks) {
-    if (!blk || typeof blk !== 'object') continue;
-    const sources = [blk.fields, blk.data, blk.values, blk.items, blk.rows];
-    for (const src of sources) {
-      if (!src) continue;
-      if (Array.isArray(src)) {
-        for (const item of src) {
-          if (!item || typeof item !== 'object') continue;
-          const k = String(item.key || item.name || item.label || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-          const v = item.value ?? item.text ?? item.content;
-          if (k && v !== undefined && v !== null && String(v).trim() !== '') hints[k] = v;
+  if (!data || typeof data !== 'object') return hints;
+
+  const recordKV = (rawK, rawV) => {
+    if (!rawK || rawV === undefined || rawV === null) return;
+    if (typeof rawV === 'object') return;
+    const s = String(rawV).trim();
+    if (!s || /^(not provided|not filled|n\/a|na|null|undefined|-+|_+)$/i.test(s)) return;
+    const k = String(rawK).toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (k && !(k in hints)) hints[k] = rawV;
+  };
+
+  const walk = (node, depth = 0) => {
+    if (!node || typeof node !== 'object' || depth > 5) return;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (!item || typeof item !== 'object') continue;
+        const t = String(item.title || item.name || item.section || '');
+        if (t && /(proof\s*(of)?\s*(document|summary)|available\s*options)/i.test(t)) continue;
+        const k = item.key || item.name || item.label || item.title;
+        const v = item.value ?? item.answer ?? item.text ?? item.content;
+        if (k && v !== undefined) recordKV(k, v);
+        if (item.fields) walk(item.fields, depth + 1);
+        if (item.data) walk(item.data, depth + 1);
+        if (item.values) walk(item.values, depth + 1);
+        if (item.items) walk(item.items, depth + 1);
+        if (item.rows) walk(item.rows, depth + 1);
+      }
+      return;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (/(proof|availableoptions|consent)/i.test(k)) continue;
+      if (v && typeof v === 'object') {
+        if (
+          /^(blocks|sections|steps|structuredblocks|formdata|fields|answers|details|extrafields|maindocument|documentsections)$/i.test(
+            k.replace(/[^a-z0-9]/gi, '')
+          ) ||
+          /^block\d+_/i.test(k)
+        ) {
+          walk(v, depth + 1);
         }
-      } else if (typeof src === 'object') {
-        for (const [rk, rv] of Object.entries(src)) {
-          const k = String(rk).toLowerCase().replace(/[^a-z0-9]/g, '');
-          if (k && rv !== undefined && rv !== null && String(rv).trim() !== '') hints[k] = rv;
-        }
+      } else {
+        recordKV(k, v);
       }
     }
-  }
+  };
+
+  walk(data.Blocks);
+  walk(data.blocks);
+  walk(data.Sections);
+  walk(data.sections);
+  walk(data.Steps);
+  walk(data.steps);
+  walk(data.documentSections?.['Main Document']);
+  walk(data.documentSections?.mainDocument);
+  walk(data.structuredBlocks);
+  walk(data.legalData?.structuredBlocks);
+  walk(data.formData);
+  walk(data.fields);
+  walk(data.answers);
+
   return hints;
 }
 
@@ -361,13 +394,176 @@ export async function POST(request) {
       }
     }
 
-    const [aiSettled, proofSettled] = await Promise.allSettled([
+    const buildNormalized = (sourceData) => {
+      const blockHints = extractMainDocumentBlockHints(sourceData);
+      const formFields =
+        (sourceData.formData && typeof sourceData.formData === 'object' ? sourceData.formData : null) ||
+        (sourceData.fields && typeof sourceData.fields === 'object' ? sourceData.fields : null) ||
+        (sourceData.answers && typeof sourceData.answers === 'object' ? sourceData.answers : null) ||
+        {};
+      const orderId = (
+        sourceData.orderId ||
+        sourceData.id ||
+        sourceData.docketId ||
+        blockHints.orderid ||
+        initialOrderId
+      ).toString().trim();
+      const docketId = sourceData.docketId || sourceData.docket_id || sourceData.id || orderId;
+      const clientName =
+        pickNonGenericName(
+          sourceData.clientName,
+          sourceData.customerName,
+          sourceData.party1?.fullName,
+          sourceData.firstParty,
+          formFields.clientName,
+          formFields.customerName,
+          formFields.applicantName,
+          formFields.fullName,
+          formFields.name,
+          blockHints.fulllegalname,
+          blockHints.fullname,
+          blockHints.clientname,
+          blockHints.customername,
+          initialClientName
+        ) || 'Client';
+      const formName =
+        sourceData.formName ||
+        sourceData.docType ||
+        sourceData.documentTitle ||
+        sourceData.serviceName ||
+        formFields.formName ||
+        formFields.docType ||
+        formFields.documentTitle ||
+        blockHints.formname ||
+        blockHints.doctype ||
+        blockHints.documenttitle ||
+        blockHints.servicename ||
+        'Legal Service';
+      const clientPhone =
+        pickNonGenericName(
+          sourceData.clientPhone,
+          sourceData.party1?.phone,
+          formFields.clientPhone,
+          formFields.phone,
+          formFields.mobile,
+          blockHints.clientphone,
+          blockHints.phone,
+          blockHints.mobile
+        ) || '';
+      const clientEmail =
+        pickNonGenericName(
+          sourceData.clientEmail,
+          sourceData.party1?.email,
+          formFields.clientEmail,
+          formFields.email,
+          blockHints.clientemail,
+          blockHints.email
+        ) || '';
+      const state =
+        pickNonGenericName(sourceData.state, sourceData.legalData?.state, blockHints.state, blockHints.stateorut) || 'Delhi';
+      const duty = Number(String(sourceData.stampDutyValue ?? sourceData.stampDutyAmount ?? blockHints.stampdutyvalue ?? blockHints.stampdutyamount ?? 500).replace(/[^0-9.]/g, '')) || 0;
+      const nowIso = new Date().toISOString();
+
+      const structuredBlocks =
+        sourceData.structuredBlocks ||
+        sourceData.legalData?.structuredBlocks ||
+        sourceData.documentSections?.['Main Document']?.structuredBlocks ||
+        sourceData.documentSections?.mainDocument?.structuredBlocks ||
+        undefined;
+
+      const completePayloadObject = {
+        ...sourceData,
+        id: orderId,
+        orderId,
+        docketId,
+        clientName,
+        clientPhone,
+        clientEmail,
+        formName,
+        state,
+        stampDutyAmount: duty,
+        ...(Array.isArray(structuredBlocks) ? { structuredBlocks } : {})
+      };
+
+      const normalizedLegalData = sourceData.legalData
+        ? {
+            ...sourceData.legalData,
+            state,
+            ...(Array.isArray(structuredBlocks) && !sourceData.legalData.structuredBlocks ? { structuredBlocks } : {})
+          }
+        : {
+            documentTitle: formName,
+            party1: sourceData.party1 || { fullName: clientName, phone: clientPhone, email: clientEmail, address: '' },
+            party2: sourceData.party2,
+            clauses: sourceData.clauses,
+            propertyDetails: sourceData.propertyDetails,
+            state,
+            ...(Array.isArray(structuredBlocks) ? { structuredBlocks } : {})
+          };
+
+      const fullFieldMap = {
+        id: orderId,
+        docket_id: docketId,
+        customer_name: clientName,
+        reference_code: sourceData.referenceCode || `WA-RECV-${Date.now()}`,
+        client_name: clientName,
+        client_phone: clientPhone,
+        client_email: clientEmail,
+        form_type: sourceData.formType || sourceData.documentType || 'custom_document',
+        form_name: formName,
+        category: sourceData.category === 'registration' || (sourceData.registrationData && !sourceData.legalData) ? 'registration' : 'legal',
+        state,
+        stamp_duty_value: duty,
+        status: 'received',
+        structured_blocks: Array.isArray(structuredBlocks) ? structuredBlocks : null,
+        legal_data: normalizedLegalData,
+        registration_data: sourceData.registrationData || null,
+        raw_payload: completePayloadObject,
+        payload: completePayloadObject,
+        order_data: completePayloadObject,
+        data: completePayloadObject,
+        created_at: sourceData.createdAt || nowIso,
+        updated_at: nowIso,
+        source: body.source || sourceData.source || 'Website A'
+      };
+
+      return { orderId, clientName, formName, clientPhone, duty, completePayloadObject, fullFieldMap };
+    };
+
+    const useNeonMainDb = isNeonMainDocConfigured();
+    const initialNorm = buildNormalized(decryptedData);
+
+    const botToken = process.env.TELEGRAM_BOT_TOKEN;
+    const tgChatId = process.env.TELEGRAM_CHAT_ID || '@Quadtrix_Ops_Alerts';
+    const sendTelegramPromise = (async () => {
+      if (!botToken) return;
+      try {
+        const msg = `🔔 *नया ऑर्डर आ चुका है!*\n\n• *ऑर्डर आईडी:* \`${initialNorm.orderId}\`\n• *क्लाइंट का नाम:* *${initialNorm.clientName}*\n• *सेवा / फॉर्म:* ${initialNorm.formName}\n• *मोबाइल नंबर:* ${initialNorm.clientPhone}\n• *स्टाम्प ड्यूटी:* ₹${initialNorm.duty}/-\n\n_✓ सारा डेटा प्रोसेस कर दिया गया है_`;
+        const tgCtrl = new AbortController();
+        const tgTimer = setTimeout(() => tgCtrl.abort(), 2500);
+        const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: tgChatId, text: msg, parse_mode: 'Markdown' }),
+          signal: tgCtrl.signal
+        }).finally(() => clearTimeout(tgTimer));
+        if (!tgRes.ok) console.error('TELEGRAM API ERROR:', await tgRes.text());
+      } catch (tgErr) {
+        console.error('TELEGRAM NOTIFICATION ERROR:', tgErr);
+      }
+    })();
+
+    const [initialMainSettled, aiSettled, proofSettled] = await Promise.allSettled([
+      useNeonMainDb
+        ? upsertMainDocumentOrderToNeon(initialNorm.fullFieldMap)
+        : insertIntoPrimarySupabaseOrders(initialNorm.fullFieldMap, initialNorm.fullFieldMap),
       process.env.GEMINI_API_KEY?.trim()
         ? structureLegalDraftWithGemini(decryptedData, { timeoutMs: 3500, singleAttempt: true })
         : Promise.resolve({ aiFormatted: false, orderData: decryptedData }),
       consentProof
         ? saveConsentProofToSecondSupabase(consentProof)
-        : Promise.resolve({ saved: false, error: null })
+        : Promise.resolve({ saved: false, error: null }),
+      sendTelegramPromise
     ]);
 
     let aiFormatted = false;
@@ -383,129 +579,22 @@ export async function POST(request) {
       console.error('NEON PROOF POSTGRESQL INSERT ERROR:', consentProofSaveRes.error);
     }
 
+    const finalNorm = buildNormalized(decryptedData);
+    let dbResult = initialMainSettled.status === 'fulfilled'
+      ? initialMainSettled.value
+      : { ok: false, networkError: true, error: { message: initialMainSettled.reason?.message || 'Main DB insert failed' } };
+
+    if (!dbResult.ok || aiFormatted) {
+      try {
+        const updRes = useNeonMainDb
+          ? await upsertMainDocumentOrderToNeon(finalNorm.fullFieldMap)
+          : await insertIntoPrimarySupabaseOrders(finalNorm.fullFieldMap, finalNorm.fullFieldMap);
+        if (updRes.ok || !dbResult.ok) dbResult = updRes;
+      } catch {}
+    }
+
     console.log('--- RECEIVED & DECRYPTED PAYLOAD (ORDER SANITIZED) ---', decryptedData);
 
-    const blockHints = extractMainDocumentBlockHints(decryptedData);
-    const formFields =
-      (decryptedData.formData && typeof decryptedData.formData === 'object' ? decryptedData.formData : null) ||
-      (decryptedData.fields && typeof decryptedData.fields === 'object' ? decryptedData.fields : null) ||
-      (decryptedData.answers && typeof decryptedData.answers === 'object' ? decryptedData.answers : null) ||
-      {};
-    const orderId = (
-      decryptedData.orderId ||
-      decryptedData.id ||
-      decryptedData.docketId ||
-      blockHints.orderid ||
-      initialOrderId
-    ).toString().trim();
-    const docketId = decryptedData.docketId || decryptedData.docket_id || decryptedData.id || orderId;
-    const clientName =
-      pickNonGenericName(
-        decryptedData.clientName,
-        decryptedData.customerName,
-        decryptedData.party1?.fullName,
-        decryptedData.firstParty,
-        formFields.clientName,
-        formFields.customerName,
-        formFields.applicantName,
-        formFields.fullName,
-        formFields.name,
-        blockHints.clientname,
-        blockHints.customername,
-        initialClientName
-      ) || 'Client';
-    const formName = decryptedData.formName || decryptedData.documentTitle || formFields.formName || formFields.documentTitle || blockHints.formname || blockHints.documenttitle || 'Legal Service';
-    const clientPhone = decryptedData.clientPhone || decryptedData.party1?.phone || formFields.clientPhone || formFields.phone || formFields.mobile || blockHints.clientphone || blockHints.phone || 'Not Provided';
-    const duty = Number(decryptedData.stampDutyValue ?? decryptedData.stampDutyAmount ?? blockHints.stampdutyvalue ?? blockHints.stampdutyamount ?? 500) || 0;
-    const nowIso = new Date().toISOString();
-
-    const structuredBlocks =
-      decryptedData.structuredBlocks ||
-      decryptedData.legalData?.structuredBlocks ||
-      decryptedData.documentSections?.['Main Document']?.structuredBlocks ||
-      decryptedData.documentSections?.mainDocument?.structuredBlocks ||
-      undefined;
-
-    const completePayloadObject = {
-      ...decryptedData,
-      id: orderId,
-      orderId,
-      docketId,
-      clientName,
-      clientPhone,
-      formName,
-      stampDutyAmount: duty,
-      ...(Array.isArray(structuredBlocks) ? { structuredBlocks } : {})
-    };
-
-    const normalizedLegalData = decryptedData.legalData
-      ? {
-          ...decryptedData.legalData,
-          ...(Array.isArray(structuredBlocks) && !decryptedData.legalData.structuredBlocks ? { structuredBlocks } : {})
-        }
-      : {
-          documentTitle: formName,
-          party1: decryptedData.party1,
-          party2: decryptedData.party2,
-          clauses: decryptedData.clauses,
-          propertyDetails: decryptedData.propertyDetails,
-          state: decryptedData.state,
-          ...(Array.isArray(structuredBlocks) ? { structuredBlocks } : {})
-        };
-
-    const fullFieldMap = {
-      id: orderId,
-      docket_id: docketId,
-      customer_name: clientName,
-      reference_code: decryptedData.referenceCode || `WA-RECV-${Date.now()}`,
-      client_name: clientName,
-      client_phone: clientPhone,
-      client_email: decryptedData.clientEmail || '',
-      form_name: formName,
-      category: decryptedData.category || 'legal',
-      stamp_duty_value: duty,
-      status: 'received',
-      legal_data: normalizedLegalData,
-      registration_data: decryptedData.registrationData || null,
-      raw_payload: completePayloadObject,
-      payload: completePayloadObject,
-      order_data: completePayloadObject,
-      created_at: decryptedData.createdAt || nowIso,
-      updated_at: nowIso,
-      source: body.source || 'Website A'
-    };
-
-    const botToken = process.env.TELEGRAM_BOT_TOKEN;
-    const tgChatId = process.env.TELEGRAM_CHAT_ID || '@Quadtrix_Ops_Alerts';
-    const sendTelegramPromise = (async () => {
-      if (!botToken) return;
-      try {
-        const msg = `🔔 *नया ऑर्डर आ चुका है!*\n\n• *ऑर्डर आईडी:* \`${orderId}\`\n• *क्लाइंट का नाम:* *${clientName}*\n• *सेवा / फॉर्म:* ${formName}\n• *मोबाइल नंबर:* ${clientPhone}\n• *स्टाम्प ड्यूटी:* ₹${duty}/-\n\n_✓ सारा डेटा प्रोसेस कर दिया गया है_`;
-        const tgCtrl = new AbortController();
-        const tgTimer = setTimeout(() => tgCtrl.abort(), 2500);
-        const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ chat_id: tgChatId, text: msg, parse_mode: 'Markdown' }),
-          signal: tgCtrl.signal
-        }).finally(() => clearTimeout(tgTimer));
-        if (!tgRes.ok) console.error('TELEGRAM API ERROR:', await tgRes.text());
-      } catch (tgErr) {
-        console.error('TELEGRAM NOTIFICATION ERROR:', tgErr);
-      }
-    })();
-
-    const useNeonMainDb = isNeonMainDocConfigured();
-    const [primaryDbSettled] = await Promise.allSettled([
-      useNeonMainDb
-        ? upsertMainDocumentOrderToNeon(fullFieldMap)
-        : insertIntoPrimarySupabaseOrders(fullFieldMap, fullFieldMap),
-      sendTelegramPromise
-    ]);
-
-    const dbResult = primaryDbSettled.status === 'fulfilled'
-      ? primaryDbSettled.value
-      : { ok: false, networkError: true, error: { message: primaryDbSettled.reason?.message || 'Main DB insert failed' } };
     const mainDbSaved = Boolean(dbResult.ok);
     const dbBackend = useNeonMainDb ? 'Neon PostgreSQL' : 'Primary Supabase';
     const supabaseError = !dbResult.ok ? (dbResult.error || { message: `${dbBackend} insert failed` }) : null;
@@ -516,9 +605,9 @@ export async function POST(request) {
     return new Response(JSON.stringify({
       success: true,
       status: mainDbSaved ? 'PROCESSED_AND_STORED' : 'PROCESSED_DB_UNREACHABLE',
-      orderId,
-      clientName,
-      formName,
+      orderId: finalNorm.orderId,
+      clientName: finalNorm.clientName,
+      formName: finalNorm.formName,
       mainDbBackend: dbBackend,
       mainDbSaved,
       supabaseSaved: mainDbSaved,
@@ -531,7 +620,7 @@ export async function POST(request) {
       draftReferenceId: consentProof?.draftReferenceId || null,
       consentProofError: consentProofSaveRes.error || null,
       aiFormatted,
-      order: dbResult.data?.[0] || completePayloadObject
+      order: dbResult.data?.[0] || finalNorm.completePayloadObject
     }), {
       status: 200,
       headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }

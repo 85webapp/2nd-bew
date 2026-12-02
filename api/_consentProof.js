@@ -185,7 +185,7 @@ function findDocumentSection(sections, targets) {
     for (const item of sections) {
       if (!item || typeof item !== 'object') continue;
       const label = normKey(item.title || item.name || item.section || item.type || item.id || '');
-      if (targets.some((t) => label === t || label.includes(t))) {
+      if (targets.some((t) => label === t || (t !== 'document' && label.includes(t)))) {
         return item;
       }
     }
@@ -193,7 +193,7 @@ function findDocumentSection(sections, targets) {
   }
   for (const [k, v] of Object.entries(sections)) {
     const nk = normKey(k);
-    if (targets.some((t) => nk === t || nk.includes(t)) && v && typeof v === 'object') {
+    if (targets.some((t) => nk === t || (t !== 'document' && nk.includes(t))) && v && typeof v === 'object') {
       return v;
     }
   }
