@@ -96,12 +96,15 @@ export const RegistrationChecklistView: React.FC<RegistrationChecklistViewProps>
   };
 
   const resolvedApplicantName = pickDossier(regData.applicantName, nestedCtx.party1.fullName, nestedCtx.clientName, order.clientName) || 'Applicant';
-  const resolvedPhone = pickDossier(regData.contactNumber, nestedCtx.party1.phone, nestedCtx.clientPhone, order.clientPhone) || 'Not Provided';
-  const resolvedEmail = pickDossier(regData.email, nestedCtx.party1.email, nestedCtx.clientEmail, order.clientEmail) || 'Not Provided';
-  const resolvedPan = pickDossier(regData.panNumber, nestedCtx.party1.pan) || 'Not Provided';
-  const resolvedAadhaar = pickDossier(regData.aadhaarNumber, nestedCtx.party1.aadhaar) || 'Not Provided';
+  const resolvedPhone = pickDossier(regData.contactNumber, nestedCtx.party1.phone, nestedCtx.clientPhone, order.clientPhone);
+  const resolvedEmail = pickDossier(regData.email, nestedCtx.party1.email, nestedCtx.clientEmail, order.clientEmail);
+  const resolvedPan = pickDossier(regData.panNumber, nestedCtx.party1.pan);
+  const resolvedAadhaar = pickDossier(regData.aadhaarNumber, nestedCtx.party1.aadhaar);
   const resolvedConstitution = pickDossier(regData.constitutionType, nestedCtx.party1.entityType);
+  const resolvedBusinessName = pickDossier(regData.businessName);
+  const resolvedAnnualTurnover = pickDossier(regData.annualTurnover !== undefined && regData.annualTurnover !== null ? String(regData.annualTurnover) : '');
   const resolvedBusinessAddress = pickDossier(regData.businessAddress, nestedCtx.party1.address);
+  const isIndividualDossier = !resolvedBusinessName && !resolvedAnnualTurnover && (!resolvedConstitution || /^(individual|personal|self)$/i.test(resolvedConstitution));
 
   const handleCompleteFiling = () => {
     const updatedOrder: Order = {
@@ -110,10 +113,10 @@ export const RegistrationChecklistView: React.FC<RegistrationChecklistViewProps>
       registrationData: {
         ...regData,
         applicantName: resolvedApplicantName,
-        contactNumber: resolvedPhone,
-        email: resolvedEmail,
-        panNumber: resolvedPan !== 'Not Provided' ? resolvedPan : regData.panNumber,
-        aadhaarNumber: resolvedAadhaar !== 'Not Provided' ? resolvedAadhaar : regData.aadhaarNumber,
+        contactNumber: resolvedPhone || regData.contactNumber,
+        email: resolvedEmail || regData.email,
+        panNumber: resolvedPan || regData.panNumber,
+        aadhaarNumber: resolvedAadhaar || regData.aadhaarNumber,
         officerNotes,
         filingAckNumber: ackNumber || `ACK-${Date.now()}`
       },
@@ -144,7 +147,9 @@ export const RegistrationChecklistView: React.FC<RegistrationChecklistViewProps>
             {regData.serviceTitle}
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Client: <strong className="text-slate-800">{resolvedApplicantName}</strong> • Phone: <strong className="text-slate-800">{resolvedPhone}</strong> • Email: {resolvedEmail}
+            Client: <strong className="text-slate-800">{resolvedApplicantName}</strong>
+            {resolvedPhone ? <> • Phone: <strong className="text-slate-800">{resolvedPhone}</strong></> : null}
+            {resolvedEmail ? <> • Email: <strong className="text-slate-800">{resolvedEmail}</strong></> : null}
           </p>
         </div>
 
@@ -178,28 +183,42 @@ export const RegistrationChecklistView: React.FC<RegistrationChecklistViewProps>
               Applicant Identification
             </h3>
             <div className="space-y-2.5 text-xs">
-              <div className="flex justify-between py-1 border-b border-gray-100">
+              <div className="flex justify-between gap-3 py-1 border-b border-gray-100">
                 <span className="text-slate-500">Applicant Full Name:</span>
-                <span className="font-semibold text-slate-900">{resolvedApplicantName}</span>
+                <span className="font-semibold text-slate-900 text-right">{resolvedApplicantName}</span>
               </div>
-              <div className="flex justify-between py-1 border-b border-gray-100">
-                <span className="text-slate-500">Income Tax PAN:</span>
-                <span className="font-mono font-bold text-slate-900">{resolvedPan}</span>
-              </div>
-              <div className="flex justify-between py-1 border-b border-gray-100">
-                <span className="text-slate-500">Aadhaar (UIDAI):</span>
-                <span className="font-mono text-slate-900">{resolvedAadhaar}</span>
-              </div>
-              <div className="flex justify-between py-1 border-b border-gray-100">
-                <span className="text-slate-500">Registered Phone:</span>
-                <span className="font-semibold text-slate-900">{resolvedPhone}</span>
-              </div>
-              <div className="flex justify-between py-1 border-b border-gray-100">
-                <span className="text-slate-500">Email Address:</span>
-                <span className="text-slate-900">{resolvedEmail}</span>
-              </div>
+              {resolvedPan && (
+                <div className="flex justify-between gap-3 py-1 border-b border-gray-100">
+                  <span className="text-slate-500">Income Tax PAN:</span>
+                  <span className="font-mono font-bold text-slate-900">{resolvedPan}</span>
+                </div>
+              )}
+              {resolvedAadhaar && (
+                <div className="flex justify-between gap-3 py-1 border-b border-gray-100">
+                  <span className="text-slate-500">Aadhaar (UIDAI):</span>
+                  <span className="font-mono text-slate-900">{resolvedAadhaar}</span>
+                </div>
+              )}
+              {resolvedPhone && (
+                <div className="flex justify-between gap-3 py-1 border-b border-gray-100">
+                  <span className="text-slate-500">Registered Phone:</span>
+                  <span className="font-semibold text-slate-900">{resolvedPhone}</span>
+                </div>
+              )}
+              {resolvedEmail && (
+                <div className="flex justify-between gap-3 py-1 border-b border-gray-100">
+                  <span className="text-slate-500">Email Address:</span>
+                  <span className="text-slate-900 break-all text-right">{resolvedEmail}</span>
+                </div>
+              )}
+              {isIndividualDossier && resolvedBusinessAddress && (
+                <div className="py-1 border-b border-gray-100">
+                  <span className="text-slate-500 block mb-0.5">Address:</span>
+                  <span className="text-slate-800 leading-snug">{resolvedBusinessAddress}</span>
+                </div>
+              )}
               {regData.taxYearOrAssessmentYear && (
-                <div className="flex justify-between py-1">
+                <div className="flex justify-between gap-3 py-1">
                   <span className="text-slate-500">Assessment Period:</span>
                   <span className="font-semibold text-blue-600">{regData.taxYearOrAssessmentYear}</span>
                 </div>
@@ -207,30 +226,30 @@ export const RegistrationChecklistView: React.FC<RegistrationChecklistViewProps>
             </div>
           </div>
 
-          {/* Business & Commercial Profile (if available) */}
-          {(regData.businessName || resolvedConstitution || resolvedBusinessAddress) && (
+          {/* Business & Commercial Profile (only for commercial / non-individual entities) */}
+          {!isIndividualDossier && (resolvedBusinessName || resolvedConstitution || resolvedAnnualTurnover || resolvedBusinessAddress) && (
             <div className="bg-white rounded-xl border border-gray-200 p-5 shadow-xs">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600 mb-3 flex items-center gap-2">
                 <Building2 className="w-4 h-4 text-blue-600" />
                 Commercial Entity Details
               </h3>
               <div className="space-y-2.5 text-xs">
-                {regData.businessName && (
-                  <div className="flex justify-between py-1 border-b border-gray-100">
+                {resolvedBusinessName && (
+                  <div className="flex justify-between gap-3 py-1 border-b border-gray-100">
                     <span className="text-slate-500">Trade / Firm Name:</span>
-                    <span className="font-semibold text-slate-900">{regData.businessName}</span>
+                    <span className="font-semibold text-slate-900 text-right">{resolvedBusinessName}</span>
                   </div>
                 )}
                 {resolvedConstitution && (
-                  <div className="flex justify-between py-1 border-b border-gray-100">
+                  <div className="flex justify-between gap-3 py-1 border-b border-gray-100">
                     <span className="text-slate-500">Constitution:</span>
                     <span className="font-semibold text-slate-900">{resolvedConstitution}</span>
                   </div>
                 )}
-                {regData.annualTurnover && (
-                  <div className="flex justify-between py-1 border-b border-gray-100">
+                {resolvedAnnualTurnover && (
+                  <div className="flex justify-between gap-3 py-1 border-b border-gray-100">
                     <span className="text-slate-500">Turnover / Declared:</span>
-                    <span className="font-semibold text-slate-900">{regData.annualTurnover}</span>
+                    <span className="font-semibold text-slate-900">{resolvedAnnualTurnover}</span>
                   </div>
                 )}
                 {resolvedBusinessAddress && (
@@ -428,7 +447,7 @@ export const RegistrationChecklistView: React.FC<RegistrationChecklistViewProps>
 
               <button
                 onClick={() => {
-                  onSendNotification(`📌 *DOSSIER UPDATE*\n• Client: ${regData.applicantName}\n• Service: ${regData.serviceTitle}\n• Status: ${order.status}\n• Note: ${officerNotes || 'No notes'}`);
+                  onSendNotification(`📌 *DOSSIER UPDATE*\n• Client: ${resolvedApplicantName}\n• Service: ${regData.serviceTitle}\n• Status: ${order.status}\n• Note: ${officerNotes || 'No notes'}`);
                   alert('Telegram notification sent to operations stream!');
                 }}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 transition-colors"

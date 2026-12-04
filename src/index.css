@@ -12,7 +12,8 @@
 
 /* Legal Document Typography */
 .font-legal {
-  font-family: "Georgia", "Times New Roman", Cambria, serif;
+  font-family: "Times New Roman", "Georgia", Cambria, serif;
+  line-height: 1.55;
 }
 
 /* Print Specific Rules for Indian Legal Stamp Paper & Contracts */
@@ -51,6 +52,11 @@
   .a4-sheet-page:last-child {
     page-break-after: auto;
     break-after: auto;
+  }
+
+  .legal-keep-together {
+    page-break-inside: avoid;
+    break-inside: avoid;
   }
 
   @page {

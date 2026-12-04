@@ -149,6 +149,10 @@ export default async function handler(req, res) {
       topOffset,
       blankStartPercent,
       blankEndPercent,
+      leftPaddingPercent,
+      rightPaddingPercent,
+      leftOffset,
+      rightOffset,
       order
     } = req.body || {};
 
@@ -158,7 +162,13 @@ export default async function handler(req, res) {
 
     const startPct = Math.max(15, Math.min(88, Number(blankStartPercent) || 54));
     const endPct = Math.max(startPct + 8, Math.min(98, Number(blankEndPercent) || 94));
+    const leftPctRaw = Number.isFinite(Number(leftPaddingPercent)) ? Number(leftPaddingPercent) : 7;
+    const rightPctRaw = Number.isFinite(Number(rightPaddingPercent)) ? Number(rightPaddingPercent) : 7;
+    const leftPct = Math.max(0, Math.min(35, leftPctRaw));
+    const rightPct = Math.max(0, Math.min(70 - leftPct, Math.min(35, rightPctRaw)));
     const computedTopPt = Number(topOffset) || Math.round((startPct / 100) * 841.89);
+    const computedLeftPt = Number.isFinite(Number(leftOffset)) ? Number(leftOffset) : Math.round((leftPct / 100) * 595.28);
+    const computedRightPt = Number.isFinite(Number(rightOffset)) ? Number(rightOffset) : Math.round((rightPct / 100) * 595.28);
 
     const cloudRes = await uploadToCloudinary(stampPaperImageBase64, `ctc_stamp_${orderId}`);
     const nowIso = new Date().toISOString();
@@ -173,7 +183,11 @@ export default async function handler(req, res) {
       eStampPaperUrl: cloudRes.url,
       blankStartPercent: startPct,
       blankEndPercent: endPct,
+      leftPaddingPercent: leftPct,
+      rightPaddingPercent: rightPct,
       topOffsetPt: computedTopPt,
+      leftOffsetPt: computedLeftPt,
+      rightOffsetPt: computedRightPt,
       aiAnalyzed: false
     };
 

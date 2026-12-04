@@ -27,8 +27,7 @@ import { UploadView } from './components/UploadView';
 import { FormatsView } from './components/FormatsView';
 import { DocumentErrorBoundary } from './components/DocumentRenderer';
 import { ViewDocumentScreen } from './components/ViewDocumentScreen';
-import { SettingsModal } from './components/SettingsModal';
-import { DeleteDataView } from './components/DeleteDataView';
+import { SettingsView } from './components/SettingsView';
 import { ProfileDrawerModal } from './components/ProfileDrawerModal';
 import { InboundPayloadModal } from './components/InboundPayloadModal';
 
@@ -93,8 +92,8 @@ export default function App() {
   const [viewingOrder, setViewingOrder] = useState<Order | null>(null);
 
   // Modals & dedicated full-page states
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [isDeletePageOpen, setIsDeletePageOpen] = useState(false);
+  const [isSettingsPageOpen, setIsSettingsPageOpen] = useState(false);
+  const [settingsNavTick, setSettingsNavTick] = useState(0);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
   const [isUnlockerOpen, setIsUnlockerOpen] = useState(false);
   const [autoDecryptNotice, setAutoDecryptNotice] = useState<string | null>(null);
@@ -249,11 +248,15 @@ export default function App() {
             Boolean(loc.registrationData) === Boolean(srv.registrationData) &&
             (loc.uploadedFiles?.length || 0) === (srv.uploadedFiles?.length || 0) &&
             (loc.legalData?.structuredBlocks?.length || 0) === (srv.legalData?.structuredBlocks?.length || 0) &&
+            Boolean(loc.legalData?.aiFormatted) === Boolean(srv.legalData?.aiFormatted) &&
+            loc.legalData?.aiFormattedAt === srv.legalData?.aiFormattedAt &&
             Boolean(loc.stampData?.verified) === Boolean(srv.stampData?.verified) &&
             loc.stampData?.scanUrl === srv.stampData?.scanUrl &&
             loc.stampData?.pdfUrl === srv.stampData?.pdfUrl &&
             loc.stampData?.blankStartPercent === srv.stampData?.blankStartPercent &&
-            loc.stampData?.blankEndPercent === srv.stampData?.blankEndPercent)
+            loc.stampData?.blankEndPercent === srv.stampData?.blankEndPercent &&
+            loc.stampData?.leftPaddingPercent === srv.stampData?.leftPaddingPercent &&
+            loc.stampData?.rightPaddingPercent === srv.stampData?.rightPaddingPercent)
         ) {
           orderMap.set(srv.id, loc);
         } else {
@@ -640,7 +643,11 @@ export default function App() {
       
       {/* 1. Header (Centered CTC + Left Profile Icon + Right Inbound Unlock & Settings) */}
       <Header
-        onOpenSettings={() => setIsSettingsOpen(true)}
+        onOpenSettings={() => {
+          setViewingOrder(null);
+          setIsSettingsPageOpen(true);
+          setSettingsNavTick((t) => t + 1);
+        }}
         onOpenProfile={() => setIsProfileOpen(true)}
         onOpenUnlocker={() => setIsUnlockerOpen(true)}
         masterKeyConfigured={Boolean(masterKey)}
@@ -665,12 +672,14 @@ export default function App() {
 
       {/* 2. Main Content Container */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5">
-        <DocumentErrorBoundary onBack={() => { setViewingOrder(null); setIsDeletePageOpen(false); setActiveTab('orders'); }} backLabel="Return to Orders">
-          {/* DEDICATED FULL-PAGE DELETE DATA SCREEN (Opened from Settings -> Delete) */}
-          {isDeletePageOpen ? (
-            <DeleteDataView
+        <DocumentErrorBoundary onBack={() => { setViewingOrder(null); setIsSettingsPageOpen(false); setActiveTab('orders'); }} backLabel="Return to Orders">
+          {/* DEDICATED FULL-PAGE SETTINGS SCREEN (Hub -> Final Documents / Proof / Delete) */}
+          {isSettingsPageOpen ? (
+            <SettingsView
               orders={orders}
-              onBack={() => setIsDeletePageOpen(false)}
+              navTick={settingsNavTick}
+              onBack={() => setIsSettingsPageOpen(false)}
+              onClearAllOrders={handleClearAllData}
               onDeletionComplete={handleSupabaseDeletionComplete}
             />
           ) : viewingOrder ? (
@@ -723,6 +732,7 @@ export default function App() {
               {activeTab === 'formats' && (
                 <FormatsView
                   orders={orders}
+                  onUpdateOrder={handleSaveOrder}
                   onSelectOrderForView={(order) => {
                     setSelectedOrder(order);
                     setViewingOrder(order);
@@ -735,7 +745,7 @@ export default function App() {
       </main>
 
       {/* 3. Bottom Navigation: Exactly 4 Fixed Tabs (Orders, Edit, Upload, Formats) */}
-      {!viewingOrder && !isDeletePageOpen && (
+      {!viewingOrder && !isSettingsPageOpen && (
         <BottomNav
           activeTab={activeTab}
           onTabChange={setActiveTab}
@@ -759,18 +769,6 @@ export default function App() {
         }}
         onIngestOrder={handleIngestOrder}
         onSendNotification={sendTelegramNotification}
-      />
-
-      {/* Settings Modal (Final Document & Environment Security) */}
-      <SettingsModal
-        isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
-        orders={orders}
-        onClearAllOrders={handleClearAllData}
-        onOpenDeletePage={() => {
-          setViewingOrder(null);
-          setIsDeletePageOpen(true);
-        }}
       />
 
       {/* Profile & Order Management Drawer Modal */}

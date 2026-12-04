@@ -4,15 +4,23 @@
  *
  * Server-Side Gemini Legal Format & Drafting Intelligence Service
  * Uses @google/genai (gemini-4-hydrogen) strictly with process.env.GEMINI_API_KEY
- * to inspect incoming Website A payloads (unwrapping Blocks/Sections/Steps),
- * strictly omit missing optional structures (e.g. witnesses/second party/property
- * when not submitted), weave selected checkbox texts into proper numbered legal
- * clauses/affirmations, and output authentic Indian legal format prose.
+ * - Routes strictly by LegalDocumentCategory: 'agreement' | 'affidavit' | 'noc' | 'declaration'
+ * - Strips UI metadata, broken covenant flags, raw order IDs, and platform indemnity disclaimers
+ * - Deduplicates accepted covenants and weaves real Block 1..5 data into court-ready Indian legal prose
  */
 
 import { GoogleGenAI, Type } from '@google/genai';
+import {
+  classifyLegalDocumentCategory,
+  cleanLegalProseText,
+  deduplicateAndCleanClauses,
+  isBannedNoiseKey,
+  isBannedNoiseText,
+  isPlatformIndemnityText,
+  LegalDocumentCategory
+} from '../utils/legalDocumentHelpers';
 
-const DEFAULT_GEMINI_TIMEOUT_MS = 14000;
+const DEFAULT_GEMINI_TIMEOUT_MS = 16000;
 
 let cachedAiClient: GoogleGenAI | null = null;
 let cachedKey = '';
@@ -62,25 +70,29 @@ const AI_SKIP_KEYS = new Set([
   'noticeversion', 'actionevent', 'ipaddress', 'useragent', 'recordhash', 'verifiedat',
   'allaccepted',
   'availableoptions', 'available_options', 'optiondefinitions', 'optionscatalog',
-  'encryptedpayload', 'signature', 'hmac', 'hmacsignature', 'hmacverified', 'signatureverified'
+  'encryptedpayload', 'signature', 'hmac', 'hmacsignature', 'hmacverified', 'signatureverified',
+  'pagenumber', 'sectiontitle', 'totalamountpayablepostdelivery', 'isabove18', 'above18',
+  'filled', 'confirmed', 'answer', 'ticked', 'checked', 'selected', 'optionalfields',
+  'requiredfields', 'mandatoryfields', 'fieldschema', 'fieldsmetadata', 'uischema'
 ].map(normKey));
 
 const AI_ROOT_CONSENT_BOX_KEYS = new Set(['checkbox1', 'checkbox2', 'checkbox3', 'checkbox4', 'checkbox5']);
 
 function sanitizePayloadForAi(input: any, depth = 0, insideFormBlock = false): any {
-  if (depth > 6) return '[Nested]';
+  if (depth > 6) return undefined;
   if (input === null || input === undefined) return input;
   if (typeof input === 'string') {
-    if (input.startsWith('data:') && input.includes(';base64,')) {
-      return undefined;
-    }
-    if (input.length > 2000) {
-      return `${input.slice(0, 2000)}... [truncated]`;
-    }
-    return input;
+    if (input.startsWith('data:') && input.includes(';base64,')) return undefined;
+    if (isPlatformIndemnityText(input) || isBannedNoiseText(input)) return undefined;
+    const cleaned = cleanLegalProseText(input);
+    if (!cleaned) return undefined;
+    return cleaned.length > 2000 ? `${cleaned.slice(0, 2000)}... [truncated]` : cleaned;
   }
   if (Array.isArray(input)) {
-    const mapped = input.slice(0, 50).map((item) => sanitizePayloadForAi(item, depth + 1, insideFormBlock)).filter((v) => !isEmptyVal(v));
+    const mapped = input
+      .slice(0, 50)
+      .map((item) => sanitizePayloadForAi(item, depth + 1, insideFormBlock))
+      .filter((v) => !isEmptyVal(v));
     return mapped.length > 0 ? mapped : undefined;
   }
   if (typeof input === 'object') {
@@ -88,9 +100,23 @@ function sanitizePayloadForAi(input: any, depth = 0, insideFormBlock = false): a
     for (const [k, v] of Object.entries(input)) {
       if (v === undefined || v === null || v === '') continue;
       const nk = normKey(k);
-      if (AI_SKIP_KEYS.has(nk)) continue;
+      if (AI_SKIP_KEYS.has(nk) || isBannedNoiseKey(k)) continue;
       if (nk === 'proofdocument' && v && typeof v === 'object') continue;
       if (!insideFormBlock && AI_ROOT_CONSENT_BOX_KEYS.has(nk)) continue;
+
+      if (nk === 'termsresponses' && Array.isArray(v)) {
+        const cleanedTerms = v
+          .map((item: any) => {
+            if (!item || typeof item !== 'object') return null;
+            const topic = cleanLegalProseText(String(item.topic || item.title || item.label || ''));
+            const ans = cleanLegalProseText(String(item.answer || item.value || item.response || ''));
+            if (!topic || isPlatformIndemnityText(topic) || isPlatformIndemnityText(ans)) return null;
+            return ans && !isBannedNoiseText(ans) ? { topic, detail: ans } : { topic, accepted: true };
+          })
+          .filter(Boolean);
+        if (cleanedTerms.length > 0) out.acceptedTerms = cleanedTerms;
+        continue;
+      }
 
       const childInsideForm =
         insideFormBlock ||
@@ -112,8 +138,16 @@ function sanitizePayloadForAi(input: any, depth = 0, insideFormBlock = false): a
         if (Object.keys(mainOnly).length > 0) out[k] = mainOnly;
         continue;
       }
+
+      if (typeof v === 'boolean') {
+        if (v === true && !['aiformatted', 'hmacverified', 'signatureverified', 'verified', 'isdecrypted'].includes(nk)) {
+          out[k] = true;
+        }
+        continue;
+      }
+
       const cleaned = sanitizePayloadForAi(v, depth + 1, childInsideForm);
-      if (!isEmptyVal(cleaned) || typeof cleaned === 'boolean') {
+      if (!isEmptyVal(cleaned)) {
         out[k] = cleaned;
       }
     }
@@ -126,8 +160,9 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
   const confirmedDeclarations: string[] = [];
   const seenDecl = new Set<string>();
   const addDecl = (text: string) => {
-    const t = String(text || '').trim();
-    if (!t || t.length < 3) return;
+    const t = cleanLegalProseText(text);
+    if (!t || t.length < 6) return;
+    if (isPlatformIndemnityText(t) || isBannedNoiseText(t)) return;
     const nk = normKey(t);
     if (seenDecl.has(nk)) return;
     seenDecl.add(nk);
@@ -141,7 +176,6 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
     orderData.documentSections?.['Main Document']?.blocks ||
     {};
 
-  // Extract genuine witnesses
   const witnesses: Array<{ name: string; address?: string; phone?: string }> = [];
   const witnessSources = [
     orderData.legalData?.witnesses,
@@ -176,20 +210,20 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
     if (witnesses.length > 0) break;
   }
 
-  // Also check witness1Name / witness2Name
   const b5 = blocksObj?.block5_witness_verification_and_meta || {};
-  for (const idx of [1, 2, 3]) {
-    const wn = b5[`witness${idx}Name`] || orderData[`witness${idx}Name`];
-    const wa = b5[`witness${idx}Address`] || orderData[`witness${idx}Address`];
-    if (!isPlaceholderWitness(wn) || !isPlaceholderWitness(wa)) {
-      witnesses.push({
-        name: isPlaceholderWitness(wn) ? `Witness ${idx}` : String(wn).trim(),
-        ...(isPlaceholderWitness(wa) ? {} : { address: String(wa).trim() }),
-      });
+  if (witnesses.length === 0) {
+    for (const idx of [1, 2, 3]) {
+      const wn = b5[`witness${idx}Name`] || orderData[`witness${idx}Name`];
+      const wa = b5[`witness${idx}Address`] || orderData[`witness${idx}Address`];
+      if (!isPlaceholderWitness(wn) || !isPlaceholderWitness(wa)) {
+        witnesses.push({
+          name: isPlaceholderWitness(wn) ? `Witness ${idx}` : String(wn).trim(),
+          ...(isPlaceholderWitness(wa) ? {} : { address: String(wa).trim() }),
+        });
+      }
     }
   }
 
-  // Detect real second party
   const p2Candidate =
     orderData.legalData?.party2 ||
     orderData.party2 ||
@@ -201,7 +235,6 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
     (p2Candidate && typeof p2Candidate === 'object' && Object.values(p2Candidate).some((v) => !isEmptyVal(v)))
   );
 
-  // Detect real property/lease terms
   const propCandidate = orderData.legalData?.propertyDetails || orderData.propertyDetails || null;
   const hasSubmittedPropertyTerms = Boolean(
     (propCandidate && typeof propCandidate === 'object' && Object.values(propCandidate).some((v) => !isEmptyVal(v))) ||
@@ -210,18 +243,20 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
     !isEmptyVal(orderData.leaseCommencementDate)
   );
 
-  // Gather checked/selected declarations & option texts (never "Checkbox 1 is selected")
   const scanConfirmedBoxes = (node: any, depth = 0) => {
     if (!node || typeof node !== 'object' || depth > 5) return;
     if (Array.isArray(node)) {
       node.forEach((item) => {
         if (typeof item === 'string') {
-          if (item.trim().length > 4) addDecl(item);
+          if (item.trim().length > 6) addDecl(item);
         } else if (item && typeof item === 'object') {
           const isChecked = item.checked ?? item.isChecked ?? item.ticked ?? item.selected ?? item.value;
           if (isChecked === true || isChecked === 'true' || isChecked === 'yes') {
-            const labelText = item.text || item.description || item.statement || item.label || item.title;
+            const labelText = item.text || item.description || item.statement || item.label || item.title || item.topic;
             if (typeof labelText === 'string' && labelText.trim()) addDecl(labelText);
+          } else if (item.topic && !isPlatformIndemnityText(String(item.topic))) {
+            const ans = String(item.answer || item.value || '').trim();
+            addDecl(ans && !isBannedNoiseText(ans) ? `${item.topic}: ${ans}` : String(item.topic));
           }
         }
       });
@@ -229,11 +264,12 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
     }
     for (const [k, v] of Object.entries(node)) {
       const nk = normKey(k);
-      if (AI_SKIP_KEYS.has(nk)) continue;
-      if (['checkboxes', 'declarations', 'consents', 'amenities', 'fixtures', 'selectedcheckboxes', 'selectedoptions', 'checkeditems', 'tickedboxes'].includes(nk)) {
+      if (AI_SKIP_KEYS.has(nk) || isBannedNoiseKey(k)) continue;
+      if (['checkboxes', 'declarations', 'consents', 'amenities', 'fixtures', 'selectedcheckboxes', 'selectedoptions', 'checkeditems', 'tickedboxes', 'termsresponses'].includes(nk)) {
         scanConfirmedBoxes(v, depth + 1);
-      } else if (v === true && !['aiformatted', 'hmacverified', 'signatureverified', 'verified', 'isdecrypted'].includes(nk)) {
-        addDecl(k.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' '));
+      } else if (v === true && !['aiformatted', 'hmacverified', 'signatureverified', 'verified', 'isdecrypted', 'signedbypoa'].includes(nk)) {
+        const readable = k.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ');
+        if (readable.length >= 6) addDecl(readable);
       } else if (v && typeof v === 'object' && !['stampdata', 'esignstatus', 'uploadedfiles'].includes(nk)) {
         scanConfirmedBoxes(v, depth + 1);
       }
@@ -241,13 +277,66 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
   };
   scanConfirmedBoxes(orderData);
 
+  const docCategory: LegalDocumentCategory = classifyLegalDocumentCategory(orderData as any, orderData.legalData, {
+    hasRealParty2: hasSubmittedSecondParty
+  });
+
   return {
+    docCategory,
     hasSubmittedWitnesses: witnesses.length > 0,
     submittedWitnesses: witnesses,
-    hasSubmittedSecondParty,
+    hasSubmittedSecondParty: docCategory === 'affidavit' || docCategory === 'noc' ? false : hasSubmittedSecondParty,
     hasSubmittedPropertyTerms,
     confirmedDeclarations,
   };
+}
+
+function buildCategoryBlueprintInstruction(category: LegalDocumentCategory): string {
+  switch (category) {
+    case 'affidavit':
+      return `MANDATORY TEMPLATE CATEGORY: AFFIDAVIT (Strictly Unilateral Sworn Statement — NEVER use a bilateral Agreement template)
+- documentTitle: Formal uppercase Affidavit title (e.g. "AFFIDAVIT FOR CHANGE OF NAME", "AFFIDAVIT").
+- preambleText: Authentic first-person Deponent introduction: "I, [Full Name], S/o | D/o | W/o [Father/Husband Name], aged [Age], residing at [Full Address], do hereby solemnly affirm and declare on oath as under:" (include PAN/phone/email cleanly only if provided).
+- recital: Concise 1-sentence purpose background if helpful, or empty string "".
+- operativeHeading: "SOLEMN STATEMENTS ON OATH:"
+- clauses: Numbered first-person paragraphs ("1.", "2.", "3."...) starting with "That I ..." or direct sworn facts covering every submitted detail (old name, new name, DOB, correction, gap period, proof document, newspaper choice, reason, etc.).
+- verificationClause: MANDATORY — "VERIFICATION: Verified at [City/Place] on this [Date] that the contents of paragraphs 1 to [N] of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom."
+- closingStatement: "DEPONENT" execution confirmation at Place & Date.
+- includeSecondParty MUST be false.`;
+
+    case 'noc':
+      return `MANDATORY TEMPLATE CATEGORY: NO OBJECTION CERTIFICATE (NOC)
+- documentTitle: "NO OBJECTION CERTIFICATE" (or specific title like "LANDLORD NO OBJECTION CERTIFICATE FOR BUSINESS / GST").
+- preambleText: "TO WHOMSOEVER IT MAY CONCERN — I, [Owner / Issuer Name], [S/o|D/o|W/o ...], owner/lawful holder of the premises situated at [Address], do hereby state, certify, and confirm that I have no objection whatsoever to [Applicant / Business Name] using the said premises for [Purpose]..."
+- recital: Empty string "" or brief premises ownership context.
+- operativeHeading: "TERMS & CONDITIONS OF NO OBJECTION:"
+- clauses: 4 to 7 crisp numbered clauses covering permitted usage scope, utility/statutory tax compliance, no sub-letting/transfer of title, validity & revocation notice, and governing jurisdiction.
+- verificationClause: "" (empty string).
+- closingStatement: "Issued and signed voluntarily by the Owner / Issuer at [Place] on [Date]."
+- includeSecondParty MUST be false (signature is by Issuer / Landlord, plus Witnesses only if provided).`;
+
+    case 'declaration':
+      return `MANDATORY TEMPLATE CATEGORY: DECLARATION / CONSENT / RELEASE FORM
+- documentTitle: Formal uppercase Declaration / Release title (e.g. "PROPRIETORSHIP DECLARATION DEED", "OLD VEHICLE SALES & PURCHASE DECLARATION", "VIDEO / AUDIO CONSENT RELEASE FORM").
+- preambleText: Formal Declarant opening identifying the Declarant (and Counterparty only if submitted for a bilateral release).
+- recital: Concise purpose statement.
+- operativeHeading: "NOW THIS DECLARATION RECORDS AND CONFIRMS AS FOLLOWS:"
+- clauses: 5 to 8 clean, numbered operative paragraphs covering all submitted particulars, declarations, representations, liabilities, and jurisdiction.
+- verificationClause: Include Verification statement ONLY if it is a verified declaration; otherwise "".
+- closingStatement: Clean execution sentence.`;
+
+    case 'agreement':
+    default:
+      return `MANDATORY TEMPLATE CATEGORY: BILATERAL / UNILATERAL LEGAL AGREEMENT
+- documentTitle: Formal uppercase Agreement title matching the exact transaction (e.g. "USED ELECTRONICS / GADGET SALES & PURCHASE AGREEMENT", "11-MONTH RESIDENTIAL RENT AGREEMENT", "NON-DISCLOSURE AGREEMENT (NDA)").
+- preambleText: Formal execution header naming Place, Date, Stamp Duty, Paid By, and identifying BETWEEN First Party (role-appropriate e.g. Seller / Landlord / Disclosing Party) AND Second Party (e.g. Buyer / Tenant / Receiving Party) with complete submitted details.
+- recital: Clear "WHEREAS" paragraphs explaining the transaction/background cleanly.
+- operativeHeading: "NOW THEREFORE THIS AGREEMENT WITNESSETH AND IT IS HEREBY MUTUALLY AGREED AS UNDER:"
+- clauses: 6 to 9 substantive numbered legal clauses tailored to the exact agreement (e.g. "Subject Matter & Particulars", "Consideration & Payment Terms", "Condition, Inspection & Warranties", "Handover, Risk & Liability", "Termination / Default", "Governing Law & Jurisdiction") — NEVER repeat the same covenant twice.
+- particularsTable: Clean array of { label, value } pairs ONLY for tangible asset/gadget/vehicle/property/financial particulars (if present in payload). NEVER include raw metadata keys.
+- verificationClause: "" (empty string).
+- closingStatement: "IN WITNESS WHEREOF, the parties hereto have set their respective hands hereunto at [Place] on [Date]..." (mention witnesses ONLY if submitted).`;
+  }
 }
 
 export interface AiLegalDraftResult {
@@ -256,6 +345,7 @@ export interface AiLegalDraftResult {
   orderData: Record<string, any>;
   error?: string;
   draftMeta?: {
+    documentCategory: LegalDocumentCategory;
     documentTitle: string;
     statutoryArticle: string;
     omittedSections: string[];
@@ -300,43 +390,29 @@ export async function structureLegalDraftWithGemini(
 
   const presence = extractAiPresenceAndContext(orderData);
   const sanitizedInput = sanitizePayloadForAi(orderData) || {};
+  const categoryBlueprint = buildCategoryBlueprintInstruction(presence.docCategory);
 
-  const systemInstruction = `You are a Senior Advocate & Legal Draftsman in India preparing an authentic, court/notary-ready Indian legal instrument (Agreement, Affidavit, Name Change Affidavit, NOC, Partnership Deed, NDA, Declaration, Lease, etc.).
+  const systemInstruction = `You are a Senior Advocate & Legal Draftsman in India preparing a crisp, court/notary-ready Indian legal instrument.
 
-CRITICAL DRAFTING RULES:
-1. PURE LEGAL FORMAT ONLY — ZERO DECORATION, ZERO RAW DUMPS:
-   - Never output JSON field dumps, raw labels, key-value cards, "[✓]", "Confirmed", or phrases like "First checkbox is selected" / "Checkbox 1 ticked".
-   - If the user selected checkboxes/declarations/options (listed in \`confirmedDeclarations\`), transform each selected declaration's ACTUAL MEANING & FULL TEXT into formal, numbered legal affirmations or contractual covenants.
-   - Use EVERY real data point provided in the payload (especially document-specific inputs inside \`Blocks\`, \`block4_terms_authority_and_inputs\`, \`Name Change Details\`, New Name, Adopted Name, Old/Former Name, Reason, Proof Document, Point-by-Point Details, Purpose, Newspaper Choice, Verification Date/Place, Stamp Duty & Who Pays It, State/Jurisdiction) smoothly inside the legal prose and numbered clauses.
+${categoryBlueprint}
 
-2. NEVER INVENT OR USE PLACEHOLDERS:
-   - Only use names, addresses, ages, dates, PAN, phone numbers, amounts, and particulars explicitly present in the payload. Never write "____", "N/A", "Not Provided", or fictional data.
+STRICT NEGATIVE RULES (NEVER VIOLATE):
+1. ZERO RAW METADATA OR BROKEN COVENANTS:
+   - NEVER output "(Mandatory)", "(Optional)", "Ticked (Checked)", "Not Ticked (Unchecked)", "Terms Responses", "Covenant 37", "Is Above18", "Filled", "Confirmed", "Answer", "Page Number", "Section Title", "Total Amount Payable Post-Delivery", or "Order: cot_har_...".
+   - NEVER include internal platform clickwrap immunity text ("Cotrix Tax & Compliance Group Immunity", "Important Legal Notice & User Indemnity", IP address, User-Agent, Record Hash) inside the legal document.
+   - NEVER invent placeholders ("____", "N/A", "Not Provided", fictional names/addresses). Only use verified fields present in the payload.
 
-3. STRICT OMISSION RULE (CRITICAL):
-   - WITNESSES: \`hasSubmittedWitnesses\` is ${presence.hasSubmittedWitnesses ? 'TRUE (witness details were provided — incorporate them cleanly)' : 'FALSE (NO witness details were provided)'}.
-     ${!presence.hasSubmittedWitnesses
-       ? 'Since NO witness details were submitted, you MUST set includeWitnesses = false and DO NOT mention "witness", "witnesses", "in the presence of witnesses", or witness lines ANYWHERE in the document.'
-       : 'Include the submitted witness details cleanly and set includeWitnesses = true.'}
-   - SECOND PARTY: \`hasSubmittedSecondParty\` is ${presence.hasSubmittedSecondParty ? 'TRUE' : 'FALSE'}.
-     ${!presence.hasSubmittedSecondParty
-       ? 'Since there is NO Second Party in this submission, set includeSecondParty = false. Draft in authentic unilateral / Deponent / Executant style (e.g. for an Affidavit: "AFFIDAVIT... I, [Name], S/o..., do hereby solemnly affirm and declare on oath as under:"; for a single-party NOC/Declaration: "TO WHOMSOEVER IT MAY CONCERN..."). NEVER write "by and between First Party and Second Party".'
-       : 'Include both parties properly and set includeSecondParty = true.'}
-   - PROPERTY / LEASE TERMS: \`hasSubmittedPropertyTerms\` is ${presence.hasSubmittedPropertyTerms ? 'TRUE' : 'FALSE'}.
-     ${!presence.hasSubmittedPropertyTerms
-       ? 'Set includePropertySchedule = false and DO NOT mention rented premises, monthly rent, security deposit, or tenancy boilerplate.'
-       : 'Set includePropertySchedule = true and incorporate all lease/rent/property particulars accurately.'}
+2. DEDUPLICATION & POLISHED LEGAL PROSE:
+   - Merge overlapping confirmations (e.g., Buyer Inspection, Non-Stolen Ownership Warranty, Data Privacy/Reset, Age 18+ Competency, Governing Law) into cohesive, non-repetitive numbered legal clauses. Each point appears ONCE in proper formal legal English.
+   - Transform \`confirmedDeclarations\` meanings into formal legal sentences — NEVER write "Checkbox X selected".
 
-4. AUTHENTIC INDIAN INSTRUMENT STRUCTURE:
-   - \`documentTitle\`: Formal uppercase Indian legal title (e.g. "AFFIDAVIT FOR CHANGE OF NAME", "NO OBJECTION CERTIFICATE (NOC)", "LEAVE AND LICENSE / 11-MONTH RENTAL AGREEMENT").
-   - \`statutoryArticle\`: Applicable Indian statute & Stamp Act reference (e.g. "Oaths Act, 1969 • Article 4 Affidavit" or "Indian Contract Act, 1872").
-   - \`preambleText\`: Formal opening paragraph matching the exact instrument (unilateral first-person Deponent opening for Affidavits/Declarations vs bilateral "THIS AGREEMENT..." for bilateral Deeds).
-   - \`recital\`: Crisp legal recitals ("WHEREAS..." or background paragraph for Affidavits/NOCs — omit empty boilerplate).
-   - \`operativeHeading\`: Authentic transition line (e.g. "I, THE ABOVE-NAMED DEPONENT, DO HEREBY SOLEMNLY AFFIRM AND DECLARE ON OATH AS FOLLOWS:" for Affidavits, or "NOW THIS AGREEMENT WITNESSETH AS UNDER:" for Agreements).
-   - \`clauses\`: 5 to 10 cohesive, formally numbered legal clauses / solemn affirmations weaving in ALL submitted details and selected declarations cleanly.
-   - \`verificationClause\`: Required for Affidavits/Verified Declarations (e.g. "VERIFICATION: Verified at [Place] on this [Date] that the contents of paragraphs 1 to ... are true and correct to my personal knowledge..."), or empty string for bilateral agreements.
-   - \`closingStatement\`: Formal closing execution sentence matching presence/absence of Second Party and Witnesses (e.g., if no witnesses and unilateral: "Solemnly affirmed and signed by the Deponent at [Place] on [Date].").`;
+3. STRICT OMISSION RULES:
+   - WITNESSES: \`hasSubmittedWitnesses\` is ${presence.hasSubmittedWitnesses ? 'TRUE (include submitted witnesses cleanly)' : 'FALSE — set includeWitnesses = false and DO NOT mention witnesses anywhere'}.
+   - SECOND PARTY: \`hasSubmittedSecondParty\` is ${presence.hasSubmittedSecondParty ? 'TRUE' : 'FALSE — set includeSecondParty = false and NEVER mention Second Party'}.
+   - PROPERTY TERMS: \`hasSubmittedPropertyTerms\` is ${presence.hasSubmittedPropertyTerms ? 'TRUE' : 'FALSE — set includePropertySchedule = false and DO NOT invent lease/rent boilerplate'}.`;
 
   const promptPayload = {
+    detectedDocumentCategory: presence.docCategory,
     submittedFlags: {
       hasSubmittedSecondParty: presence.hasSubmittedSecondParty,
       hasSubmittedPropertyTerms: presence.hasSubmittedPropertyTerms,
@@ -347,7 +423,7 @@ CRITICAL DRAFTING RULES:
     submittedOrderPayload: sanitizedInput,
   };
 
-  const prompt = `Draft the complete, authentic Indian legal document in structured JSON using strictly the submitted data below:\n\n${JSON.stringify(promptPayload, null, 2)}`;
+  const prompt = `Draft the complete, court-ready Indian ${presence.docCategory.toUpperCase()} document in structured JSON strictly following the template category rules and using the clean submitted data below:\n\n${JSON.stringify(promptPayload, null, 2)}`;
 
   const timeoutMs = Math.max(2500, Number(options.timeoutMs) || DEFAULT_GEMINI_TIMEOUT_MS);
   const modelsToTry = options.singleAttempt ? ['gemini-4-hydrogen'] : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
@@ -376,7 +452,7 @@ CRITICAL DRAFTING RULES:
               statutoryArticle: { type: Type.STRING },
               instrumentStyle: {
                 type: Type.STRING,
-                description: 'One of: affidavit, noc, declaration, bilateral_agreement, deed',
+                description: 'Must match detected category: agreement, affidavit, noc, or declaration',
               },
               includeSecondParty: { type: Type.BOOLEAN },
               includePropertySchedule: { type: Type.BOOLEAN },
@@ -384,6 +460,18 @@ CRITICAL DRAFTING RULES:
               preambleText: { type: Type.STRING },
               recital: { type: Type.STRING },
               operativeHeading: { type: Type.STRING },
+              particularsTable: {
+                type: Type.ARRAY,
+                description: 'Clean label-value rows ONLY for substantive subject/asset/property/affidavit particulars (never metadata).',
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    label: { type: Type.STRING },
+                    value: { type: Type.STRING },
+                  },
+                  required: ['label', 'value'],
+                },
+              },
               clauses: {
                 type: Type.ARRAY,
                 items: {
@@ -436,46 +524,70 @@ CRITICAL DRAFTING RULES:
     const parsed = JSON.parse(rawText);
 
     const existingLegal = (orderData.legalData && typeof orderData.legalData === 'object') ? orderData.legalData : {};
-    const aiClauses = Array.isArray(parsed.clauses)
-      ? parsed.clauses
-          .filter((c: any) => c && (c.title || c.body))
-          .map((c: any, idx: number) => ({
-            id: `ai-clause-${idx + 1}`,
-            title: String(c.title || `Clause ${idx + 1}`).trim(),
-            body: String(c.body || '').trim(),
+    const rawAiClauses = Array.isArray(parsed.clauses)
+      ? parsed.clauses.map((c: any, idx: number) => ({
+          id: `ai-clause-${idx + 1}`,
+          title: String(c?.title || `Clause ${idx + 1}`).trim(),
+          body: String(c?.body || '').trim(),
+        }))
+      : [];
+    const aiClauses = deduplicateAndCleanClauses(rawAiClauses);
+
+    const cleanedParticulars = Array.isArray(parsed.particularsTable)
+      ? parsed.particularsTable
+          .filter((r: any) => r && r.label && r.value)
+          .map((r: any) => ({
+            label: cleanLegalProseText(String(r.label)),
+            value: cleanLegalProseText(String(r.value)),
           }))
+          .filter((r: { label: string; value: string }) =>
+            Boolean(r.label && r.value && !isBannedNoiseKey(r.label) && !isBannedNoiseText(r.value) && !isPlatformIndemnityText(r.value))
+          )
       : [];
 
-    // Enforce deterministic presence rules so missing sections never leak back
     const finalIncludeWitnesses = presence.hasSubmittedWitnesses && parsed.includeWitnesses !== false;
-    const finalIncludeSecondParty = presence.hasSubmittedSecondParty && parsed.includeSecondParty !== false;
+    const finalIncludeSecondParty =
+      presence.docCategory !== 'affidavit' &&
+      presence.docCategory !== 'noc' &&
+      presence.hasSubmittedSecondParty &&
+      parsed.includeSecondParty !== false;
     const finalIncludePropertySchedule = presence.hasSubmittedPropertyTerms && parsed.includePropertySchedule !== false;
 
-    let closingText = typeof parsed.closingStatement === 'string' ? parsed.closingStatement.trim() : '';
+    let closingText = cleanLegalProseText(typeof parsed.closingStatement === 'string' ? parsed.closingStatement : '');
     if (!finalIncludeWitnesses && /witness/i.test(closingText) && !/IN WITNESS WHEREOF/i.test(closingText)) {
       closingText = '';
     } else if (!finalIncludeWitnesses) {
-      closingText = closingText.replace(/\s*in the presence of the following witnesses\s*:?/gi, '').trim();
+      closingText = closingText.replace(/\s*in the presence of the (?:following )?witnesses\s*:?/gi, '').trim();
     }
+
+    const cleanPreamble = cleanLegalProseText(String(parsed.preambleText || ''));
+    const cleanRecital = cleanLegalProseText(String(parsed.recital || ''));
+    const cleanOpHeading = cleanLegalProseText(String(parsed.operativeHeading || ''));
+    const cleanVerification =
+      presence.docCategory === 'affidavit' || presence.docCategory === 'declaration'
+        ? cleanLegalProseText(String(parsed.verificationClause || ''))
+        : '';
 
     const nextLegalData: Record<string, any> = {
       ...existingLegal,
-      documentTitle: parsed.documentTitle || existingLegal.documentTitle || orderData.formName || 'Legal Document',
-      statutoryArticle: parsed.statutoryArticle || existingLegal.statutoryArticle,
-      instrumentStyle: parsed.instrumentStyle || existingLegal.instrumentStyle,
-      preambleText: parsed.preambleText || existingLegal.preambleText,
-      recital: parsed.recital !== undefined ? parsed.recital : existingLegal.recital,
-      operativeHeading: parsed.operativeHeading || existingLegal.operativeHeading,
-      verificationClause: parsed.verificationClause || existingLegal.verificationClause || '',
+      documentTitle: cleanLegalProseText(String(parsed.documentTitle || existingLegal.documentTitle || orderData.formName || 'Legal Document')),
+      statutoryArticle: cleanLegalProseText(String(parsed.statutoryArticle || existingLegal.statutoryArticle || '')),
+      documentCategory: presence.docCategory,
+      instrumentStyle: presence.docCategory,
+      preambleText: cleanPreamble || existingLegal.preambleText,
+      recital: cleanRecital,
+      operativeHeading: cleanOpHeading || existingLegal.operativeHeading,
+      verificationClause: cleanVerification,
       closingStatement: closingText || existingLegal.closingStatement || '',
-      keyParticulars: [], // Pure legal prose without redundant summary grids
+      particularsTable: cleanedParticulars,
+      keyParticulars: [],
       omittedSections: Array.isArray(parsed.omittedSections) ? parsed.omittedSections : existingLegal.omittedSections,
       formattingNotes: parsed.formattingNotes || existingLegal.formattingNotes,
       includeSecondParty: finalIncludeSecondParty,
       includePropertySchedule: finalIncludePropertySchedule,
       includeWitnesses: finalIncludeWitnesses,
       ...(finalIncludeWitnesses ? { witnesses: presence.submittedWitnesses } : { witnesses: [] }),
-      clauses: aiClauses.length > 0 ? aiClauses : existingLegal.clauses,
+      clauses: aiClauses.length > 0 ? aiClauses : deduplicateAndCleanClauses(existingLegal.clauses || []),
       aiFormatted: true,
       aiModel: usedModel,
       aiFormattedAt: new Date().toISOString(),
@@ -491,6 +603,7 @@ CRITICAL DRAFTING RULES:
       model: usedModel,
       orderData: enrichedOrderData,
       draftMeta: {
+        documentCategory: presence.docCategory,
         documentTitle: nextLegalData.documentTitle,
         statutoryArticle: nextLegalData.statutoryArticle || '',
         omittedSections: nextLegalData.omittedSections || [],

@@ -1,16 +1,17 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * 
+ *
  * Formats Tab Component
  * - Top switcher: "Standard Formats" vs "e-Stamp Paper"
  * - "Standard Formats": multi-page A4 legal document formats without e-Stamp.
  * - "e-Stamp Paper": shows ONLY documents with an uploaded e-Stamp paper, rendering the
- *   overlaid multi-page format (Page 1 overlapped inside e-Stamp blank zone + A4 continuation pages).
- *   If no e-Stamp has been uploaded yet, clearly displays "No Uploaded e-Stamp Paper".
+ *   overlaid multi-page format (Page 1 overlapped inside the 4-sided e-Stamp print box + A4 continuation pages).
+ * - Automatically invokes Gemini AI legal formatting (/api/ai/draft-legal) when an unformatted order
+ *   is opened and provides an on-demand "AI Legal Format" button to regenerate after edits.
  */
 
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Order } from '../types';
 import { formatDateStandard } from '../utils/dateTime';
 import { DocumentRenderer, DocumentErrorBoundary } from './DocumentRenderer';
@@ -26,12 +27,16 @@ import {
   ArrowLeft,
   Inbox,
   FileText,
-  Stamp
+  Stamp,
+  Sparkles,
+  Loader2,
+  AlertCircle
 } from 'lucide-react';
 
 interface FormatsViewProps {
   orders: Order[];
   onSelectOrderForView?: (order: Order) => void;
+  onUpdateOrder?: (order: Order) => void;
 }
 
 const toSafeString = (val: any, fallback = ''): string => {
@@ -49,12 +54,18 @@ const toSafeString = (val: any, fallback = ''): string => {
 };
 
 export const FormatsView: React.FC<FormatsViewProps> = ({
-  orders
+  orders,
+  onUpdateOrder
 }) => {
   const [formatMode, setFormatMode] = useState<'standard' | 'estamp'>('standard');
   const [searchQuery, setSearchQuery] = useState('');
   const [watchingOrder, setWatchingOrder] = useState<Order | null>(null);
   const [watchingWithStampOverlay, setWatchingWithStampOverlay] = useState(false);
+
+  const [isFormattingAi, setIsFormattingAi] = useState(false);
+  const [aiFormatError, setAiFormatError] = useState<string | null>(null);
+  const [aiFormatNotice, setAiFormatNotice] = useState<string | null>(null);
+  const autoFormattedIdsRef = useRef<Set<string>>(new Set());
 
   const safeOrders = Array.isArray(orders) ? orders : [];
 
@@ -84,6 +95,70 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
       (currentWatchingOrder.stampData?.scanUrl || currentWatchingOrder.stampData?.eStampPaperUrl)
   );
 
+  const triggerAiLegalFormat = useCallback(async (targetOrder: Order, forceRegenerate: boolean) => {
+    if (!targetOrder || targetOrder.category === 'registration') return;
+    setIsFormattingAi(true);
+    setAiFormatError(null);
+    if (forceRegenerate) setAiFormatNotice(null);
+
+    try {
+      const res = await fetch('/api/ai/draft-legal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ order: targetOrder, forceRegenerate })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success || !data.legalData) {
+        if (forceRegenerate) {
+          setAiFormatError(data.error || 'AI Legal formatting is currently unavailable.');
+        }
+        return;
+      }
+
+      const updatedOrder: Order = {
+        ...targetOrder,
+        legalData: {
+          ...(targetOrder.legalData || {}),
+          ...data.legalData
+        },
+        updatedAt: new Date().toISOString()
+      };
+
+      setWatchingOrder(updatedOrder);
+      if (onUpdateOrder) {
+        onUpdateOrder(updatedOrder);
+      }
+      setAiFormatNotice(
+        `Draft structured cleanly (${data.draftMeta?.documentCategory?.toUpperCase() || 'LEGAL'} format • ${data.draftMeta?.clausesCount || data.legalData?.clauses?.length || 0} clauses).`
+      );
+    } catch (err: any) {
+      if (forceRegenerate) {
+        setAiFormatError(err?.message || 'Network error while generating AI legal format.');
+      }
+    } finally {
+      setIsFormattingAi(false);
+    }
+  }, [onUpdateOrder]);
+
+  // Automatically format once with Gemini AI when opening an unformatted legal order
+  useEffect(() => {
+    if (!currentWatchingOrder) {
+      setAiFormatError(null);
+      setAiFormatNotice(null);
+      return;
+    }
+    const oid = toSafeString(currentWatchingOrder.id);
+    if (
+      oid &&
+      currentWatchingOrder.category !== 'registration' &&
+      !currentWatchingOrder.legalData?.aiFormatted &&
+      !autoFormattedIdsRef.current.has(oid)
+    ) {
+      autoFormattedIdsRef.current.add(oid);
+      triggerAiLegalFormat(currentWatchingOrder, false);
+    }
+  }, [currentWatchingOrder?.id, currentWatchingOrder?.category, currentWatchingOrder?.legalData?.aiFormatted, triggerAiLegalFormat]);
+
   const handlePrint = () => {
     window.print();
   };
@@ -100,6 +175,11 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
   // Watching a selected document format
   if (currentWatchingOrder) {
     const activeOverlay = watchingWithStampOverlay && hasStampOnCurrent;
+    const sd = currentWatchingOrder.stampData;
+    const zoneTop = sd?.blankStartPercent ?? 54;
+    const zoneBottom = sd?.blankEndPercent ?? 94;
+    const zoneLeft = sd?.leftPaddingPercent ?? 7;
+    const zoneRight = sd?.rightPaddingPercent ?? 7;
 
     return (
       <DocumentErrorBoundary onBack={() => setWatchingOrder(null)} backLabel="Back to Formats List">
@@ -138,6 +218,28 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
                 </div>
               )}
 
+              {currentWatchingOrder.category !== 'registration' && (
+                <button
+                  type="button"
+                  onClick={() => triggerAiLegalFormat(currentWatchingOrder, true)}
+                  disabled={isFormattingAi}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  {isFormattingAi ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-4 h-4" />
+                  )}
+                  <span>
+                    {isFormattingAi
+                      ? 'Drafting Legal Format...'
+                      : currentWatchingOrder.legalData?.aiFormatted
+                      ? 'Re-Format with AI'
+                      : 'AI Legal Format'}
+                  </span>
+                </button>
+              )}
+
               <button
                 onClick={handleDownloadPdf}
                 className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-gray-200 transition-colors cursor-pointer"
@@ -156,6 +258,20 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
             </div>
           </div>
 
+          {aiFormatError && (
+            <div className="no-print bg-red-50 border border-red-200 rounded-xl px-4 py-2.5 flex items-center gap-2 text-xs text-red-700 font-medium">
+              <AlertCircle className="w-4 h-4 shrink-0 text-red-500" />
+              <span>{aiFormatError}</span>
+            </div>
+          )}
+
+          {aiFormatNotice && (
+            <div className="no-print bg-indigo-50 border border-indigo-200 rounded-xl px-4 py-2.5 flex items-center gap-2 text-xs text-indigo-800 font-semibold">
+              <Sparkles className="w-4 h-4 shrink-0 text-indigo-600" />
+              <span>{aiFormatNotice}</span>
+            </div>
+          )}
+
           {/* Format Header Vitals */}
           <div className="no-print bg-white rounded-xl border border-gray-200 p-4 shadow-xs">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-gray-100 pb-3">
@@ -169,14 +285,21 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
                   {toSafeString(currentWatchingOrder.formName, 'Legal Document')}
                 </h2>
               </div>
-              <div className="font-mono text-xs font-bold text-slate-700 bg-slate-100 px-3 py-1.5 rounded-lg">
-                Order: {toSafeString(currentWatchingOrder.id)}
+              <div className="flex items-center gap-2">
+                {currentWatchingOrder.legalData?.aiFormatted && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2.5 py-1 rounded-lg">
+                    <Sparkles className="w-3 h-3" /> AI Court-Formatted
+                  </span>
+                )}
+                <div className="font-mono text-xs font-bold text-slate-700 bg-slate-100 px-3 py-1.5 rounded-lg">
+                  Order: {toSafeString(currentWatchingOrder.id)}
+                </div>
               </div>
             </div>
             <p className="text-xs text-slate-500 pt-2">
               {activeOverlay
-                ? `Page 1 prints cleanly inside the uploaded e-Stamp zone (${currentWatchingOrder.stampData?.blankStartPercent || 54}% to ${currentWatchingOrder.stampData?.blankEndPercent || 94}%), with remaining clauses flowing onto standard A4 continuation sheets.`
-                : 'Multi-page A4 legal format generated directly from submitted & edited order details. Any edits made in the Edit tab reflect immediately.'}
+                ? 'e-Stamp paper is applied cleanly on Page 1 with continuation clauses flowing onto standard A4 sheets.'
+                : 'Court-ready multi-page A4 legal format generated from verified order details. Any updates in Edit reflect immediately.'}
             </p>
           </div>
 
@@ -319,7 +442,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
                           <span>
                             e-Stamp Attached
                             {order.stampData?.blankStartPercent
-                              ? ` • Zone ${order.stampData.blankStartPercent}%–${order.stampData.blankEndPercent || 94}%`
+                              ? ` • Box T:${order.stampData.blankStartPercent}% B:${order.stampData.blankEndPercent || 94}% L:${order.stampData.leftPaddingPercent ?? 7}% R:${order.stampData.rightPaddingPercent ?? 7}%`
                               : ''}
                           </span>
                         </div>
@@ -327,6 +450,12 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
                         <div className="inline-flex items-center gap-1 text-xs font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded-full">
                           <Clock className="w-3.5 h-3.5 text-amber-600" />
                           <span>e-Stamp Pending</span>
+                        </div>
+                      )}
+                      {order.legalData?.aiFormatted && (
+                        <div className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full">
+                          <Sparkles className="w-3 h-3" />
+                          <span>AI Formatted</span>
                         </div>
                       )}
                     </div>
@@ -338,7 +467,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
                       <span className="text-[10px] uppercase tracking-wider text-slate-500 font-bold block">
                         Stamp Paper Price
                       </span>
-                      <div className="text-lg sm:text-xl font-black text-slate-950 font-mono text-blue-600 leading-tight">
+                      <div className="text-lg sm:text-xl font-black font-mono text-blue-600 leading-tight">
                         ₹ {cardStampDuty}
                       </div>
                       <span className="text-[11px] text-slate-500 font-medium block mt-0.5">

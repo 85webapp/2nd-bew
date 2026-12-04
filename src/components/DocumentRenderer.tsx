@@ -2,19 +2,31 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Production Multi-Page A4 Legal Document Rendering & e-Stamp Overlay Engine
- * - Wrapped in an outer ErrorBoundary so a white page crash is impossible.
- * - Strictly coerces every field/array/clause/witness so malformed Website A or Supabase data never throws.
- * - Splits large sections (property terms, long clauses, checkboxes, extra particulars) into granular atomic rows
- *   so documents paginate cleanly across however many A4 sheets (1..1000+) are needed without clipping.
- * - In e-Stamp Overlaid mode: places Page 1 content strictly inside [blankStartPercent%, blankEndPercent%]
- *   with explicit z-index layering above the e-Stamp background and flows remaining clauses onto continuation A4 sheets.
+ * Production Multi-Page A4 Legal Document Rendering & 4-Sided e-Stamp Overlay Engine
+ * - Strict 4-category routing: 'agreement' | 'affidavit' | 'noc' | 'declaration'
+ * - Single source of truth for Party 1, Party 2, Witnesses & Stamp Summary (zero duplicate rows/clauses)
+ * - Strips all UI/form metadata ((Mandatory), Ticked/Unchecked, Terms Responses, Covenant 37,
+ *   Page Number, cot_har_*, and platform indemnity disclaimers)
+ * - Supports 4-sided e-Stamp Overlay Box (Top, Bottom, Left, Right padding) with dual-width
+ *   off-screen measurement so Page 1 breaks accurately inside the custom stamp print box.
  */
 
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Order } from '../types';
 import { LEGAL_TEMPLATES, STATUTORY_FORMAT_TEMPLATES } from '../utils/templates';
 import { extractCompleteOrderInspection, extractNestedOrderContext, isValueEmpty } from '../utils/formFieldExtractor';
+import {
+  classifyLegalDocumentCategory,
+  cleanLegalProseText,
+  deduplicateAndCleanClauses,
+  extractCleanParticularsRows,
+  getPartyRoleLabels,
+  isBannedNoiseKey,
+  isBannedNoiseText,
+  isPlatformIndemnityText,
+  LegalDocumentCategory,
+  ParticularsRow
+} from '../utils/legalDocumentHelpers';
 import { Printer, Download, CheckCircle, Shield, Stamp, FileText, Layers, ArrowLeft, AlertTriangle } from 'lucide-react';
 
 interface DocumentRendererProps {
@@ -134,25 +146,19 @@ function normalizeDedupKey(str: string): string {
   return String(str || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
 }
 
-function normalizeDedupValue(val: any): string {
-  const s = safeStr(val);
-  if (!s) return '';
-  return s
-    .toLowerCase()
-    .replace(/₹|rs\.?|inr|\/-/gi, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+function deriveTopicTitleFromText(text: string, category: LegalDocumentCategory): string {
+  const lower = text.toLowerCase();
+  if (/\b(18|majority|major|competent)\b/.test(lower)) return 'Age & Legal Competency';
+  if (/\b(stolen|lawful\s*owner|clear\s*title|encumbrance|rightful)\b/.test(lower)) return 'Ownership & Clear Title';
+  if (/\b(inspect|condition|working|as-is)\b/.test(lower)) return 'Inspection & Condition';
+  if (/\b(data\s*privacy|personal\s*data|factory\s*reset|wipe)\b/.test(lower)) return 'Data Privacy & Erasure';
+  if (/\b(jurisdiction|governing\s*law|dispute|courts?)\b/.test(lower)) return 'Governing Law & Jurisdiction';
+  if (/\b(true|correct|knowledge|conceal|truth)\b/.test(lower)) return 'Truth & Non-Concealment';
+  if (/\b(indemnif|liab|harm|risk)\b/.test(lower)) return 'Risk & Indemnification';
+  return category === 'affidavit' ? 'Solemn Affirmation' : category === 'noc' ? 'Condition of No Objection' : 'Covenant';
 }
 
-function chunkArray<T>(items: T[], chunkSize: number): T[][] {
-  const chunks: T[][] = [];
-  for (let i = 0; i < items.length; i += chunkSize) {
-    chunks.push(items.slice(i, i + chunkSize));
-  }
-  return chunks;
-}
-
-function splitLongClauseText(body: string, maxLen = 650): string[] {
+function splitLongClauseText(body: string, maxLen = 620): string[] {
   const clean = body.trim();
   if (clean.length <= maxLen) return [clean];
 
@@ -220,8 +226,10 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       affidavitDetails: existingLegal.affidavitDetails || raw.affidavitDetails ? safeObj(existingLegal.affidavitDetails || raw.affidavitDetails) : undefined,
       clauses: existingLegal.clauses ?? raw.clauses,
       witnesses: existingLegal.witnesses ?? raw.witnesses,
+      particularsTable: Array.isArray(existingLegal.particularsTable) ? existingLegal.particularsTable : undefined,
       statutoryArticle: existingLegal.statutoryArticle,
       instrumentStyle: existingLegal.instrumentStyle,
+      documentCategory: existingLegal.documentCategory,
       preambleText: existingLegal.preambleText,
       recital: existingLegal.recital,
       operativeHeading: existingLegal.operativeHeading,
@@ -247,6 +255,18 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     return '';
   };
 
+  // Canonical Strict 4-Category Routing: 'agreement' | 'affidavit' | 'noc' | 'declaration'
+  const docCategory: LegalDocumentCategory = useMemo(
+    () => classifyLegalDocumentCategory(order, legalData, nestedCtx),
+    [order, legalData, nestedCtx]
+  );
+  const safeFormName = cleanLegalProseText(safeStr(order?.formName, 'Legal Document')) || 'Legal Document';
+  const rawDisplayTitle = cleanLegalProseText(safeStr(legalData.documentTitle, safeFormName)) || safeFormName;
+  const roleLabels = useMemo(
+    () => getPartyRoleLabels(docCategory, rawDisplayTitle),
+    [docCategory, rawDisplayTitle]
+  );
+
   const party1Raw = safeObj(legalData.party1);
   const party1 = useMemo(
     () => ({
@@ -269,8 +289,12 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     [party1Raw, nestedCtx, order?.clientName, order?.clientPhone, order?.clientEmail, raw.address]
   );
 
+  // Affidavit & NOC are strictly unilateral — never force Second Party onto them
+  const isStrictUnilateralCategory = docCategory === 'affidavit' || docCategory === 'noc';
   const shouldIncludeSecondParty =
-    nestedCtx.hasRealParty2 && legalData.includeSecondParty !== false;
+    !isStrictUnilateralCategory &&
+    nestedCtx.hasRealParty2 &&
+    legalData.includeSecondParty !== false;
 
   const party2 = useMemo(() => {
     if (!shouldIncludeSecondParty) return undefined;
@@ -282,7 +306,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     if (!fullName && !phone && !email && !address) return undefined;
     return {
       ...p2,
-      fullName: fullName || 'Second Party',
+      fullName: fullName || roleLabels.party2Short,
       relationshipType: pickVal(p2.relationshipType, nestedCtx.party2?.relationshipType) || 'S/o',
       relativeName: pickVal(p2.relativeName, p2.fatherName, p2.fatherHusbandName, nestedCtx.party2?.relativeName),
       age: pickVal(p2.age, nestedCtx.party2?.ageOrDob, nestedCtx.party2?.age),
@@ -294,7 +318,20 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       aadhaar: pickVal(p2.aadhaar, p2.aadhaarNumber, p2.aadhaarLast4, nestedCtx.party2?.aadhaar),
       pincode: pickVal(p2.pincode, nestedCtx.party2?.pincode)
     };
-  }, [shouldIncludeSecondParty, legalData.party2, nestedCtx.party2]);
+  }, [shouldIncludeSecondParty, legalData.party2, nestedCtx.party2, roleLabels.party2Short]);
+
+  // Also capture Applicant/Business info for NOCs even when party2 block isn't bilateral
+  const nocRecipientName = useMemo(() => {
+    if (docCategory !== 'noc') return '';
+    return pickVal(
+      nestedCtx.party2?.fullName,
+      safeObj(legalData.party2).fullName,
+      raw.applicantName,
+      raw.businessName,
+      raw.tenantName,
+      raw.companyName
+    );
+  }, [docCategory, nestedCtx.party2, legalData.party2, raw]);
 
   const rawProp = useMemo(() => safeObj(legalData.propertyDetails), [legalData.propertyDetails]);
   const hasRealPropValues = useMemo(
@@ -337,35 +374,57 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     };
   }, [legalData.affidavitDetails]);
 
-  const titleAndTypeLower = `${safeStr(legalData.documentTitle)} ${safeStr(order?.formName)} ${safeStr(order?.formType)}`.toLowerCase();
-  const isAffidavitDoc =
-    legalData.instrumentStyle === 'affidavit' ||
-    titleAndTypeLower.includes('affidavit') ||
-    titleAndTypeLower.includes('sworn') ||
-    Boolean(affidavit);
-  const isNocOrDeclarationDoc =
-    legalData.instrumentStyle === 'noc' ||
-    legalData.instrumentStyle === 'declaration' ||
-    titleAndTypeLower.includes('noc') ||
-    titleAndTypeLower.includes('no objection') ||
-    titleAndTypeLower.includes('declaration');
-  const isUnilateralDoc = !party2 && (isAffidavitDoc || isNocOrDeclarationDoc || legalData.includeSecondParty === false);
+  const isAffidavitDoc = docCategory === 'affidavit';
+  const isNocDoc = docCategory === 'noc';
+  const isDeclarationDoc = docCategory === 'declaration';
+  const isUnilateralDoc = !party2 && (isAffidavitDoc || isNocDoc || isDeclarationDoc || legalData.includeSecondParty === false);
 
-  // Genuine witnesses ONLY (strictly zero fake placeholders)
+  // Genuine witnesses ONLY (zero fake placeholders)
   const witnesses = useMemo(() => {
     if (legalData.includeWitnesses === false) return [];
     return nestedCtx.witnesses;
   }, [legalData.includeWitnesses, nestedCtx.witnesses]);
 
-  // Checked declarations only (never "[ ] Not Selected", never "Checkbox 1 is selected")
+  // Checked non-noise declarations ONLY (never platform clickwrap indemnity, never Is Above18/Filled/Confirmed)
   const confirmedDeclarationTexts = useMemo(() => {
     return inspection.checkboxes
       .filter((cb) => cb.checked && cb.label && !/^checkbox\s*\d+$/i.test(cb.label.trim()))
-      .map((cb) => cb.label.replace(/^[^:]+:\s*/, '').trim())
-      .filter(Boolean);
+      .map((cb) => cleanLegalProseText(cb.label))
+      .filter((txt) => Boolean(txt && txt.length >= 10 && !isPlatformIndemnityText(txt) && !isBannedNoiseText(txt)));
   }, [inspection.checkboxes]);
 
-  // Formal clauses: prefer AI-generated clauses; if AI hasn't run yet, compose clean formal legal clauses from submitted data & confirmed declarations
+  // Clean Material Particulars Rows (Brand, Model, Serial/IMEI, Old/New Name, Business Name, Premises, etc.)
+  const particularsRows = useMemo<ParticularsRow[]>(() => {
+    // Prefer AI-curated particularsTable when available
+    if (Array.isArray(legalData.particularsTable) && legalData.particularsTable.length > 0) {
+      const cleanedAiRows: ParticularsRow[] = [];
+      const seen = new Set<string>();
+      for (const r of legalData.particularsTable) {
+        const lbl = cleanLegalProseText(safeStr(r?.label));
+        const val = cleanLegalProseText(safeStr(r?.value));
+        if (!lbl || !val || isBannedNoiseKey(lbl) || isBannedNoiseText(val) || isPlatformIndemnityText(val)) continue;
+        const nl = normalizeDedupKey(lbl);
+        if (seen.has(nl)) continue;
+        seen.add(nl);
+        cleanedAiRows.push({ label: lbl, value: val });
+      }
+      if (cleanedAiRows.length > 0) return cleanedAiRows;
+    }
+
+    const alreadyCoveredNorm = new Set([
+      'state', 'stateut', 'stampdutypaidby', 'stamppapermode', 'stamppaperoverride',
+      'stampdutyvalue', 'stampdutyamount', 'executiondate', 'executionplace',
+      'verificationdate', 'verificationplace', 'fullname', 'name', 'entitytype',
+      'fatherhusbandname', 'age', 'dob', 'ageordob', 'pan', 'pannumber', 'phone',
+      'mobile', 'email', 'address', 'fulladdress', 'pincode', 'witnesses',
+      'secondpartyname', 'secondpartyfullname', 'party2name'
+    ]);
+    const extracted = extractCleanParticularsRows(nestedCtx.block4Entries, alreadyCoveredNorm);
+    if (extracted.length > 0) return extracted;
+    return extractCleanParticularsRows(nestedCtx.allCleanFields, alreadyCoveredNorm);
+  }, [legalData.particularsTable, nestedCtx.block4Entries, nestedCtx.allCleanFields]);
+
+  // Formal Clauses: AI-drafted OR clean category-aware fallback (strictly deduplicated & sanitized)
   const clauses = useMemo(() => {
     const rawClauses = legalData.clauses;
     let parsedList = safeArr(rawClauses);
@@ -379,7 +438,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     }
 
     if (parsedList.length > 0) {
-      return parsedList
+      const mapped = parsedList
         .map((c: any, idx: number) => {
           if (typeof c === 'string') {
             return { id: `c-${idx}`, title: `Clause ${idx + 1}`, body: c };
@@ -394,84 +453,116 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
           return null;
         })
         .filter((c): c is { id: string; title: string; body: string } => Boolean(c && (c.title || c.body)));
+
+      const cleaned = deduplicateAndCleanClauses(mapped);
+      if (cleaned.length > 0) return cleaned;
     }
 
+    // Fallback drafting when AI has not formatted yet
     const builtClauses: Array<{ id: string; title: string; body: string }> = [];
+    const execCity = safeStr(legalData.executionPlace || legalData.state, 'New Delhi');
 
-    // Weave real block4 inputs into formal legal statements if AI hasn't formatted yet
-    const renderedCoreNorm = new Set([
-      'state', 'stateut', 'stampdutypaidby', 'stamppapermode', 'stamppaperoverride',
-      'stampdutyvalue', 'stampdutyamount', 'executiondate', 'executionplace',
-      'verificationdate', 'verificationplace', 'fullname', 'name', 'entitytype',
-      'fatherhusbandname', 'age', 'dob', 'ageordob', 'pan', 'pannumber', 'phone',
-      'email', 'address', 'fulladdress', 'witnesses'
-    ]);
-    const extraParticularParts: string[] = [];
-    nestedCtx.block4Entries.forEach((entry) => {
-      const nk = normalizeDedupKey(entry.key);
-      if (renderedCoreNorm.has(nk)) return;
-      const valStr = safeStr(entry.value).trim();
-      if (!valStr) return;
-      if (Array.isArray(entry.value)) {
-        entry.value.forEach((pt, idx) => {
-          const s = safeStr(pt).trim();
-          if (s) {
+    if (isAffidavitDoc) {
+      builtClauses.push({
+        id: 'aff-identity',
+        title: 'Identity & Competency',
+        body: `That I am a citizen of India, major by age, and legally competent to swear and execute this Affidavit on oath.`
+      });
+      if (affidavit?.oldName || affidavit?.newName) {
+        builtClauses.push({
+          id: 'aff-name-change',
+          title: 'Particulars of Name Change',
+          body: `That my former/existing name recorded in earlier documents is "${affidavit.oldName || 'Previous Name'}" and I have now adopted and shall henceforth be known by the name "${affidavit.newName || party1.fullName}" for all official, statutory, and personal purposes.`
+        });
+      }
+      if (affidavit?.reasonForAffidavit) {
+        builtClauses.push({
+          id: 'aff-purpose',
+          title: 'Purpose & Facts',
+          body: `That this Affidavit is executed specifically for ${affidavit.reasonForAffidavit}, and all facts recorded herein are true to my personal knowledge.`
+        });
+      }
+      if (affidavit?.declarationStatements?.length) {
+        affidavit.declarationStatements.forEach((st, idx) => {
+          const cleanSt = cleanLegalProseText(st);
+          if (cleanSt) {
             builtClauses.push({
-              id: `b4-pt-${idx}`,
-              title: `${entry.label} (${idx + 1})`,
-              body: s
+              id: `aff-stmt-${idx}`,
+              title: deriveTopicTitleFromText(cleanSt, docCategory),
+              body: /^(that|i)\b/i.test(cleanSt) ? cleanSt : `That ${cleanSt.charAt(0).toLowerCase()}${cleanSt.slice(1)}`
             });
           }
         });
-      } else {
-        extraParticularParts.push(`${entry.label}: ${valStr}`);
       }
-    });
-
-    if (extraParticularParts.length > 0) {
+    } else if (isNocDoc) {
       builtClauses.push({
-        id: 'b4-summary',
-        title: isAffidavitDoc ? 'Particulars & Solemn Statement' : 'Subject Matter & Material Particulars',
-        body: `${isAffidavitDoc ? 'That the Deponent hereby declares and affirms the following material particulars: ' : 'The material particulars governing this instrument are recorded as follows: '}${extraParticularParts.join('; ')}.`
+        id: 'noc-grant',
+        title: 'Grant of No Objection',
+        body: `That I, ${party1.fullName}, being the lawful owner / authorized person of the scheduled premises${prop?.fullAddress ? ` situated at ${prop.fullAddress}` : ''}, hereby grant my unequivocal No Objection to ${nocRecipientName || 'the Applicant'} for using the said premises for ${nestedCtx.purpose || 'lawful commercial / GST / business registration purposes'}.`
       });
+      builtClauses.push({
+        id: 'noc-compliance',
+        title: 'Statutory & Municipal Compliance',
+        body: `That the Applicant shall carry out operations strictly in accordance with applicable municipal, GST, taxation, and local statutory laws without creating any nuisance or unauthorized structural alteration.`
+      });
+    } else {
+      // Agreement or Declaration
+      if (particularsRows.length > 0) {
+        const inlineSummary = particularsRows
+          .slice(0, 8)
+          .map((r) => `${r.label}: ${r.value}`)
+          .join('; ');
+        builtClauses.push({
+          id: 'subject-particulars',
+          title: 'Subject Matter & Material Particulars',
+          body: `${isDeclarationDoc ? 'The Declarant hereby records and confirms the material particulars of this declaration: ' : 'The Parties agree that the subject matter and material particulars governing this Agreement are: '}${inlineSummary}.`
+        });
+      }
     }
 
-    if (confirmedDeclarationTexts.length > 0) {
-      confirmedDeclarationTexts.forEach((declText, idx) => {
+    confirmedDeclarationTexts.forEach((declText, idx) => {
+      const formattedBody = isAffidavitDoc && !/^(that|i)\b/i.test(declText)
+        ? `That ${declText.charAt(0).toLowerCase()}${declText.slice(1)}`
+        : declText;
+      builtClauses.push({
+        id: `accepted-${idx}`,
+        title: deriveTopicTitleFromText(declText, docCategory),
+        body: formattedBody
+      });
+    });
+
+    if (builtClauses.length < 2 && formatTemplateMeta?.mandatoryClauses?.length) {
+      formatTemplateMeta.mandatoryClauses.forEach((c: string, idx: number) => {
         builtClauses.push({
-          id: `decl-clause-${idx}`,
-          title: isAffidavitDoc ? `Affirmation ${builtClauses.length + 1}` : `Covenant ${builtClauses.length + 1}`,
-          body: declText.endsWith('.') ? declText : `${declText}.`
+          id: `tpl-${idx}`,
+          title: c,
+          body: `All covenants, statements, and obligations relating to ${c.toLowerCase()} shall be honored in accordance with ${formatTemplateMeta.actReference || templateMeta?.article || 'applicable Indian law'}.`
         });
       });
     }
 
-    if (builtClauses.length > 0) {
-      return builtClauses;
-    }
-
-    if (formatTemplateMeta?.mandatoryClauses?.length) {
-      return formatTemplateMeta.mandatoryClauses.map((c: string, idx: number) => ({
-        id: `tpl-${idx}`,
-        title: c,
-        body: `All covenants, statements, and obligations relating to ${c.toLowerCase()} shall be honored in accordance with ${formatTemplateMeta.actReference || templateMeta?.article || 'applicable Indian law'}.`
-      }));
-    }
-
     if (isAffidavitDoc) {
-      return [
-        { id: 'aff-1', title: 'Identity & Competency', body: `That I am a citizen of India and competent to swear and execute this Affidavit on oath.` },
-        { id: 'aff-2', title: 'Truth & Bona Fides', body: `That the statements and particulars set forth hereinabove are true, correct, and made in good faith for lawful record and statutory compliance.` },
-        { id: 'aff-3', title: 'Non-Concealment', body: `That nothing material has been concealed or misrepresented herein, and this Affidavit is executed voluntarily without any coercion or undue influence.` }
-      ];
+      builtClauses.push({
+        id: 'aff-truth',
+        title: 'Truth & Non-Concealment',
+        body: `That the statements made hereinabove are true and correct to the best of my personal knowledge and belief, nothing material has been concealed therefrom, and this Affidavit is executed voluntarily without coercion or undue influence.`
+      });
+    } else if (docCategory === 'agreement') {
+      builtClauses.push({
+        id: 'gov-law',
+        title: 'Governing Law & Jurisdiction',
+        body: `This Agreement shall be governed by and construed in accordance with the laws of India, and any dispute arising hereunder shall be subject to the exclusive jurisdiction of competent civil courts at ${execCity}.`
+      });
     }
 
-    return [
-      { id: 'c1', title: 'Terms & Undertakings', body: 'All conditions, representations, and covenants enumerated herein shall remain binding and enforceable under applicable Indian law.' },
-      { id: 'c2', title: 'Statutory Compliance', body: 'All applicable central, state, and local statutory requirements shall be duly complied with.' },
-      { id: 'c3', title: 'Dispute Jurisdiction', body: `Any disputes arising out of this instrument shall be subject to the exclusive jurisdiction of the competent civil courts at ${safeStr(legalData.executionPlace || legalData.state, 'New Delhi')}.` }
-    ];
-  }, [legalData.clauses, legalData.executionPlace, legalData.state, nestedCtx.block4Entries, confirmedDeclarationTexts, formatTemplateMeta, templateMeta, isAffidavitDoc]);
+    return deduplicateAndCleanClauses(builtClauses);
+  }, [
+    legalData.clauses, legalData.executionPlace, legalData.state,
+    docCategory, isAffidavitDoc, isNocDoc, isDeclarationDoc,
+    affidavit, party1.fullName, prop?.fullAddress, nocRecipientName,
+    nestedCtx.purpose, particularsRows, confirmedDeclarationTexts,
+    formatTemplateMeta, templateMeta
+  ]);
 
   const rawFormData = useMemo(() => {
     const fd = safeObj(raw.formData);
@@ -510,13 +601,26 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
   const leaseTenure = pickVal(rawProp.leaseTenure, prop?.agreementDurationMonths ? `${prop.agreementDurationMonths} Months` : '', raw.leaseTenure, raw.leaseDuration);
   const maintenanceCharges = pickVal(rawProp.maintenanceCharges, raw.maintenanceCharges, raw.monthlyMaintenance, rawFormData.maintenanceCharges);
   const purposeOfTenancy = pickVal(raw.purposeOfTenancy, raw.specificPurpose, raw.tenancyPurpose, rawFormData.purposeOfTenancy);
-  const documentCategory = pickVal(nestedCtx.documentCategory, raw.documentCategory, raw.rentCategory, raw.leaseCategory, rawFormData.documentCategory, prop?.premisesType);
+  const documentCategoryStr = pickVal(nestedCtx.documentCategory, raw.documentCategory, raw.rentCategory, raw.leaseCategory, rawFormData.documentCategory, prop?.premisesType);
   const stampPaperMode = pickVal(nestedCtx.stampPaperMode, raw.stampPaperMode, raw.stampProcurementMode, raw.procurementMode, rawFormData.stampPaperMode);
   const stampDutyPaidBy = pickVal(nestedCtx.stampDutyPaidBy, order?.stampDutyPaidBy, raw.stampDutyPaidBy, stampData?.stampDutyPaidBy, rawFormData.stampDutyPaidBy);
 
-  const safeFormName = safeStr(order?.formName, 'Legal Document');
   const safeOrderId = safeStr(order?.id, 'CTC-ORDER');
   const safeStampDutyVal = Number(nestedCtx.stampDutyValue ?? order?.stampDutyValue ?? legalData.stampDutyAmount ?? 0) || 0;
+
+  // 4-sided Overlay Coordinates when overlaying on uploaded e-Stamp sheet
+  const blankStartPercent = Math.max(10, Math.min(85, Number(stampData?.blankStartPercent) || 54));
+  const blankEndPercent = Math.max(blankStartPercent + 8, Math.min(98, Number(stampData?.blankEndPercent) || 94));
+  const leftPaddingPercent = Math.max(0, Math.min(35, Number.isFinite(Number(stampData?.leftPaddingPercent)) ? Number(stampData?.leftPaddingPercent) : 7));
+  const rightPaddingPercent = Math.max(0, Math.min(70 - leftPaddingPercent, Math.min(35, Number.isFinite(Number(stampData?.rightPaddingPercent)) ? Number(stampData?.rightPaddingPercent) : 7)));
+
+  const isOverlayActive = Boolean(showEStampOverlay && hasUploadedStamp);
+  const page1TopPx = isOverlayActive ? Math.round((blankStartPercent / 100) * A4_HEIGHT_PX) : 50;
+  const page1BottomPx = isOverlayActive ? Math.round((blankEndPercent / 100) * A4_HEIGHT_PX) : A4_HEIGHT_PX - 56;
+  const page1LeftPx = isOverlayActive ? Math.round((leftPaddingPercent / 100) * A4_WIDTH_PX) : A4_SIDE_PADDING_PX;
+  const page1RightPx = isOverlayActive ? Math.round((rightPaddingPercent / 100) * A4_WIDTH_PX) : A4_SIDE_PADDING_PX;
+  const page1ContentWidthPx = Math.max(220, A4_WIDTH_PX - page1LeftPx - page1RightPx);
+  const page1CapacityPx = Math.max(140, page1BottomPx - page1TopPx - 6);
 
   // Responsive scale so 794px A4 sheets fit gracefully on any screen without horizontal scrolling
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -542,64 +646,158 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     };
   }, [hasUploadedStamp, showEStampOverlay, safeOrderId]);
 
-  // Build pure Indian legal document blocks (NO raw data boxes, NO checkbox grids, NO unsubmitted placeholders)
+  // Build pure, category-aware Indian legal document blocks
   const blocks = useMemo(() => {
     const list: Array<{ id: string; estHeight: number; node: React.ReactNode }> = [];
     const execDate = safeStr(legalData.executionDate, new Date().toISOString().split('T')[0]);
     const execPlace = safeStr(legalData.executionPlace || legalData.state, 'New Delhi');
     const stateName = safeStr(legalData.state, 'Delhi');
 
-    // 1. Formal Legal Title & Statutory Subline
+    // 1. Formal Legal Title & Subline
+    const headingTitle = isAffidavitDoc
+      ? (/affidavit/i.test(rawDisplayTitle) ? rawDisplayTitle : `AFFIDAVIT — ${rawDisplayTitle}`)
+      : isNocDoc
+      ? (/no\s*objection|noc/i.test(rawDisplayTitle) ? rawDisplayTitle : `NO OBJECTION CERTIFICATE (${rawDisplayTitle})`)
+      : rawDisplayTitle;
+
     list.push({
       id: 'title',
-      estHeight: 68,
+      estHeight: 70,
       node: (
         <div className="text-center pb-3">
+          {isNocDoc && (
+            <div className="text-[11px] font-bold uppercase tracking-[0.2em] text-slate-700 mb-1">
+              TO WHOMSOEVER IT MAY CONCERN
+            </div>
+          )}
           <div className="inline-block border-y-2 border-slate-900 py-1 px-6">
-            <h2 className="text-base font-black tracking-wider uppercase text-slate-950">
-              {safeStr(legalData.documentTitle, safeFormName)}
+            <h2 className="text-[17px] font-bold tracking-wider uppercase text-slate-950">
+              {headingTitle}
             </h2>
           </div>
           <div className="text-[11px] text-slate-600 uppercase tracking-widest mt-1.5">
             {legalData.statutoryArticle ? `${legalData.statutoryArticle} • ` : ''}
             {stateName}
-            {safeStampDutyVal > 0 ? ` • Stamp Duty: ₹${safeStampDutyVal}/-` : ''}
+            {safeStampDutyVal > 0 ? ` • Non-Judicial Stamp Duty: ₹${safeStampDutyVal}/-` : ''}
             {stampDutyPaidBy ? ` (Paid by ${stampDutyPaidBy})` : ''}
           </div>
         </div>
       )
     });
 
-    // 2. Preamble / Opening & Parties (Adapts cleanly between Unilateral Affidavit/NOC and Bilateral Agreement)
-    if (isUnilateralDoc) {
-      const openingSentence = legalData.preambleText
-        ? safeStr(legalData.preambleText)
-        : isAffidavitDoc
-        ? `I, ${party1.fullName}${party1.entityType ? ` (${party1.entityType})` : ''}${party1.relativeName ? `, ${party1.relationshipType} ${party1.relativeName}` : ''}${party1.age ? `, aged ${party1.age}` : ''}${party1.pan ? `, holding PAN ${party1.pan}` : ''}${party1.aadhaar ? `, Aadhaar No. ${party1.aadhaar.length <= 4 ? `XXXX-XXXX-${party1.aadhaar}` : party1.aadhaar}` : ''}${party1.address ? `, residing at ${party1.address}${party1.pincode && !party1.address.includes(party1.pincode) ? ` - ${party1.pincode}` : ''}` : ''}${party1.phone ? ` (Mob: ${party1.phone})` : ''}${party1.email ? ` (Email: ${party1.email})` : ''}, do hereby solemnly affirm and declare on oath at ${execPlace}, ${stateName} on this ${execDate} as under:`
-        : `TO WHOMSOEVER IT MAY CONCERN — I, ${party1.fullName}${party1.entityType ? ` (${party1.entityType})` : ''}${party1.relativeName ? `, ${party1.relationshipType} ${party1.relativeName}` : ''}${party1.age ? `, aged ${party1.age}` : ''}${party1.pan ? `, PAN: ${party1.pan}` : ''}${party1.address ? `, residing at ${party1.address}${party1.pincode && !party1.address.includes(party1.pincode) ? ` - ${party1.pincode}` : ''}` : ''}${party1.phone ? `, Mobile: ${party1.phone}` : ''}${party1.email ? `, Email: ${party1.email}` : ''}, do hereby state, certify, and declare at ${execPlace}, ${stateName} on this ${execDate} as follows:`;
+    // 1B. Clean, Single non-duplicative Stamp & Execution Particulars Bar (Standard A4 only — never prints duplicate rows onto physical e-Stamp scan)
+    if (!isOverlayActive && (safeStampDutyVal > 0 || stampDutyPaidBy || stampData?.uin)) {
+      const secondPartySummary = party2
+        ? `${party2.fullName} (${roleLabels.party2Short})`
+        : isNocDoc && nocRecipientName
+        ? `${nocRecipientName} (Permitted Applicant)`
+        : '';
 
       list.push({
-        id: 'unilateral_preamble',
-        estHeight: Math.max(66, Math.ceil(openingSentence.length / 82) * 19 + 20),
+        id: 'stamp_summary_table',
+        estHeight: secondPartySummary ? 92 : 72,
         node: (
-          <p className="text-justify pb-3 leading-relaxed">
-            {openingSentence}
+          <div className="pb-3 legal-keep-together">
+            <table className="w-full border-collapse border border-slate-400 text-[12.5px]">
+              <tbody>
+                <tr className="border-b border-slate-300">
+                  <td className="w-44 bg-slate-50 font-bold text-slate-800 px-2.5 py-1 border-r border-slate-300">
+                    {isAffidavitDoc ? 'Purchased By / Deponent' : isNocDoc ? 'Purchased By / Issuer' : 'Purchased By / First Party'}
+                  </td>
+                  <td className="px-2.5 py-1 text-slate-900 font-semibold">
+                    {party1.fullName}
+                  </td>
+                </tr>
+                <tr className="border-b border-slate-300">
+                  <td className="bg-slate-50 font-bold text-slate-800 px-2.5 py-1 border-r border-slate-300">
+                    Description of Document
+                  </td>
+                  <td className="px-2.5 py-1 text-slate-900">
+                    {headingTitle}{legalData.statutoryArticle ? ` (${legalData.statutoryArticle})` : ''}
+                  </td>
+                </tr>
+                {secondPartySummary && (
+                  <tr className="border-b border-slate-300">
+                    <td className="bg-slate-50 font-bold text-slate-800 px-2.5 py-1 border-r border-slate-300">
+                      Second Party
+                    </td>
+                    <td className="px-2.5 py-1 text-slate-900">
+                      {secondPartySummary}
+                    </td>
+                  </tr>
+                )}
+                <tr>
+                  <td className="bg-slate-50 font-bold text-slate-800 px-2.5 py-1 border-r border-slate-300">
+                    Stamp Duty &amp; Paid By
+                  </td>
+                  <td className="px-2.5 py-1 text-slate-900">
+                    {safeStampDutyVal > 0 ? `₹${safeStampDutyVal}/-` : 'As Applicable'}
+                    {stampDutyPaidBy ? ` • Paid by ${stampDutyPaidBy}` : ''}
+                    {stampPaperMode ? ` • ${stampPaperMode}` : ''}
+                    {stampData?.uin ? ` • UIN: ${stampData.uin}` : ''}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        )
+      });
+    }
+
+    // 2. Preamble / Party Identification — Strict Category Branching
+    if (isAffidavitDoc) {
+      const deponentIntro = pickVal(legalData.preambleText) ||
+        `I, ${party1.fullName}${party1.entityType ? ` (${party1.entityType})` : ''}${party1.relativeName ? `, ${party1.relationshipType} ${party1.relativeName}` : ''}${party1.age ? `, aged ${party1.age}` : ''}${party1.pan ? `, bearing PAN ${party1.pan}` : ''}${party1.aadhaar ? `, Aadhaar No. ${party1.aadhaar.length <= 4 ? `XXXX-XXXX-${party1.aadhaar}` : party1.aadhaar}` : ''}${party1.address ? `, residing at ${party1.address}${party1.pincode && !party1.address.includes(party1.pincode) ? ` - ${party1.pincode}` : ''}` : ''}${party1.phone ? ` (Mob: ${party1.phone})` : ''}${party1.email ? ` (Email: ${party1.email})` : ''}, do hereby solemnly affirm and declare on oath at ${execPlace}, ${stateName} on this ${execDate} as under:`;
+
+      list.push({
+        id: 'affidavit_deponent_intro',
+        estHeight: Math.max(70, Math.ceil(deponentIntro.length / 78) * 20 + 20),
+        node: (
+          <p className="text-justify pb-3">
+            {deponentIntro}
+          </p>
+        )
+      });
+    } else if (isNocDoc) {
+      const nocIntro = pickVal(legalData.preambleText) ||
+        `I, ${party1.fullName}${party1.entityType ? ` (${party1.entityType})` : ''}${party1.relativeName ? `, ${party1.relationshipType} ${party1.relativeName}` : ''}${party1.age ? `, aged ${party1.age}` : ''}${party1.pan ? `, holding PAN ${party1.pan}` : ''}${party1.address ? `, owner / authorized signatory residing at ${party1.address}${party1.pincode && !party1.address.includes(party1.pincode) ? ` - ${party1.pincode}` : ''}` : ''}${party1.phone ? ` (Mob: ${party1.phone})` : ''}, do hereby issue this No Objection Certificate at ${execPlace}, ${stateName} on this ${execDate}${nocRecipientName ? ` in favour of ${nocRecipientName}` : ''}${prop?.fullAddress ? ` in respect of premises situated at ${prop.fullAddress}` : ''}, and confirm as follows:`;
+
+      list.push({
+        id: 'noc_issuer_intro',
+        estHeight: Math.max(70, Math.ceil(nocIntro.length / 78) * 20 + 20),
+        node: (
+          <p className="text-justify pb-3">
+            {nocIntro}
+          </p>
+        )
+      });
+    } else if (isUnilateralDoc) {
+      const declIntro = pickVal(legalData.preambleText) ||
+        `I, ${party1.fullName}${party1.entityType ? ` (${party1.entityType})` : ''}${party1.relativeName ? `, ${party1.relationshipType} ${party1.relativeName}` : ''}${party1.age ? `, aged ${party1.age}` : ''}${party1.pan ? `, PAN: ${party1.pan}` : ''}${party1.address ? `, residing at ${party1.address}${party1.pincode && !party1.address.includes(party1.pincode) ? ` - ${party1.pincode}` : ''}` : ''}${party1.phone ? `, Mobile: ${party1.phone}` : ''}${party1.email ? `, Email: ${party1.email}` : ''}, do hereby execute and declare this ${headingTitle} at ${execPlace}, ${stateName} on this ${execDate} as follows:`;
+
+      list.push({
+        id: 'declaration_intro',
+        estHeight: Math.max(66, Math.ceil(declIntro.length / 78) * 20 + 20),
+        node: (
+          <p className="text-justify pb-3">
+            {declIntro}
           </p>
         )
       });
     } else {
+      // Bilateral Agreement Header & BETWEEN / AND
       list.push({
         id: 'preamble',
-        estHeight: 60,
+        estHeight: 62,
         node: (
-          <p className="text-justify pb-3">
+          <p className="text-justify pb-2.5">
             {legalData.preambleText ? (
-              safeStr(legalData.preambleText)
+              cleanLegalProseText(safeStr(legalData.preambleText))
             ) : (
               <>
-                <strong>THIS {safeStr(legalData.documentTitle || safeFormName).toUpperCase()}</strong> is made and executed at <strong>{execPlace}</strong> ({stateName}) on this <strong>{execDate}</strong>
-                {safeStampDutyVal > 0 ? <> (Stamp Duty: <strong>₹{safeStampDutyVal}/-</strong>{stampDutyPaidBy ? `, paid by ${stampDutyPaidBy}` : ''}{stampPaperMode ? `, ${stampPaperMode}` : ''})</> : null}
-                {party2 ? ', by and between:' : ':'}
+                <strong>THIS {headingTitle.toUpperCase()}</strong> is made and executed at <strong>{execPlace}</strong> ({stateName}) on this <strong>{execDate}</strong>
+                {safeStampDutyVal > 0 ? <> (Non-Judicial Stamp Duty: <strong>₹{safeStampDutyVal}/-</strong>{stampDutyPaidBy ? `, paid by ${stampDutyPaidBy}` : ''})</> : null}
+                {party2 ? ', BETWEEN:' : ':'}
               </>
             )}
           </p>
@@ -608,7 +806,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
       list.push({
         id: 'party1',
-        estHeight: 84,
+        estHeight: 88,
         node: (
           <div className="pl-3.5 border-l-2 border-slate-500 py-0.5 mb-2.5 text-justify">
             <p>
@@ -622,12 +820,12 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
               {party1.email && <>, Email: <strong>{party1.email}</strong></>}
               {party1.address ? <>, residing at <em>{party1.address}{party1.pincode && !party1.address.includes(party1.pincode) ? ` — PIN: ${party1.pincode}` : ''}</em></> : null}
               {(party1.signedByPoa || party1.poaHolderName) && (
-                <>, acting through Power of Attorney (POA) Holder: <strong>{party1.poaHolderName || 'Authorized POA Holder'}</strong></>
+                <>, acting through Power of Attorney Holder: <strong>{party1.poaHolderName || 'Authorized POA Holder'}</strong></>
               )}
               {party1.propertyOwnershipProofType && (
                 <>, Ownership Proof: <strong>{party1.propertyOwnershipProofType}</strong></>
               )}{' '}
-              (hereinafter referred to as the <strong>&quot;FIRST PARTY&quot;</strong>, which expression shall unless repugnant to the context include their legal heirs, executors, administrators, and assigns){party2 ? ';' : '.'}
+              (hereinafter referred to as the <strong>&quot;{roleLabels.party1Full}&quot;</strong>, which expression shall unless repugnant to the context include their legal heirs, executors, administrators, and assigns){party2 ? ';' : '.'}
             </p>
           </div>
         )
@@ -636,11 +834,11 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       if (party2) {
         list.push({
           id: 'party2',
-          estHeight: 92,
+          estHeight: 94,
           node: (
             <div className="space-y-1.5 mb-3">
-              <div className="text-center font-bold tracking-wider text-xs uppercase text-slate-600">
-                — AND —
+              <div className="text-center font-bold tracking-widest text-xs uppercase text-slate-700">
+                AND
               </div>
               <div className="pl-3.5 border-l-2 border-slate-500 py-0.5 text-justify">
                 <p>
@@ -654,7 +852,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                   {party2.email && <>, Email: <strong>{party2.email}</strong></>}
                   {party2.address ? <>, residing at <em>{party2.address}{party2.pincode && !party2.address.includes(party2.pincode) ? ` — PIN: ${party2.pincode}` : ''}</em></> : null}
                   {formattedOccupants ? <>, Permitted Occupants: <strong>{formattedOccupants}</strong></> : null}{' '}
-                  (hereinafter referred to as the <strong>&quot;SECOND PARTY&quot;</strong>, which expression shall include their permitted successors and assigns).
+                  (hereinafter referred to as the <strong>&quot;{roleLabels.party2Full}&quot;</strong>, which expression shall include their permitted successors and assigns).
                 </p>
               </div>
             </div>
@@ -663,126 +861,145 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       }
     }
 
-    // 3. Recitals (when applicable)
-    if (prop) {
+    // 3. Recitals (Agreement WHEREAS or AI Recital)
+    if (prop && !isAffidavitDoc && !isNocDoc) {
       list.push({
         id: 'recitals_header',
         estHeight: 24,
         node: (
-          <h4 className="font-bold text-xs uppercase tracking-wider text-slate-800 pb-1">
-            WHEREAS:
+          <h4 className="font-bold text-xs uppercase tracking-wider text-slate-900 pb-1">
+            RECITALS (WHEREAS):
           </h4>
         )
       });
       list.push({
         id: 'recital_a',
-        estHeight: 42,
+        estHeight: 44,
         node: (
           <p className="text-justify pb-1">
-            A. The First Party is the lawful owner{party1.propertyOwnershipProofType ? ` (evidenced by ${party1.propertyOwnershipProofType})` : ''} and in possession of the premises situated at <strong>{prop.fullAddress || 'the scheduled premises'}</strong>{prop.premisesType || documentCategory ? ` (${prop.premisesType || documentCategory})` : ''}.
+            A. The First Party is the lawful owner{party1.propertyOwnershipProofType ? ` (evidenced by ${party1.propertyOwnershipProofType})` : ''} and in peaceful possession of the premises situated at <strong>{prop.fullAddress || 'the scheduled premises'}</strong>{prop.premisesType || documentCategoryStr ? ` (${prop.premisesType || documentCategoryStr})` : ''}.
           </p>
         )
       });
       list.push({
         id: 'recital_b',
-        estHeight: 42,
+        estHeight: 44,
         node: (
           <p className="text-justify pb-2.5">
             B. The Second Party has agreed to take the said premises on lease/tenancy{purposeOfTenancy ? ` for ${purposeOfTenancy}` : ''}{leaseCommencementDate ? `, commencing from ${leaseCommencementDate}` : ''}{leaseEndDate ? ` until ${leaseEndDate}` : ''}, on the rent, deposit, and covenants recorded hereinafter.
           </p>
         )
       });
-    } else if (legalData.recital && safeStr(legalData.recital).trim()) {
-      if (!isUnilateralDoc) {
+    } else if (legalData.recital && safeStr(legalData.recital).trim() && !isAffidavitDoc) {
+      const cleanedRecital = cleanLegalProseText(safeStr(legalData.recital));
+      if (cleanedRecital) {
+        if (!isUnilateralDoc && !isNocDoc) {
+          list.push({
+            id: 'recitals_header',
+            estHeight: 24,
+            node: (
+              <h4 className="font-bold text-xs uppercase tracking-wider text-slate-900 pb-1">
+                RECITALS (WHEREAS):
+              </h4>
+            )
+          });
+        }
         list.push({
-          id: 'recitals_header',
-          estHeight: 24,
+          id: 'recital_ai',
+          estHeight: Math.max(46, Math.ceil(cleanedRecital.length / 80) * 20 + 18),
           node: (
-            <h4 className="font-bold text-xs uppercase tracking-wider text-slate-800 pb-1">
-              WHEREAS:
-            </h4>
-          )
-        });
-      }
-      list.push({
-        id: 'recital_ai',
-        estHeight: Math.max(46, Math.ceil(safeStr(legalData.recital).length / 85) * 18 + 18),
-        node: (
-          <p className="text-justify pb-2.5 whitespace-pre-line">
-            {safeStr(legalData.recital)}
-          </p>
-        )
-      });
-    } else if (affidavit) {
-      list.push({
-        id: 'recital_affidavit_intro',
-        estHeight: 46,
-        node: (
-          <p className="text-justify pb-2">
-            {affidavit.reasonForAffidavit ? <>This Affidavit is solemnly affirmed for: <strong>{affidavit.reasonForAffidavit}</strong>. </> : null}
-            {affidavit.oldName || affidavit.newName ? <>Former Name: <strong>{affidavit.oldName}</strong>; Adopted / New Name: <strong>{affidavit.newName}</strong>. </> : null}
-            {affidavit.gapDuration ? <>Gap Period: <strong>{affidavit.gapDuration}</strong>. </> : null}
-            {affidavit.educationalInstitution ? <>Institution: <strong>{affidavit.educationalInstitution}</strong>.</> : null}
-          </p>
-        )
-      });
-    }
-
-    // 4. Operative Heading
-    const defaultOperativeHeading = isAffidavitDoc
-      ? 'I, THE ABOVE-NAMED DEPONENT, DO HEREBY SOLEMNLY AFFIRM AND STATE ON OATH AS FOLLOWS:'
-      : isUnilateralDoc
-      ? 'NOW THIS DECLARATION / INSTRUMENT RECORDS AS UNDER:'
-      : 'NOW THEREFORE THIS AGREEMENT WITNESSETH AND IT IS HEREBY MUTUALLY AGREED AS UNDER:';
-
-    list.push({
-      id: 'witnesseth_header',
-      estHeight: 34,
-      node: (
-        <h4 className="font-bold text-xs uppercase tracking-wider text-slate-900 mb-2 border-b border-slate-300 pb-1">
-          {safeStr(legalData.operativeHeading, defaultOperativeHeading)}
-        </h4>
-      )
-    });
-
-    // Clean Lease Particulars ONLY when genuine property terms exist
-    if (prop) {
-      const propLines: string[] = [];
-      if (prop.monthlyRentOrConsideration) propLines.push(`Monthly Rent: ₹${prop.monthlyRentOrConsideration}/-`);
-      if (prop.securityDeposit) propLines.push(`Security Deposit: ₹${prop.securityDeposit}/-`);
-      if (leaseTenure) propLines.push(`Tenure: ${leaseTenure}`);
-      if (leaseCommencementDate) propLines.push(`Commencement: ${leaseCommencementDate}`);
-      if (leaseEndDate) propLines.push(`Expiry: ${leaseEndDate}`);
-      if (maintenanceCharges) propLines.push(`Maintenance: ${maintenanceCharges}`);
-      if (prop.lockInPeriodMonths) propLines.push(`Lock-In: ${prop.lockInPeriodMonths} Months`);
-      if (prop.noticePeriodDays) propLines.push(`Notice Period: ${prop.noticePeriodDays} Days`);
-      if (prop.utilityChargesBorneBy) propLines.push(`Utilities Borne By: ${prop.utilityChargesBorneBy}`);
-
-      if (propLines.length > 0) {
-        list.push({
-          id: 'prop_summary_prose',
-          estHeight: 48,
-          node: (
-            <p className="text-justify pb-2.5 text-[13px]">
-              <strong>Principal Lease Terms:</strong> {propLines.join(' • ')}.
+            <p className="text-justify pb-2.5 whitespace-pre-line">
+              {cleanedRecital}
             </p>
           )
         });
       }
     }
 
-    // 5. Formal Numbered Clauses / Affirmations (No raw boxes, no checkbox dumps)
+    // 4. Clean Bordered Schedule / Particulars Table (for Gadgets, Vehicles, Property, Name Change, etc.)
+    const leaseScheduleRows: ParticularsRow[] = [];
+    if (prop) {
+      if (prop.fullAddress) leaseScheduleRows.push({ label: 'Scheduled Premises', value: prop.fullAddress });
+      if (prop.monthlyRentOrConsideration) leaseScheduleRows.push({ label: 'Monthly Rent / Consideration', value: `₹${prop.monthlyRentOrConsideration}/-` });
+      if (prop.securityDeposit) leaseScheduleRows.push({ label: 'Security Deposit', value: `₹${prop.securityDeposit}/-` });
+      if (leaseTenure) leaseScheduleRows.push({ label: 'Tenure / Duration', value: leaseTenure });
+      if (leaseCommencementDate) leaseScheduleRows.push({ label: 'Commencement Date', value: leaseCommencementDate });
+      if (leaseEndDate) leaseScheduleRows.push({ label: 'Expiry Date', value: leaseEndDate });
+      if (maintenanceCharges) leaseScheduleRows.push({ label: 'Maintenance Charges', value: maintenanceCharges });
+      if (prop.lockInPeriodMonths) leaseScheduleRows.push({ label: 'Lock-In Period', value: `${prop.lockInPeriodMonths} Months` });
+      if (prop.noticePeriodDays) leaseScheduleRows.push({ label: 'Notice Period', value: `${prop.noticePeriodDays} Days` });
+      if (prop.utilityChargesBorneBy) leaseScheduleRows.push({ label: 'Utilities Borne By', value: prop.utilityChargesBorneBy });
+    }
+
+    const combinedTableRows = [...leaseScheduleRows];
+    const seenTableNorm = new Set(combinedTableRows.map((r) => normalizeDedupKey(r.label)));
+    particularsRows.forEach((r) => {
+      const nl = normalizeDedupKey(r.label);
+      if (!seenTableNorm.has(nl)) {
+        seenTableNorm.add(nl);
+        combinedTableRows.push(r);
+      }
+    });
+
+    if (combinedTableRows.length > 0 && combinedTableRows.length <= 14) {
+      list.push({
+        id: 'particulars_table',
+        estHeight: 36 + combinedTableRows.length * 26,
+        node: (
+          <div className="pb-3 legal-keep-together">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-800 mb-1">
+              {prop ? 'Schedule of Premises & Commercial Particulars' : 'Schedule of Material Particulars'}
+            </div>
+            <table className="w-full border-collapse border border-slate-500 text-[12.5px]">
+              <tbody>
+                {combinedTableRows.map((row, idx) => (
+                  <tr key={idx} className={idx < combinedTableRows.length - 1 ? 'border-b border-slate-300' : ''}>
+                    <td className="w-48 bg-slate-50 font-bold text-slate-800 px-2.5 py-1 border-r border-slate-400 align-top">
+                      {row.label}
+                    </td>
+                    <td className="px-2.5 py-1 text-slate-900 align-top">
+                      {row.value}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
+      });
+    }
+
+    // 5. Operative Heading
+    const defaultOperativeHeading = isAffidavitDoc
+      ? 'STATEMENT ON OATH:'
+      : isNocDoc
+      ? 'CONDITIONS & CONFIRMATION OF NO OBJECTION:'
+      : isDeclarationDoc
+      ? 'DECLARATION & UNDERTAKINGS:'
+      : 'NOW THIS AGREEMENT WITNESSETH AS UNDER:';
+
+    list.push({
+      id: 'operative_header',
+      estHeight: 32,
+      node: (
+        <h4 className="font-bold text-xs uppercase tracking-wider text-slate-900 mb-2 border-b border-slate-400 pb-1">
+          {cleanLegalProseText(safeStr(legalData.operativeHeading)) || defaultOperativeHeading}
+        </h4>
+      )
+    });
+
+    // 6. Formal Numbered Clauses / Statements (strictly deduplicated, clean legal serif prose)
     clauses.forEach((clause, index) => {
       const segments = splitLongClauseText(clause.body || '');
       segments.forEach((seg, segIdx) => {
         list.push({
           id: `clause-${clause.id || index}-seg-${segIdx}`,
-          estHeight: Math.max(38, Math.ceil(seg.length / 85) * 20 + 16),
+          estHeight: Math.max(38, Math.ceil(seg.length / 78) * 21 + 16),
           node: (
-            <div className="pb-2.5 text-justify">
+            <div className="pb-2.5 text-justify legal-keep-together">
               {segIdx === 0 && (
                 <span className="font-bold">
-                  {index + 1}. {clause.title ? `${clause.title}: ` : ''}
+                  {index + 1}. {clause.title && !/^clause\s*\d+$/i.test(clause.title) ? `${clause.title}: ` : ''}
                 </span>
               )}
               <span>{seg}</span>
@@ -792,80 +1009,86 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       });
     });
 
-    // 6. Verification Block (For Affidavits / Verified Declarations)
+    // 7. Mandatory VERIFICATION Block (Strictly for Affidavits / Verified Declarations)
     const verClauseText = pickVal(
-      legalData.verificationClause,
+      cleanLegalProseText(safeStr(legalData.verificationClause)),
       isAffidavitDoc
         ? `VERIFICATION: Verified at ${nestedCtx.verificationPlace || execPlace}, ${stateName} on this ${nestedCtx.verificationDate || execDate} that the contents of paragraphs 1 to ${clauses.length} of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom.`
         : ''
     );
-    if (verClauseText) {
+    if (verClauseText && (isAffidavitDoc || isDeclarationDoc)) {
       list.push({
         id: 'verification_clause',
-        estHeight: Math.max(50, Math.ceil(verClauseText.length / 85) * 19 + 18),
+        estHeight: Math.max(52, Math.ceil(verClauseText.length / 78) * 20 + 20),
         node: (
-          <div className="pt-2 pb-2.5 text-justify">
-            <p>{verClauseText}</p>
+          <div className="pt-2 pb-2.5 text-justify legal-keep-together">
+            <p className="font-normal">{verClauseText}</p>
           </div>
         )
       });
     }
 
-    // 7. Closing Statement (Strictly omits witnesses unless genuine witness details were submitted)
-    const defaultClosing = witnesses.length > 0
-      ? `IN WITNESS WHEREOF, ${party2 ? 'the parties hereto have' : 'the Executant has'} set ${party2 ? 'their' : 'their'} hand hereunto at ${execPlace} on this ${execDate} in the presence of the witnesses named below:`
-      : isAffidavitDoc
+    // 8. Closing Statement
+    const defaultClosing = isAffidavitDoc
       ? `Solemnly affirmed and signed by the Deponent at ${execPlace}, ${stateName} on this ${execDate}.`
+      : isNocDoc
+      ? `Issued and signed by the Owner / Issuer at ${execPlace}, ${stateName} on this ${execDate}.`
+      : witnesses.length > 0 && party2
+      ? `IN WITNESS WHEREOF, the First Party (${roleLabels.party1Short}) and the Second Party (${roleLabels.party2Short}) have set their respective hands hereunto at ${execPlace}, ${stateName} on this ${execDate} in the presence of the witnesses named below.`
       : party2
-      ? `IN WITNESS WHEREOF, the First Party and the Second Party have executed and signed this instrument at ${execPlace}, ${stateName} on this ${execDate}.`
-      : `IN WITNESS WHEREOF, the Executant has signed and executed this instrument at ${execPlace}, ${stateName} on this ${execDate}.`;
+      ? `IN WITNESS WHEREOF, the First Party (${roleLabels.party1Short}) and the Second Party (${roleLabels.party2Short}) have executed and signed this Agreement at ${execPlace}, ${stateName} on this ${execDate}.`
+      : `IN WITNESS WHEREOF, the Declarant has executed and signed this instrument at ${execPlace}, ${stateName} on this ${execDate}.`;
 
-    const closingStatement = pickVal(legalData.closingStatement) || defaultClosing;
+    const closingStatement = cleanLegalProseText(pickVal(legalData.closingStatement)) || defaultClosing;
 
     list.push({
       id: 'closing_statement',
-      estHeight: 44,
+      estHeight: 46,
       node: (
-        <p className="text-justify pt-2 pb-3">
+        <p className="text-justify pt-2 pb-3 font-medium">
           {closingStatement}
         </p>
       )
     });
 
-    // 8. Signature Block (Unilateral vs Bilateral — never prints a fake Second Party when absent)
+    // 9. Signature Block (Bilateral Agreements vs Unilateral Affidavit / NOC / Declaration)
     list.push({
       id: 'party_signatures',
-      estHeight: 82,
+      estHeight: 88,
       node: party2 ? (
-        <div className="pt-5 pb-3 grid grid-cols-2 gap-8 text-center">
+        <div className="pt-6 pb-3 grid grid-cols-2 gap-10 text-center legal-keep-together">
           <div className="border-t border-slate-800 pt-2">
-            <div className="font-bold text-slate-900">{party1.fullName}</div>
-            <div className="text-[11px] text-slate-500 uppercase">First Party / Executant</div>
+            <div className="font-bold text-slate-950">{party1.fullName}</div>
+            <div className="text-[11px] text-slate-600 uppercase font-semibold tracking-wide">
+              {roleLabels.party1Full}
+            </div>
             {order?.esignStatus?.party1Signed && (
-              <div className="mt-1 text-[10px] text-emerald-600 font-mono flex items-center justify-center gap-1">
+              <div className="mt-1 text-[10px] text-emerald-700 font-mono flex items-center justify-center gap-1">
                 <Shield className="w-3 h-3" /> Digitally Signed
               </div>
             )}
           </div>
           <div className="border-t border-slate-800 pt-2">
-            <div className="font-bold text-slate-900">{party2.fullName}</div>
-            <div className="text-[11px] text-slate-500 uppercase">Second Party / Acceptor</div>
+            <div className="font-bold text-slate-950">{party2.fullName}</div>
+            <div className="text-[11px] text-slate-600 uppercase font-semibold tracking-wide">
+              {roleLabels.party2Full}
+            </div>
             {order?.esignStatus?.party2Signed && (
-              <div className="mt-1 text-[10px] text-emerald-600 font-mono flex items-center justify-center gap-1">
+              <div className="mt-1 text-[10px] text-emerald-700 font-mono flex items-center justify-center gap-1">
                 <Shield className="w-3 h-3" /> Digitally Signed
               </div>
             )}
           </div>
         </div>
       ) : (
-        <div className="pt-6 pb-3 flex justify-end">
+        <div className="pt-6 pb-3 flex justify-end legal-keep-together">
           <div className="w-64 text-center border-t border-slate-800 pt-2">
-            <div className="font-bold text-slate-900">{party1.fullName}</div>
-            <div className="text-[11px] text-slate-500 uppercase">
-              {isAffidavitDoc ? 'DEPONENT' : 'EXECUTANT / DECLARANT'}
+            <div className="font-bold text-slate-950">{party1.fullName}</div>
+            <div className="text-[11px] text-slate-600 uppercase font-semibold tracking-wide">
+              {roleLabels.party1Full}
             </div>
             {order?.esignStatus?.party1Signed && (
-              <div className="mt-1 text-[10px] text-emerald-600 font-mono flex items-center justify-center gap-1">
+              <div className="mt-1 text-[10px] text-emerald-700 font-mono flex items-center justify-center gap-1">
                 <Shield className="w-3 h-3" /> Digitally Signed
               </div>
             )}
@@ -874,25 +1097,38 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       )
     });
 
-    // 9. Witnesses Section — RENDERED ONLY IF REAL WITNESS DETAILS ARRIVED IN THE PAYLOAD
+    // 10. Witnesses Bordered Table — RENDERED ONLY IF GENUINE WITNESS DETAILS WERE SUBMITTED
     if (witnesses.length > 0) {
       list.push({
         id: 'witnesses_signatures',
-        estHeight: 86,
+        estHeight: 44 + witnesses.length * 32,
         node: (
-          <div className="pt-2 space-y-2">
-            <div className="font-bold text-xs uppercase tracking-wider text-slate-700 mb-2">
+          <div className="pt-2 legal-keep-together">
+            <div className="font-bold text-xs uppercase tracking-wider text-slate-800 mb-1.5">
               Witnesses:
             </div>
-            <div className="grid grid-cols-2 gap-6 text-xs text-slate-700">
-              {witnesses.map((w, idx) => (
-                <div key={idx} className="border-b border-dotted border-slate-400 pb-2">
-                  <p className="font-bold">{idx + 1}. {w.name}</p>
-                  {w.address && <p className="text-[11px] text-slate-600">{w.address}</p>}
-                  {w.phone && <p className="text-[10px] text-slate-500">Phone: {w.phone}</p>}
-                </div>
-              ))}
-            </div>
+            <table className="w-full border-collapse border border-slate-400 text-[12px]">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-400 text-left">
+                  <th className="px-2.5 py-1 border-r border-slate-300 w-10">#</th>
+                  <th className="px-2.5 py-1 border-r border-slate-300">Witness Name</th>
+                  <th className="px-2.5 py-1 border-r border-slate-300">Address / Contact</th>
+                  <th className="px-2.5 py-1 w-32">Signature</th>
+                </tr>
+              </thead>
+              <tbody>
+                {witnesses.map((w, idx) => (
+                  <tr key={idx} className={idx < witnesses.length - 1 ? 'border-b border-slate-300' : ''}>
+                    <td className="px-2.5 py-1.5 border-r border-slate-300 font-bold">{idx + 1}.</td>
+                    <td className="px-2.5 py-1.5 border-r border-slate-300 font-semibold">{w.name}</td>
+                    <td className="px-2.5 py-1.5 border-r border-slate-300 text-slate-700">
+                      {[w.address, w.phone ? `Tel: ${w.phone}` : ''].filter(Boolean).join(' • ') || '—'}
+                    </td>
+                    <td className="px-2.5 py-1.5">&nbsp;</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )
       });
@@ -900,34 +1136,33 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
     return list;
   }, [
-    order, legalData, party1, party2, prop, affidavit, clauses, witnesses,
-    nestedCtx, formattedOccupants, stampPaperMode, stampDutyPaidBy,
+    order, legalData, party1, party2, prop, clauses, witnesses, particularsRows,
+    nestedCtx, formattedOccupants, stampPaperMode, stampDutyPaidBy, stampData?.uin,
     leaseCommencementDate, leaseEndDate, leaseTenure, maintenanceCharges,
-    purposeOfTenancy, documentCategory, safeFormName, safeStampDutyVal,
-    isAffidavitDoc, isUnilateralDoc
+    purposeOfTenancy, documentCategoryStr, rawDisplayTitle, safeStampDutyVal,
+    isAffidavitDoc, isNocDoc, isDeclarationDoc, isUnilateralDoc, isOverlayActive,
+    roleLabels, nocRecipientName
   ]);
 
-  // Blank region percentages when overlaying on uploaded e-Stamp sheet
-  const blankStartPercent = Math.max(10, Math.min(85, Number(stampData?.blankStartPercent) || 54));
-  const blankEndPercent = Math.max(blankStartPercent + 8, Math.min(98, Number(stampData?.blankEndPercent) || 94));
-  const isOverlayActive = Boolean(showEStampOverlay && hasUploadedStamp);
-  const page1TopPx = isOverlayActive ? Math.round((blankStartPercent / 100) * A4_HEIGHT_PX) : 50;
-  const page1BottomPx = isOverlayActive ? Math.round((blankEndPercent / 100) * A4_HEIGHT_PX) : A4_HEIGHT_PX - 56;
-  const page1CapacityPx = Math.max(150, page1BottomPx - page1TopPx - 6);
-
-  const computePageBuckets = (heights: number[], firstPageLimit: number): number[][] => {
+  // Dual-width height bucket pagination (Page 1 measured at page1ContentWidthPx, Page 2+ at A4_CONTENT_WIDTH_PX)
+  const computeDualWidthPageBuckets = (
+    page1Heights: number[],
+    contHeights: number[],
+    firstPageLimit: number
+  ): number[][] => {
     const computedPages: number[][] = [];
     let currentPage: number[] = [];
     let currentHeight = 0;
 
-    for (let i = 0; i < heights.length; i++) {
-      const limit = computedPages.length === 0 ? firstPageLimit : STANDARD_USABLE_HEIGHT_PX;
-      const h = heights[i];
+    for (let i = 0; i < page1Heights.length; i++) {
+      const isFirst = computedPages.length === 0;
+      const limit = isFirst ? firstPageLimit : STANDARD_USABLE_HEIGHT_PX;
+      const h = isFirst ? page1Heights[i] : contHeights[i];
 
       if (currentPage.length > 0 && currentHeight + h > limit) {
         computedPages.push(currentPage);
         currentPage = [i];
-        currentHeight = h;
+        currentHeight = contHeights[i];
       } else {
         currentPage.push(i);
         currentHeight += h;
@@ -936,29 +1171,42 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     if (currentPage.length > 0) {
       computedPages.push(currentPage);
     }
-    return computedPages.length > 0 ? computedPages : [heights.map((_, i) => i)];
+    return computedPages.length > 0 ? computedPages : [page1Heights.map((_, i) => i)];
   };
 
-  // Measure actual block heights off-screen (falling back cleanly if unmeasured/SSR) and paginate across A4 sheets
-  const measureRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const measurePage1Refs = useRef<Array<HTMLDivElement | null>>([]);
+  const measureContRefs = useRef<Array<HTMLDivElement | null>>([]);
   const [pages, setPages] = useState<number[][]>(() =>
-    computePageBuckets(blocks.map((b) => b.estHeight), page1CapacityPx)
+    computeDualWidthPageBuckets(
+      blocks.map((b) => b.estHeight),
+      blocks.map((b) => b.estHeight),
+      page1CapacityPx
+    )
   );
 
   useLayoutEffect(() => {
-    measureRefs.current.length = blocks.length;
-    const heights = blocks.map((b, i) => {
-      const el = measureRefs.current[i];
+    measurePage1Refs.current.length = blocks.length;
+    measureContRefs.current.length = blocks.length;
+
+    const heightsP1 = blocks.map((b, i) => {
+      const el = measurePage1Refs.current[i];
       if (!el) return b.estHeight;
       const rectH = el.getBoundingClientRect().height;
       const offsetH = el.offsetHeight;
       return rectH > 4 ? rectH : (offsetH > 4 ? offsetH : b.estHeight);
     });
 
-    setPages(computePageBuckets(heights, page1CapacityPx));
-  }, [blocks, page1CapacityPx]);
+    const heightsCont = blocks.map((b, i) => {
+      const el = measureContRefs.current[i];
+      if (!el) return b.estHeight;
+      const rectH = el.getBoundingClientRect().height;
+      const offsetH = el.offsetHeight;
+      return rectH > 4 ? rectH : (offsetH > 4 ? offsetH : b.estHeight);
+    });
 
-  // Defensive sanitized page indices
+    setPages(computeDualWidthPageBuckets(heightsP1, heightsCont, page1CapacityPx));
+  }, [blocks, page1CapacityPx, page1ContentWidthPx]);
+
   const safePages = useMemo(() => {
     const valid = pages
       .map((indices) => indices.filter((idx) => idx >= 0 && idx < blocks.length))
@@ -979,7 +1227,6 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
   const isStampPdf = uploadedStampImage.toLowerCase().includes('application/pdf') || uploadedStampImage.toLowerCase().endsWith('.pdf');
 
-  // If overlay mode was explicitly requested without an uploaded e-Stamp
   if (showEStampOverlay && !hasUploadedStamp) {
     return (
       <div className="bg-white rounded-2xl border border-dashed border-amber-300 p-10 text-center max-w-2xl mx-auto space-y-3">
@@ -1015,7 +1262,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                 )}
               </div>
               <div className="text-xs text-slate-500">
-                Ref: <span className="font-mono">{safeOrderId}</span> • Stamp Duty: ₹{safeStampDutyVal} • State: {safeStr(legalData.state, 'Delhi')}
+                Category: <span className="uppercase font-semibold">{docCategory}</span> • Stamp Duty: ₹{safeStampDutyVal} • State: {safeStr(legalData.state, 'Delhi')}
               </div>
             </div>
           </div>
@@ -1042,7 +1289,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
             <button
               onClick={handleCopyText}
               className="p-2 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 border border-gray-200 transition-colors cursor-pointer"
-              title="Copy Raw Text"
+              title="Copy Legal Text"
             >
               <Download className="w-4 h-4" />
             </button>
@@ -1066,10 +1313,13 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
             Total A4 Pages: <strong className="text-blue-700">{safePages.length}</strong>{' '}
             ({safePages.length === 1 ? '1 Sheet' : `${safePages.length} Sheets`})
           </span>
+          <span className="text-[11px] font-bold uppercase text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded">
+            {docCategory} Format
+          </span>
         </div>
         {isOverlayActive ? (
           <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded">
-            Page 1 Overlay Zone: {blankStartPercent}% – {blankEndPercent}% • {safePages.length > 1 ? `Pages 2–${safePages.length}: Continuation A4` : 'Fits on Page 1'}
+            e-Stamp Paper Overlaid • {safePages.length > 1 ? `Pages 2–${safePages.length}: Continuation A4` : 'Fits on Page 1'}
           </span>
         ) : (
           <span className="text-[11px] font-semibold text-slate-500">
@@ -1078,10 +1328,34 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         )}
       </div>
 
-      {/* Hidden Measurement Container (Exact A4 inner width) */}
+      {/* Hidden Measurement Containers (Page 1 width vs Continuation Page width) */}
       <div
         aria-hidden="true"
-        className="font-legal text-slate-900 leading-relaxed text-[13.5px]"
+        className="font-legal text-slate-900 leading-[1.55] text-[14.5px]"
+        style={{
+          position: 'fixed',
+          left: '-99999px',
+          top: 0,
+          width: `${page1ContentWidthPx}px`,
+          visibility: 'hidden',
+          pointerEvents: 'none'
+        }}
+      >
+        {blocks.map((block, idx) => (
+          <div
+            key={`m1-${block.id}`}
+            ref={(el) => {
+              measurePage1Refs.current[idx] = el;
+            }}
+          >
+            {block.node}
+          </div>
+        ))}
+      </div>
+
+      <div
+        aria-hidden="true"
+        className="font-legal text-slate-900 leading-[1.55] text-[14.5px]"
         style={{
           position: 'fixed',
           left: '-99999px',
@@ -1093,9 +1367,9 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       >
         {blocks.map((block, idx) => (
           <div
-            key={block.id}
+            key={`mc-${block.id}`}
             ref={(el) => {
-              measureRefs.current[idx] = el;
+              measureContRefs.current[idx] = el;
             }}
           >
             {block.node}
@@ -1125,7 +1399,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                   transform: scale < 1 ? `scale(${scale})` : undefined,
                   transformOrigin: 'top left'
                 }}
-                className="a4-sheet-page relative bg-white border border-gray-300 shadow-lg overflow-hidden font-legal text-slate-900 leading-relaxed text-[13.5px]"
+                className="a4-sheet-page relative bg-white border border-gray-300 shadow-lg overflow-hidden font-legal text-slate-950 leading-[1.55] text-[14.5px]"
               >
                 {/* Page 1 e-Stamp Background Layer (strictly at z-0 below overlay text) */}
                 {isOverlaidPage1 && (
@@ -1165,7 +1439,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                       />
                     ) : (
                       <div
-                        className="absolute top-0 left-0 right-0 z-0 flex flex-col justify-center items-center p-6 border-b border-dashed border-emerald-300 bg-emerald-50/40"
+                        className="absolute top-0 left-0 right-0 z-0 flex flex-col justify-center items-center p-6 border-b border-emerald-200 bg-emerald-50/40"
                         style={{ height: `${Math.max(80, page1TopPx - 8)}px` }}
                       >
                         <div className="text-xs font-sans font-bold uppercase tracking-wider text-emerald-800">
@@ -1176,45 +1450,27 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                         </div>
                       </div>
                     )}
-
-                    {/* Subtle Start & End divider guides (screen only, hidden in print) */}
-                    <div
-                      className="no-print absolute left-[52px] right-[52px] z-30 border-t border-dashed border-blue-500/70 flex justify-end pointer-events-none"
-                      style={{ top: `${Math.max(4, page1TopPx - 4)}px` }}
-                    >
-                      <span className="text-[9px] font-sans font-bold text-blue-600 bg-white/95 px-1.5 -mt-2.5 rounded">
-                        Top Start ({blankStartPercent}%)
-                      </span>
-                    </div>
-                    <div
-                      className="no-print absolute left-[52px] right-[52px] z-30 border-t border-dashed border-emerald-500/70 flex justify-end pointer-events-none"
-                      style={{ top: `${page1BottomPx}px` }}
-                    >
-                      <span className="text-[9px] font-sans font-bold text-emerald-700 bg-white/95 px-1.5 -mt-2.5 rounded">
-                        Bottom Limit ({blankEndPercent}%)
-                      </span>
-                    </div>
                   </>
                 )}
 
                 {/* Continuation Header on Page 2+ */}
                 {!isFirstPage && (
-                  <div className="absolute top-4 left-[52px] right-[52px] z-20 flex items-center justify-between text-[10px] font-sans text-slate-400 border-b border-slate-200 pb-1">
+                  <div className="absolute top-4 left-[52px] right-[52px] z-20 flex items-center justify-between text-[10px] font-sans text-slate-500 border-b border-slate-200 pb-1">
                     <span>
                       {isOverlayActive && stampData?.uin
                         ? `Continuation Sheet to e-Stamp UIN: ${safeStr(stampData.uin)}`
                         : `${safeFormName} — Continuation Sheet`}
                     </span>
-                    <span className="font-mono">Order: {safeOrderId}</span>
+                    <span className="font-semibold uppercase tracking-wide">{docCategory}</span>
                   </div>
                 )}
 
-                {/* Agreement Content Layer (Bounded between Top & Bottom Lines on Page 1, always at z-20 above e-Stamp) */}
+                {/* Agreement Content Layer (Bounded inside 4-sided Print Box on Page 1, always at z-20 above e-Stamp) */}
                 <div
                   className="absolute z-20"
                   style={{
-                    left: `${A4_SIDE_PADDING_PX}px`,
-                    right: `${A4_SIDE_PADDING_PX}px`,
+                    left: `${isOverlaidPage1 ? page1LeftPx : A4_SIDE_PADDING_PX}px`,
+                    right: `${isOverlaidPage1 ? page1RightPx : A4_SIDE_PADDING_PX}px`,
                     top: `${isOverlaidPage1 ? page1TopPx : 50}px`,
                     bottom: `${isOverlaidPage1 ? Math.max(32, A4_HEIGHT_PX - page1BottomPx) : 44}px`,
                     overflow: 'hidden'
@@ -1227,12 +1483,9 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                   })}
                 </div>
 
-                {/* Page Footer */}
+                {/* Page Footer (Clean legal footer — never prints internal order_cot_har IDs inside official document) */}
                 <div className="absolute bottom-3 left-[52px] right-[52px] z-30 flex items-center justify-between text-[10px] font-sans text-slate-500 border-t border-slate-200/80 pt-1">
-                  <span className="flex items-center gap-1">
-                    <FileText className="w-3 h-3 text-slate-400" />
-                    <span>{safeFormName} • Ref: {safeOrderId}</span>
-                  </span>
+                  <span>{safeFormName}</span>
                   <span className="font-bold text-slate-700">
                     Page {pageIdx + 1} of {safePages.length}
                   </span>

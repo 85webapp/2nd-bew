@@ -43,8 +43,10 @@ export interface EStampData {
   pdfUrl?: string;                 // Generated Legal PDF download URL
   provider?: string;               // Cloudinary or Local Document Store
   eStampPaperUrl?: string;         // Uploaded e-Stamp scanned paper
-  blankStartPercent?: number;      // AI/manual % from top where agreement text begins on e-Stamp (e.g. 54)
-  blankEndPercent?: number;        // % from top where printable area ends (default 94)
+  blankStartPercent?: number;      // Top padding % from top edge where agreement text begins on e-Stamp (default 54)
+  blankEndPercent?: number;        // Bottom limit % from top edge where Page 1 printable area ends (default 94)
+  leftPaddingPercent?: number;     // Left padding % from left edge (default 7)
+  rightPaddingPercent?: number;    // Right padding % from right edge (default 7)
   topOffsetPt?: number;            // Top blank space in PDF points (out of 842)
   aiDetectedNotice?: string;       // e.g. "Please write or type below this line"
   aiAnalyzed?: boolean;
@@ -133,8 +135,14 @@ export interface LegalOrderData {
 
   // AI Legal Format & Drafting Metadata (Gemini 4 Hydrogen)
   statutoryArticle?: string;
+  instrumentStyle?: string;
+  documentCategory?: 'agreement' | 'affidavit' | 'noc' | 'declaration';
+  preambleText?: string;
   recital?: string;
   operativeHeading?: string;
+  verificationClause?: string;
+  closingStatement?: string;
+  particularsTable?: Array<{ label: string; value: string }>;
   keyParticulars?: Array<{ label: string; value: string }>;
   omittedSections?: string[];
   formattingNotes?: string;

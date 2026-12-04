@@ -13,6 +13,12 @@
  */
 
 import { Order } from '../types';
+import {
+  cleanLegalProseText,
+  isBannedNoiseKey,
+  isBannedNoiseText,
+  isPlatformIndemnityText
+} from './legalDocumentHelpers';
 
 export interface ExtractedFieldItem {
   key: string;
@@ -226,7 +232,13 @@ const SKIP_SYSTEM_KEYS = new Set([
   'hmac', 'hmacsignature', 'signatureverified', 'encryptedpayload', 'payload', 'rawpayload',
   'order_data', 'orderdata', 'data', 'form', 'optionalfields', 'optional_fields', 'optionalkeys',
   'requiredfields', 'required_fields', 'mandatoryfields', 'requiredkeys', 'fieldschema',
-  'fieldsmetadata', 'schema', 'uischema', 'formschema',
+  'fieldsmetadata', 'schema', 'uischema', 'formschema', 'ui', 'uistate', 'validation',
+  'stepstatus', 'completedsteps', 'currentstep', 'pagenumber', 'sectiontitle',
+  'totalamountpayablepostdelivery', 'order', 'covenants', 'submitteddata', 'customdata',
+  'metadata', 'audit', 'tracking', 'instrumentstyle', 'preambletext', 'recital',
+  'operativeheading', 'verificationclause', 'closingstatement', 'includesecondparty',
+  'includepropertyschedule', 'includewitnesses', 'aiformatted', 'statutoryarticle',
+  'particularstable', 'rawtext', 'fulltext',
   'photourl', 'mediaurls', 'uploadedfiles', 'photo', 'applicantphoto', 'photos',
   'attachments', 'files', 'documents', 'signatureimage', 'source', 'status', 'category',
   'legalgroup', 'subcategory', 'formtype', 'documenttype', 'formname', 'documenttitle',
@@ -235,13 +247,15 @@ const SKIP_SYSTEM_KEYS = new Set([
   'availableoptions', 'available_options', 'optiondefinitions', 'optionscatalog', 'optionsmetadata',
   'checkboxes', 'declarations', 'consents', 'amenities', 'selectedcheckboxes', 'formcheckboxes',
   'selectedoptions', 'checkeditems', 'tickedboxes', 'termsandconditions', 'agreements',
+  'termsresponses', 'checkboxresponses', 'declarationresponses', 'acceptedterms', 'termsanddeclarations',
   'party1', 'party2', 'propertydetails', 'affidavitdetails', 'witnesses', 'clauses',
   'bankdetails', 'vehicledetails', 'documentchecklist', 'firstparty', 'secondparty',
-  'clientname', 'clientphone', 'clientemail', 'part1', 'part2',
+  'clientname', 'clientphone', 'clientemail', 'customername', 'customerphone', 'customeremail',
+  'servicecategory', 'statename', 'isrentagreement', 'part1', 'part2',
   'consentproof', 'consent_proof', 'consentdata', 'consentlog', 'consentmetadata',
   'consentcheckboxes', 'consentid', 'noticeversion', 'actionevent', 'clienttimestamp',
   'servertimestamputc', 'servertimestampist', 'draftreferenceid', 'useragent', 'ipaddress',
-  'recordhash', 'verifiedat', 'timestamp', 'proofdata', 'proof_data', 'proof',
+  'recordhash', 'verifiedat', 'timestamp', 'proofdata', 'proof_data', 'proof', 'ip', 'hash',
   'checkbox1', 'checkbox2', 'checkbox3', 'checkbox4', 'checkbox5', 'allaccepted',
   'proofofdocument', 'proof_of_document', 'proofsummary', 'proof_summary'
 ].map(normalizeKey));
@@ -250,8 +264,183 @@ const PROOF_LEAF_KEYS = new Set([
   'consentproof', 'consentid', 'noticeversion', 'actionevent', 'clienttimestamp',
   'servertimestamputc', 'servertimestampist', 'draftreferenceid', 'useragent', 'ipaddress',
   'recordhash', 'allaccepted', 'checkbox1', 'checkbox2', 'checkbox3', 'checkbox4', 'checkbox5',
-  'proofsummary', 'proofofdocument', 'legalindemnity', 'indemnityaccepted'
+  'proofsummary', 'proofofdocument', 'legalindemnity', 'indemnityaccepted', 'ip', 'hash'
 ].map(normalizeKey));
+
+const BUSINESS_ONLY_KEYS = new Set([
+  'businessname', 'tradename', 'companyname', 'firmname', 'entityconstitution',
+  'constitutiontype', 'businessconstitution', 'annualturnover', 'turnover',
+  'gstin', 'gstnumber', 'gst', 'tan', 'tannumber', 'cin', 'cinnumber',
+  'llpin', 'llpnumber', 'udyamnumber', 'udyam', 'msmenumber', 'msme', 'shopact',
+  'businesstype', 'companytype', 'firmtype', 'organizationtype', 'organisationtype',
+  'incorporationdate', 'dateofincorporation', 'directorname', 'directordetails',
+  'partnername', 'partnerdetails', 'shareholding',
+  'businessaddress', 'registeredofficeaddress', 'principalplaceofbusiness',
+  'taxyearorassessmentyear', 'assessmentyear', 'financialyear',
+  'companyregistrationnumber', 'registrationtype', 'tradeorbusinessname'
+].map(normalizeKey));
+
+const RENT_ONLY_KEYS = new Set([
+  'purposeoftenancy', 'tenancypurpose', 'rentpurpose', 'leasepurpose',
+  'occupantdetails', 'familymemberdetails', 'occupants', 'familymembers', 'cotenants',
+  'additionaloccupants', 'occupantfamilydetails',
+  'leasetenure', 'leaseduration', 'leasetenureduration', 'agreementdurationmonths', 'durationmonths',
+  'leasecommencementdate', 'commencementdate', 'leasestartdate', 'tenancystartdate',
+  'leaseenddate', 'leaseexpirydate', 'monthlyrent', 'monthlyrentorconsideration',
+  'rentamount', 'securitydeposit', 'depositamount', 'maintenancecharges', 'monthlymaintenance',
+  'societymaintenance', 'lockinperiodmonths', 'lockinperiod', 'noticeperioddays', 'noticeperiod',
+  'utilitychargesborneby', 'electricitywatercharges', 'utilitiespaidby',
+  'landlordentitytype', 'lesseeentitytype', 'tenantentitytype',
+  'propertyownershipprooftype', 'proofofpropertyownertype', 'proofofpropertyownership',
+  'ownershipprooftype', 'propertyprooftype', 'landlordprooftype',
+  'rentedpropertyaddress', 'premisestype'
+].map(normalizeKey));
+
+const AFFIRMATIVE_ONLY_REGEX = /^(yes|true|confirmed|ticked|checked|filled|agreed|accepted|acknowledged|selected|is\s*above\s*18|above\s*18)$/i;
+const NEGATIVE_ONLY_REGEX = /^(no|false|unchecked|not\s*ticked|not\s*filled|not\s*provided|not\s*applicable|none|n\/a|na)$/i;
+
+function cleanDisplayLabel(rawLabel: string): string {
+  return cleanLegalProseText(String(rawLabel || ''))
+    .replace(/^(?:checkbox|option|declaration|term|point|item)\s*#?\s*\d+\s*[:.\-–—]\s*/i, '')
+    .replace(/\s*\(\s*(?:Mandatory|Optional)\s*\)\s*/gi, '')
+    .trim();
+}
+
+function cleanCheckboxStatement(rawText: string, group?: string): string {
+  let s = cleanLegalProseText(String(rawText || ''))
+    .replace(/^(?:checkbox|option|declaration|term|point|item)\s*#?\s*\d+\s*[:.\-–—]\s*/i, '')
+    .replace(/^(?:checkboxes|declarations|consents|terms\s*(?:&|and)\s*conditions|terms\s*responses|form\s*data|legal\s*data|raw\s*payload|extra\s*fields|answers|fields|block\s*\d+[^:]*)\s*:\s*/i, '')
+    .trim();
+  if (group) {
+    const cleanGroup = cleanDisplayLabel(group);
+    if (cleanGroup && s.toLowerCase().startsWith(`${cleanGroup.toLowerCase()}:`)) {
+      s = s.slice(cleanGroup.length + 1).trim();
+    }
+  }
+  return s;
+}
+
+function tryParseJsonStructured(val: any): any {
+  if (typeof val !== 'string') return val;
+  const t = val.trim();
+  if ((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'))) {
+    try {
+      return JSON.parse(t);
+    } catch {
+      return val;
+    }
+  }
+  return val;
+}
+
+function parseTopicAnswerText(text: string): Array<{ topic: string; answer: string }> {
+  const entries: Array<{ topic: string; answer: string }> = [];
+  if (!text || !/topic\s*:/i.test(text)) return entries;
+
+  const chunks = text
+    .split(/(?=(?:^|[;\n|])\s*(?:\d+[\.\)]\s*)?topic\s*:)/i)
+    .map((c) => c.replace(/^[\s;|]+/, '').trim())
+    .filter(Boolean);
+
+  for (const chunk of chunks) {
+    const match = chunk.match(/^(?:\d+[\.\)]\s*)?topic\s*:\s*([\s\S]*?)(?:,\s*|\s*\|\s*|\s*;\s*|\n\s*)answer\s*:\s*([\s\S]*)$/i);
+    if (match) {
+      entries.push({
+        topic: match[1].trim().replace(/^["']|["']$/g, ''),
+        answer: match[2].trim().replace(/^["']|["']$/g, '')
+      });
+    } else {
+      const topicOnly = chunk.match(/^(?:\d+[\.\)]\s*)?topic\s*:\s*([\s\S]+)$/i);
+      if (topicOnly) {
+        entries.push({
+          topic: topicOnly[1].trim().replace(/^["']|["']$/g, ''),
+          answer: 'Yes'
+        });
+      }
+    }
+  }
+  return entries;
+}
+
+function unwrapTermsResponseArray(rawArr: any): {
+  fieldPairs: Array<{ key: string; label: string; value: string }>;
+  acceptedStatements: Array<{ key: string; label: string; checked: boolean }>;
+} {
+  const fieldPairs: Array<{ key: string; label: string; value: string }> = [];
+  const acceptedStatements: Array<{ key: string; label: string; checked: boolean }> = [];
+  const parsed = tryParseJsonStructured(rawArr);
+
+  let items: any[] = [];
+  if (typeof parsed === 'string') {
+    const parsedFromText = parseTopicAnswerText(parsed);
+    if (parsedFromText.length > 0) {
+      items = parsedFromText;
+    }
+  } else if (Array.isArray(parsed)) {
+    items = parsed.flatMap((entry: any) => {
+      if (typeof entry === 'string' && /topic\s*:/i.test(entry)) {
+        const parsedFromText = parseTopicAnswerText(entry);
+        return parsedFromText.length > 0 ? parsedFromText : [entry];
+      }
+      return [entry];
+    });
+  } else if (parsed && typeof parsed === 'object') {
+    items = [parsed];
+  }
+
+  items.forEach((item: any, idx: number) => {
+    if (typeof item === 'string') {
+      const cleanLine = cleanCheckboxStatement(item);
+      if (!cleanLine || isPlatformIndemnityText(cleanLine) || isBannedNoiseKey(cleanLine)) return;
+      acceptedStatements.push({ key: `term_${idx}_${normalizeKey(cleanLine)}`, label: cleanLine, checked: true });
+      return;
+    }
+    if (!item || typeof item !== 'object') return;
+    const rawTopic = safeLabelStr(item.topic || item.title || item.label || item.question || item.name || item.key, '');
+    const rawAns = item.answer ?? item.value ?? item.response ?? item.selectedValue ?? item.content;
+    const checkedBool = typeof item.checked === 'boolean'
+      ? item.checked
+      : typeof item.ticked === 'boolean'
+        ? item.ticked
+        : typeof item.agreed === 'boolean'
+          ? item.agreed
+          : undefined;
+
+    const cleanTopic = cleanCheckboxStatement(rawTopic);
+    if (!cleanTopic || isPlatformIndemnityText(cleanTopic) || isBannedNoiseKey(cleanTopic)) return;
+
+    const ansStr = typeof rawAns === 'boolean'
+      ? (rawAns ? 'Yes' : 'No')
+      : cleanLegalProseText(safeLabelStr(rawAns, ''));
+
+    if (isPlatformIndemnityText(ansStr)) return;
+
+    if (checkedBool !== undefined && (!ansStr || AFFIRMATIVE_ONLY_REGEX.test(ansStr) || NEGATIVE_ONLY_REGEX.test(ansStr))) {
+      if (checkedBool) {
+        acceptedStatements.push({ key: `term_${idx}_${normalizeKey(cleanTopic)}`, label: cleanTopic, checked: true });
+      }
+      return;
+    }
+
+    if (!ansStr || AFFIRMATIVE_ONLY_REGEX.test(ansStr)) {
+      acceptedStatements.push({ key: `term_${idx}_${normalizeKey(cleanTopic)}`, label: cleanTopic, checked: true });
+      return;
+    }
+
+    if (NEGATIVE_ONLY_REGEX.test(ansStr)) {
+      return;
+    }
+
+    // Genuine user-entered value (e.g., Newspaper Choice -> Times of India)
+    fieldPairs.push({
+      key: normalizeKey(cleanTopic) || `term_field_${idx}`,
+      label: cleanTopic,
+      value: ansStr
+    });
+  });
+
+  return { fieldPairs, acceptedStatements };
+}
 
 interface UnwrappedContainers {
   scopes: Record<string, any>[];
@@ -314,22 +503,51 @@ function unwrapWebsiteAContainers(order: Order): UnwrappedContainers {
           !Array.isArray(item.rows) &&
           !Array.isArray(item.items)
         ) {
-          const val = item.value ?? item.answer ?? item.selectedValue ?? item.content ?? item.text;
-          const kStr = String(rawKey).trim();
-          const labelStr = String(item.label || item.title || humanizeFieldName(kStr)).trim();
+          const val = tryParseJsonStructured(item.value ?? item.answer ?? item.selectedValue ?? item.content ?? item.text);
+          const rawKeyStr = String(rawKey).trim();
+          const cleanedKeyStr = cleanDisplayLabel(rawKeyStr) || rawKeyStr;
+          const kStr = cleanedKeyStr;
           const nk = normalizeKey(kStr);
-          if (!PROOF_LEAF_KEYS.has(nk) && !isProofOrMetaContainerName(kStr) && !isRawBase64Blob(val)) {
-            if (typeof val !== 'boolean') {
-              if (bucket[kStr] === undefined || isValueEmpty(bucket[kStr])) {
-                bucket[kStr] = val;
+          if (['termsresponses', 'checkboxresponses', 'declarationresponses', 'acceptedterms', 'termsanddeclarations'].includes(nk)) {
+            bucket[kStr] = val;
+            const { fieldPairs } = unwrapTermsResponseArray(val);
+            for (const pair of fieldPairs) {
+              if (bucket[pair.key] === undefined || isValueEmpty(bucket[pair.key])) {
+                bucket[pair.key] = pair.value;
               }
               result.labeledEntries.push({
-                key: kStr,
-                label: labelStr,
-                value: val,
-                group: groupLabel,
-                isOptional: typeof item.optional === 'boolean' ? item.optional : (item.required === false ? true : undefined)
+                key: pair.key,
+                label: pair.label,
+                value: pair.value,
+                group: groupLabel
               });
+            }
+            continue;
+          }
+
+          const labelStr = cleanDisplayLabel(String(item.label || item.title || humanizeFieldName(kStr)).trim()) || humanizeFieldName(kStr);
+          if (
+            !PROOF_LEAF_KEYS.has(nk) &&
+            !isProofOrMetaContainerName(kStr) &&
+            !isBannedNoiseKey(kStr) &&
+            !isPlatformIndemnityText(labelStr) &&
+            !isRawBase64Blob(val)
+          ) {
+            if (typeof val !== 'boolean') {
+              if (val && typeof val === 'object' && !Array.isArray(val) && !('value' in val)) {
+                extractLeafFields(val, bucket, `${groupLabel} — ${labelStr}`, depth + 1);
+              } else {
+                if (bucket[kStr] === undefined || isValueEmpty(bucket[kStr])) {
+                  bucket[kStr] = val;
+                }
+                result.labeledEntries.push({
+                  key: kStr,
+                  label: labelStr,
+                  value: val,
+                  group: groupLabel,
+                  isOptional: typeof item.optional === 'boolean' ? item.optional : (item.required === false ? true : undefined)
+                });
+              }
             }
           }
           continue;
@@ -343,12 +561,31 @@ function unwrapWebsiteAContainers(order: Order): UnwrappedContainers {
 
     if (typeof node !== 'object') return;
 
-    for (const [k, v] of Object.entries(node)) {
+    for (const [k, rawV] of Object.entries(node)) {
       const nk = normalizeKey(k);
-      if (isProofOrMetaContainerName(k) || PROOF_LEAF_KEYS.has(nk)) continue;
+      const v = tryParseJsonStructured(rawV);
+      if (['termsresponses', 'checkboxresponses', 'declarationresponses', 'acceptedterms', 'termsanddeclarations'].includes(nk)) {
+        bucket[k] = v;
+        const { fieldPairs } = unwrapTermsResponseArray(v);
+        for (const pair of fieldPairs) {
+          if (bucket[pair.key] === undefined || isValueEmpty(bucket[pair.key])) {
+            bucket[pair.key] = pair.value;
+          }
+          result.labeledEntries.push({
+            key: pair.key,
+            label: pair.label,
+            value: pair.value,
+            group: groupLabel
+          });
+        }
+        continue;
+      }
+
+      if (['title', 'heading', 'sectionname', 'blockkey', 'subtitle', 'stepname', 'sectionid', 'blockid'].includes(nk)) continue;
+      if (isProofOrMetaContainerName(k) || PROOF_LEAF_KEYS.has(nk) || isBannedNoiseKey(k)) continue;
       if (isRawBase64Blob(v)) continue;
 
-      if (['fields', 'data', 'values', 'inputs', 'rows', 'details', 'answers', 'items', 'entries', 'formdata'].includes(nk)) {
+      if (['fields', 'data', 'values', 'inputs', 'rows', 'details', 'answers', 'items', 'entries', 'formdata', 'extrafields', 'customfields', 'submittedinputs'].includes(nk)) {
         extractLeafFields(v, bucket, groupLabel, depth + 1);
         continue;
       }
@@ -382,7 +619,7 @@ function unwrapWebsiteAContainers(order: Order): UnwrappedContainers {
           }
           result.labeledEntries.push({
             key: k,
-            label: String((v as any).label || (v as any).title || humanizeFieldName(k)),
+            label: cleanDisplayLabel(String((v as any).label || (v as any).title || humanizeFieldName(k))) || humanizeFieldName(k),
             value: innerVal,
             group: groupLabel,
             isOptional: typeof (v as any).optional === 'boolean' ? (v as any).optional : undefined
@@ -405,7 +642,7 @@ function unwrapWebsiteAContainers(order: Order): UnwrappedContainers {
       }
       result.labeledEntries.push({
         key: k,
-        label: humanizeFieldName(k),
+        label: cleanDisplayLabel(humanizeFieldName(k)) || humanizeFieldName(k),
         value: v,
         group: groupLabel
       });
@@ -420,11 +657,40 @@ function unwrapWebsiteAContainers(order: Order): UnwrappedContainers {
 
     if (Object.keys(flatBucket).length === 0) return;
 
-    if (nk.includes('block1') || nk.includes('documentandstamp') || nk.includes('stampsetup') || nk.includes('documentsetup')) {
+    if (
+      nk.includes('block1') ||
+      nk.includes('documentandstamp') ||
+      nk.includes('documentstampsetup') ||
+      nk.includes('stampsetup') ||
+      nk.includes('documentsetup') ||
+      nk.includes('jurisdiction')
+    ) {
       result.block1DocStampScopes.push(flatBucket);
-    } else if (nk.includes('block2') || nk.includes('firstparty') || nk.includes('party1') || nk.includes('deponent') || nk.includes('applicant')) {
+    } else if (
+      nk.includes('block2') ||
+      nk.includes('firstparty') ||
+      nk.includes('party1') ||
+      nk.includes('deponent') ||
+      nk.includes('applicant') ||
+      nk.includes('declarant') ||
+      nk.includes('issuer') ||
+      nk.includes('landlord') ||
+      nk.includes('lessor') ||
+      nk.includes('seller') ||
+      nk.includes('disclosing')
+    ) {
       result.block2FirstPartyScopes.push(flatBucket);
-    } else if (nk.includes('block3') || nk.includes('secondparty') || nk.includes('party2') || nk.includes('tenant') || nk.includes('lessee')) {
+    } else if (
+      nk.includes('block3') ||
+      nk.includes('secondparty') ||
+      nk.includes('party2') ||
+      nk.includes('tenant') ||
+      nk.includes('lessee') ||
+      nk.includes('buyer') ||
+      nk.includes('purchaser') ||
+      nk.includes('receiving') ||
+      nk.includes('counterparty')
+    ) {
       result.block3SecondPartyScopes.push(flatBucket);
     } else if (
       nk.includes('block4') ||
@@ -434,7 +700,10 @@ function unwrapWebsiteAContainers(order: Order): UnwrappedContainers {
       nk.includes('namechange') ||
       nk.includes('affidavit') ||
       nk.includes('noc') ||
-      nk.includes('property')
+      nk.includes('property') ||
+      nk.includes('particulars') ||
+      nk.includes('gadget') ||
+      nk.includes('vehicle')
     ) {
       result.block4TermsInputsScopes.push(flatBucket);
     } else if (nk.includes('block5') || nk.includes('witness') || nk.includes('verification') || nk.includes('meta')) {
@@ -470,19 +739,56 @@ function unwrapWebsiteAContainers(order: Order): UnwrappedContainers {
     return safeObj(secObj['Main Document'] || secObj.mainDocument || secObj.main_document);
   })();
 
-  // Unwrap Blocks / Sections / Steps / structuredBlocks from raw, mainDocSection, and legalData
+  const rootAny = order as Record<string, any>;
+  const rootSections = rootAny.documentSections;
+  const rootMainDoc = (() => {
+    if (Array.isArray(rootSections)) {
+      const found = rootSections.find((s: any) =>
+        String(s?.sectionName || s?.title || s?.name || s?.key || '').toLowerCase().includes('main')
+      );
+      return safeObj(found);
+    }
+    const secObj = safeObj(rootSections);
+    return safeObj(secObj['Main Document'] || secObj.mainDocument || secObj.main_document);
+  })();
+
+  // Unwrap Blocks / Sections / Steps / structuredBlocks from raw, order root, mainDocSection, legalData, and registrationData
   inspectBlocksContainer(raw.Blocks || raw.blocks);
   inspectBlocksContainer(raw.Sections || raw.sections);
   inspectBlocksContainer(raw.Steps || raw.steps);
   inspectBlocksContainer(raw.structuredBlocks || raw['Structured Blocks']);
+  inspectBlocksContainer(rootAny.Blocks || rootAny.blocks);
+  inspectBlocksContainer(rootAny.Sections || rootAny.sections);
+  inspectBlocksContainer(rootAny.Steps || rootAny.steps);
+  inspectBlocksContainer(rootAny.structuredBlocks || rootAny['Structured Blocks']);
   inspectBlocksContainer(mainDocSection.Blocks || mainDocSection.blocks);
   inspectBlocksContainer(mainDocSection.Sections || mainDocSection.sections);
   inspectBlocksContainer(mainDocSection.Steps || mainDocSection.steps);
   inspectBlocksContainer(mainDocSection.structuredBlocks);
-  inspectBlocksContainer(legalObj.structuredBlocks);
+  inspectBlocksContainer(rootMainDoc.Blocks || rootMainDoc.blocks);
+  inspectBlocksContainer(rootMainDoc.Sections || rootMainDoc.sections);
+  inspectBlocksContainer(rootMainDoc.Steps || rootMainDoc.steps);
+  inspectBlocksContainer(legalObj.Blocks || legalObj.blocks);
+  inspectBlocksContainer(legalObj.Sections || legalObj.sections);
+  inspectBlocksContainer(legalObj.Steps || legalObj.steps);
+  inspectBlocksContainer(legalObj.structuredBlocks || legalObj['Structured Blocks']);
+  inspectBlocksContainer(regObj.Blocks || regObj.blocks);
+  inspectBlocksContainer(regObj.Sections || regObj.sections);
+  inspectBlocksContainer(regObj.Steps || regObj.steps);
+  inspectBlocksContainer(regObj.structuredBlocks);
 
-  // Also unwrap named top-level block keys if placed directly at root
+  // Also unwrap named top-level block keys if placed directly at root, raw, or legalData
   for (const [k, v] of Object.entries(raw)) {
+    if (/^block\d+_/i.test(k) && v && typeof v === 'object') {
+      classifyBlock(k, v);
+    }
+  }
+  for (const [k, v] of Object.entries(rootAny)) {
+    if (/^block\d+_/i.test(k) && v && typeof v === 'object') {
+      classifyBlock(k, v);
+    }
+  }
+  for (const [k, v] of Object.entries(legalObj)) {
     if (/^block\d+_/i.test(k) && v && typeof v === 'object') {
       classifyBlock(k, v);
     }
@@ -617,14 +923,18 @@ function extractAllCheckboxes(order: Order, scopes: Record<string, any>[]): Extr
 
   const addCheckbox = (rawKey: any, rawLabel: any, checked: boolean, isOptional = false, group?: string) => {
     const keyStr = safeLabelStr(rawKey, 'option');
-    const labelStr = safeLabelStr(rawLabel, keyStr).trim();
-    if (!labelStr) return;
+    const cleanedLabel = cleanCheckboxStatement(safeLabelStr(rawLabel, keyStr), group);
+    if (!cleanedLabel || isBannedNoiseText(cleanedLabel) || isPlatformIndemnityText(cleanedLabel)) return;
+    if (/^(?:checkbox|option|declaration|term|point|item)\s*#?\s*\d*$/i.test(cleanedLabel)) return;
+    if (/^(?:agreed|accepted|confirmed|yes|no|true|false|ticked|checked|unchecked)$/i.test(cleanedLabel)) return;
+
     const nkKey = normalizeKey(keyStr);
-    const nkLabel = normalizeKey(labelStr.replace(/^[^:]+:\s*/, ''));
-    if (isProofOrMetaContainerName(keyStr) || isProofOrMetaContainerName(group || '')) {
+    const nkLabel = normalizeKey(cleanedLabel);
+    if (isProofOrMetaContainerName(keyStr) || isProofOrMetaContainerName(group || '') || isBannedNoiseKey(keyStr)) {
       return;
     }
-    const isGenericConsentBox = /^checkbox\d+$/i.test(nkKey) && /^checkbox\s*\d+$/i.test(labelStr.trim());
+    if (group && isPlatformIndemnityText(group)) return;
+    const isGenericConsentBox = /^checkbox\d+$/i.test(nkKey) && /^checkbox\s*\d+$/i.test(cleanedLabel);
     if ((PROOF_LEAF_KEYS.has(nkKey) && (!group || isProofOrMetaContainerName(group) || isGenericConsentBox)) || isGenericConsentBox) {
       return;
     }
@@ -633,10 +943,10 @@ function extractAllCheckboxes(order: Order, scopes: Record<string, any>[]): Extr
     if (!map.has(dedupeKey)) {
       map.set(dedupeKey, {
         key: keyStr || dedupeKey,
-        label: labelStr,
+        label: cleanedLabel,
         checked: Boolean(checked),
         isOptional,
-        group
+        group: group ? cleanDisplayLabel(group) : undefined
       });
     }
   };
@@ -647,8 +957,21 @@ function extractAllCheckboxes(order: Order, scopes: Record<string, any>[]): Extr
     'termsAndConditions', 'agreements', 'selectedOptions'
   ];
 
-  // 1. Explicit checkbox containers across all scopes
+  const termsResponseKeys = [
+    'termsResponses', 'checkboxResponses', 'declarationResponses', 'acceptedTerms', 'termsAndDeclarations'
+  ];
+
+  // 1. Explicit checkbox containers & termsResponses across all scopes
   for (const scope of scopes) {
+    for (const tKey of termsResponseKeys) {
+      if (scope[tKey]) {
+        const { acceptedStatements } = unwrapTermsResponseArray(scope[tKey]);
+        for (const stmt of acceptedStatements) {
+          addCheckbox(stmt.key, stmt.label, stmt.checked, false, 'Accepted Declarations & Terms');
+        }
+      }
+    }
+
     for (const containerKey of checkboxContainerKeys) {
       const container = scope[containerKey];
       if (!container) continue;
@@ -658,10 +981,10 @@ function extractAllCheckboxes(order: Order, scopes: Record<string, any>[]): Extr
           if (typeof item === 'string') {
             addCheckbox(`${containerKey}_${idx}_${item}`, item.includes(' ') ? item : humanizeFieldName(item), true, false, humanizeFieldName(containerKey));
           } else if (item && typeof item === 'object') {
-            const label = item.text || item.description || item.label || item.title || item.name || item.key || `Declaration #${idx + 1}`;
+            const label = item.text || item.description || item.label || item.title || item.topic || item.name || item.key || '';
             const checked = Boolean(item.checked ?? item.value ?? item.selected ?? item.ticked ?? item.isChecked ?? true);
             const optional = Boolean(item.optional ?? (item.required === false));
-            addCheckbox(item.key || item.name || label, String(label), checked, optional, humanizeFieldName(containerKey));
+            if (label) addCheckbox(item.key || item.name || label, String(label), checked, optional, humanizeFieldName(containerKey));
           }
         });
       } else if (typeof container === 'object') {
@@ -671,7 +994,7 @@ function extractAllCheckboxes(order: Order, scopes: Record<string, any>[]): Extr
           } else if (v && typeof v === 'object' && ('checked' in v || 'value' in v || 'selected' in v || 'ticked' in v)) {
             const obj = v as any;
             const checked = Boolean(obj.checked ?? obj.value ?? obj.selected ?? obj.ticked);
-            const label = obj.text || obj.description || obj.label || obj.title || humanizeFieldName(k);
+            const label = obj.text || obj.description || obj.label || obj.title || obj.topic || humanizeFieldName(k);
             addCheckbox(k, String(label), checked, Boolean(obj.optional ?? (obj.required === false)), humanizeFieldName(containerKey));
           } else if (typeof v === 'string' && ['true', 'false', 'yes', 'no', 'checked', 'unchecked', 'on', 'off'].includes(v.toLowerCase())) {
             const checked = ['true', 'yes', 'checked', 'on'].includes(v.toLowerCase());
@@ -682,11 +1005,17 @@ function extractAllCheckboxes(order: Order, scopes: Record<string, any>[]): Extr
     }
   }
 
-  // 2. Scan boolean fields inside valid form containers (explicitly skipping Proof & Available Options)
+  // 2. Scan boolean fields inside valid form containers (explicitly skipping Proof, Available Options, and raw metadata/UI flags)
   const ignoredBooleanKeys = new Set([
     'hmacverified', 'isdecrypted', 'signatureverified', 'verified', 'party1signed', 'party2signed',
     'aiformatted', 'includesecondparty', 'includepropertyschedule', 'includewitnesses',
-    'checkbox1', 'checkbox2', 'checkbox3', 'checkbox4', 'checkbox5', 'allaccepted'
+    'checkbox1', 'checkbox2', 'checkbox3', 'checkbox4', 'checkbox5', 'allaccepted',
+    'isabove18', 'above18', 'filled', 'confirmed', 'answer', 'ticked', 'checked', 'selected',
+    'optional', 'required', 'mandatory', 'signedbypoa',
+    'haswitness', 'haswitnesses', 'hasparty2', 'includeparty2', 'isvalid', 'valid',
+    'iscomplete', 'completed', 'submitted', 'encrypted', 'decrypted', 'agreed', 'accepted',
+    'consentgiven', 'termsaccepted', 'privacyaccepted', 'disclaimeraccepted', 'indemnityaccepted',
+    'isindividual', 'showpreview', 'draft', 'isdraft', 'checkbox', 'agree'
   ]);
 
   const walkForBooleans = (obj: any, groupName?: string, depth = 0) => {
@@ -697,9 +1026,14 @@ function extractAllCheckboxes(order: Order, scopes: Record<string, any>[]): Extr
         const itemName = String(item.title || item.name || item.key || '');
         if (isProofOrMetaContainerName(itemName)) return;
         if ('checked' in item || 'isChecked' in item || 'ticked' in item || 'selected' in item) {
-          const label = item.text || item.description || item.label || item.title || item.name || `Option #${idx + 1}`;
+          const label = item.text || item.description || item.label || item.title || item.topic || item.name || '';
           const checked = Boolean(item.checked ?? item.isChecked ?? item.ticked ?? item.selected ?? item.value);
-          addCheckbox(item.key || item.name || label, String(label), checked, Boolean(item.optional), groupName);
+          if (label) addCheckbox(item.key || item.name || label, String(label), checked, Boolean(item.optional), groupName);
+        } else if ('topic' in item && 'answer' in item) {
+          const { acceptedStatements } = unwrapTermsResponseArray([item]);
+          for (const stmt of acceptedStatements) {
+            addCheckbox(stmt.key, stmt.label, stmt.checked, false, 'Accepted Declarations & Terms');
+          }
         } else {
           walkForBooleans(item, itemName || groupName, depth + 1);
         }
@@ -709,19 +1043,26 @@ function extractAllCheckboxes(order: Order, scopes: Record<string, any>[]): Extr
 
     for (const [k, v] of Object.entries(obj)) {
       const nk = normalizeKey(k);
-      if (ignoredBooleanKeys.has(nk) || PROOF_LEAF_KEYS.has(nk) || isProofOrMetaContainerName(k)) continue;
+      if (termsResponseKeys.map(normalizeKey).includes(nk)) {
+        const { acceptedStatements } = unwrapTermsResponseArray(v);
+        for (const stmt of acceptedStatements) {
+          addCheckbox(stmt.key, stmt.label, stmt.checked, false, 'Accepted Declarations & Terms');
+        }
+        continue;
+      }
+      if (ignoredBooleanKeys.has(nk) || PROOF_LEAF_KEYS.has(nk) || isProofOrMetaContainerName(k) || isBannedNoiseKey(k)) continue;
       if (checkboxContainerKeys.map(normalizeKey).includes(nk)) continue;
 
       if (typeof v === 'boolean') {
-        const cleanLabel = groupName ? `${groupName}: ${humanizeFieldName(k)}` : humanizeFieldName(k);
-        addCheckbox(`${groupName || 'root'}_${k}`, cleanLabel, v, false, groupName);
+        if (!v && !['amenities', 'fixtures'].includes(normalizeKey(groupName || ''))) continue;
+        addCheckbox(`${groupName || 'root'}_${k}`, humanizeFieldName(k), v, false, groupName);
       } else if (v && typeof v === 'object' && !Array.isArray(v)) {
         const subObj = v as Record<string, any>;
         if ('checked' in subObj || 'isChecked' in subObj || 'ticked' in subObj) {
-          const label = subObj.text || subObj.description || subObj.label || subObj.title || humanizeFieldName(k);
+          const label = subObj.text || subObj.description || subObj.label || subObj.title || subObj.topic || humanizeFieldName(k);
           const checked = Boolean(subObj.checked ?? subObj.isChecked ?? subObj.ticked ?? subObj.value);
           addCheckbox(k, String(label), checked, Boolean(subObj.optional), groupName);
-        } else if (!['stampdata', 'esignstatus', 'uploadedfiles', 'documentsections'].includes(nk)) {
+        } else if (!['stampdata', 'esignstatus', 'uploadedfiles', 'documentsections', 'availableoptions'].includes(nk)) {
           const nextGroup = ['party1', 'party2', 'propertydetails', 'affidavitdetails', 'extrafields', 'legaldata', 'registrationdata', 'formdata', 'fields', 'answers'].includes(nk)
             ? humanizeFieldName(k)
             : groupName;
@@ -789,12 +1130,13 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
   const p2Scopes = [p2Raw, ...block3SecondPartyScopes, ...scopes];
 
   const p1NameRaw = pickFrom(p1Scopes, ['fullName', 'name', 'deponentName', 'applicantName', 'firstPartyName', 'firstParty', 'landlordName', 'lessorName', 'clientName', 'customerName'], '');
+  const orderFallbackName = order?.clientName || (order as any)?.customerName || '';
   const p1CleanName = p1NameRaw && !/^(client|customer|first party)$/i.test(p1NameRaw)
     ? p1NameRaw
-    : (order?.clientName && !/^(client|customer)$/i.test(order.clientName) ? order.clientName : '');
+    : (orderFallbackName && !/^(client|customer)$/i.test(orderFallbackName) ? orderFallbackName : '');
 
-  const p1Phone = pickFrom(p1Scopes, ['phone', 'mobile', 'mobileNumber', 'contactNumber', 'registeredPhone', 'whatsapp', 'landlordPhone', 'landlordMobile', 'clientPhone'], '');
-  const p1Email = pickFrom(p1Scopes, ['email', 'emailAddress', 'landlordEmail', 'lessorEmail', 'clientEmail'], '');
+  const p1Phone = pickFrom(p1Scopes, ['phone', 'mobile', 'mobileNumber', 'contactNumber', 'registeredPhone', 'whatsapp', 'landlordPhone', 'landlordMobile', 'clientPhone', 'customerPhone'], '');
+  const p1Email = pickFrom(p1Scopes, ['email', 'emailAddress', 'landlordEmail', 'lessorEmail', 'clientEmail', 'customerEmail'], '');
   const p1Age = pickFrom(p1Scopes, ['age', 'landlordAge', 'lessorAge', 'party1Age', 'deponentAge'], '');
   const p1Dob = pickFrom(p1Scopes, ['dob', 'dateOfBirth', 'birthDate', 'deponentDob'], '');
   const p1AgeOrDob = pickFrom(p1Scopes, ['ageDob', 'ageOrDob', 'ageAndDob'], '') ||
@@ -802,7 +1144,7 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
 
   const party1: ResolvedPartyDetails = {
     entityType: pickFrom(p1Scopes, ['entityType', 'firstPartyEntityType', 'party1EntityType', 'landlordEntityType', 'lessorEntityType', 'deponentEntityType', 'applicantEntityType', 'constitutionType', 'partyType'], ''),
-    fullName: p1CleanName || order?.clientName || 'Client',
+    fullName: p1CleanName || orderFallbackName || 'Client',
     relationshipType: pickFrom(p1Scopes, ['relationshipType', 'party1RelationshipType', 'relationType'], 'S/o'),
     relativeName: pickFrom(p1Scopes, ['fatherHusbandName', 'fatherOrHusbandName', 'fatherHusbandSpouseName', 'relativeName', 'fatherName', 'husbandName', 'spouseName', 'landlordFatherName', 'lessorFatherName', 'party1FatherName', 'deponentFatherName'], ''),
     age: p1Age,
@@ -810,8 +1152,8 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
     ageOrDob: p1AgeOrDob,
     pan: pickFrom(p1Scopes, ['pan', 'panNumber', 'panCard', 'incomeTaxPan', 'landlordPan', 'lessorPan', 'party1Pan'], regObj.panNumber || ''),
     aadhaar: pickFrom(p1Scopes, ['aadhaar', 'aadhaarNumber', 'aadhaarCard', 'aadhar', 'aadharNumber', 'aadhaarLast4', 'landlordAadhaar', 'lessorAadhaar'], regObj.aadhaarNumber || ''),
-    phone: p1Phone || (order?.clientPhone && !/^(not provided|n\/a)$/i.test(order.clientPhone) ? order.clientPhone : '') || regObj.contactNumber || '',
-    email: p1Email || order?.clientEmail || regObj.email || '',
+    phone: p1Phone || (order?.clientPhone && !/^(not provided|n\/a)$/i.test(order.clientPhone) ? order.clientPhone : '') || (order as any)?.customerPhone || regObj.contactNumber || '',
+    email: p1Email || order?.clientEmail || (order as any)?.customerEmail || regObj.email || '',
     address: pickFrom(p1Scopes, ['address', 'fullAddress', 'residentialAddress', 'permanentAddress', 'currentAddress', 'registeredAddress', 'landlordAddress', 'lessorAddress', 'party1Address'], regObj.businessAddress || ''),
     pincode: pickFrom(p1Scopes, ['pincode', 'pinCode', 'postalCode', 'zip', 'landlordPincode'], ''),
     signedByPoa: Boolean(p1Raw.signedByPoa ?? rawObj.signedByPoa),
@@ -925,8 +1267,9 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
   const executionDate = pickFrom(docSetupScopes, ['executionDate', 'agreementDate', 'dateOfExecution'], '') || verificationDate;
   const executionPlace = pickFrom(docSetupScopes, ['executionPlace', 'placeOfExecution', 'city'], '') || verificationPlace;
 
-  const resolvedState = pickFrom(docSetupScopes, ['state', 'stateUt', 'stateOrUt', 'unionTerritory', 'jurisdictionState'], '') ||
+  const resolvedState = pickFrom(docSetupScopes, ['state', 'stateUt', 'stateOrUt', 'unionTerritory', 'jurisdictionState', 'stateName'], '') ||
     order?.state ||
+    (order as any)?.stateName ||
     legalObj.state ||
     'Delhi';
 
@@ -941,28 +1284,58 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
   const documentCategory = pickFrom(docSetupScopes, ['documentCategory', 'rentCategory', 'leaseCategory', 'agreementCategory', 'tenancyCategory', 'premisesCategory', 'categoryType', 'subCategory', 'premisesType'], '');
   const purpose = pickFrom([...block4TermsInputsScopes, ...docSetupScopes], ['purposeOfTenancy', 'specificPurpose', 'tenancyPurpose', 'purpose', 'reason', 'reasonForAffidavit', 'reasonForNameChange'], '');
 
-  // Clean block4 entries
+  // Clean block4 entries (skip internal UI metadata, page numbers, order IDs, raw clickwrap immunity, and unwrap termsResponses)
   const block4Entries: Array<{ key: string; label: string; value: any }> = [];
   const seenB4 = new Set<string>();
+  const pushB4 = (k: string, label: string, val: any) => {
+    const cleanLbl = cleanDisplayLabel(label) || humanizeFieldName(k);
+    const nk = normalizeKey(k);
+    const nl = normalizeKey(cleanLbl);
+    if (!nk || !nl || seenB4.has(nk) || seenB4.has(nl) || SKIP_SYSTEM_KEYS.has(nk) || PROOF_LEAF_KEYS.has(nk) || isBannedNoiseKey(k) || isBannedNoiseKey(cleanLbl)) {
+      return;
+    }
+    if (isValueEmpty(val) || typeof val === 'boolean' || isRawBase64Blob(val)) return;
+    if (typeof val === 'string' && (isPlatformIndemnityText(val) || isBannedNoiseText(val))) return;
+    seenB4.add(nk);
+    seenB4.add(nl);
+    block4Entries.push({ key: k, label: cleanLbl, value: val });
+  };
+
   for (const b4 of block4TermsInputsScopes) {
-    for (const [k, v] of Object.entries(b4)) {
-      if (isValueEmpty(v) || typeof v === 'boolean' || isRawBase64Blob(v)) continue;
+    for (const [k, rawV] of Object.entries(b4)) {
       const nk = normalizeKey(k);
-      if (seenB4.has(nk) || SKIP_SYSTEM_KEYS.has(nk) || PROOF_LEAF_KEYS.has(nk)) continue;
-      seenB4.add(nk);
-      block4Entries.push({ key: k, label: humanizeFieldName(k), value: v });
+      if (['termsresponses', 'checkboxresponses', 'declarationresponses', 'acceptedterms', 'termsanddeclarations'].includes(nk)) {
+        const { fieldPairs } = unwrapTermsResponseArray(rawV);
+        for (const pair of fieldPairs) {
+          pushB4(pair.key, pair.label, pair.value);
+        }
+        continue;
+      }
+      const v = tryParseJsonStructured(rawV);
+      if (Array.isArray(v) && v.every((x) => x && typeof x === 'object' && ('topic' in x || 'question' in x) && ('answer' in x || 'value' in x))) {
+        const { fieldPairs } = unwrapTermsResponseArray(v);
+        for (const pair of fieldPairs) {
+          pushB4(pair.key, pair.label, pair.value);
+        }
+        continue;
+      }
+      pushB4(k, humanizeFieldName(k), v);
     }
   }
 
-  // Deduplicated clean entries across all labeledEntries
+  // Deduplicated clean entries across all labeledEntries (in natural payload order)
   const allCleanFields: Array<{ key: string; label: string; value: any }> = [];
   const seenClean = new Set<string>();
   for (const item of unwrapped.labeledEntries) {
     if (isValueEmpty(item.value) || typeof item.value === 'boolean' || isRawBase64Blob(item.value)) continue;
     const nk = normalizeKey(item.key);
-    if (SKIP_SYSTEM_KEYS.has(nk) || PROOF_LEAF_KEYS.has(nk) || seenClean.has(nk)) continue;
+    const cleanLbl = cleanDisplayLabel(item.label) || humanizeFieldName(item.key);
+    const nl = normalizeKey(cleanLbl);
+    if (SKIP_SYSTEM_KEYS.has(nk) || PROOF_LEAF_KEYS.has(nk) || isBannedNoiseKey(item.key) || seenClean.has(nk) || (nl && seenClean.has(nl))) continue;
+    if (typeof item.value === 'string' && (isPlatformIndemnityText(item.value) || isBannedNoiseText(item.value))) continue;
     seenClean.add(nk);
-    allCleanFields.push({ key: item.key, label: item.label, value: item.value });
+    if (nl) seenClean.add(nl);
+    allCleanFields.push({ key: item.key, label: cleanLbl, value: item.value });
   }
 
   return {
@@ -993,24 +1366,45 @@ function collectRemainingFields(
   sourceObj: any,
   consumed: Set<string>,
   hints: { optionalKeys: Set<string>; requiredKeys: Set<string> },
-  prefixGroup?: string
+  prefixGroup?: string,
+  depth = 0
 ): ExtractedFieldItem[] {
-  if (!sourceObj || typeof sourceObj !== 'object' || Array.isArray(sourceObj)) return [];
+  if (!sourceObj || typeof sourceObj !== 'object' || Array.isArray(sourceObj) || depth > 4) return [];
   const items: ExtractedFieldItem[] = [];
 
-  for (const [k, v] of Object.entries(sourceObj)) {
+  for (const [k, rawV] of Object.entries(sourceObj)) {
     const nk = normalizeKey(k);
     const fullNk = prefixGroup ? `${prefixGroup}.${nk}` : nk;
+    const v = tryParseJsonStructured(rawV);
+
+    if (['termsresponses', 'checkboxresponses', 'declarationresponses', 'acceptedterms', 'termsanddeclarations'].includes(nk)) {
+      consumed.add(fullNk);
+      consumed.add(nk);
+      const { fieldPairs } = unwrapTermsResponseArray(v);
+      for (const pair of fieldPairs) {
+        items.push({
+          key: pair.key,
+          label: pair.label,
+          value: pair.value,
+          isOptional: false,
+          isEmpty: false,
+          fullWidth: pair.value.length > 65
+        });
+      }
+      continue;
+    }
 
     if (
       SKIP_SYSTEM_KEYS.has(nk) ||
       PROOF_LEAF_KEYS.has(nk) ||
       isProofOrMetaContainerName(k) ||
+      isBannedNoiseKey(k) ||
       consumed.has(fullNk) ||
       consumed.has(nk)
     ) {
       continue;
     }
+
     if (typeof v === 'boolean') continue;
     if (v && typeof v === 'object' && !Array.isArray(v) && ('checked' in v || 'isChecked' in v || 'ticked' in v)) continue;
     if (isRawBase64Blob(v)) continue;
@@ -1028,17 +1422,39 @@ function collectRemainingFields(
 
     if (isRawBase64Blob(actualVal)) continue;
 
-    const empty = isValueEmpty(actualVal);
-    if (empty && !hints.requiredKeys.has(nk)) {
-      isOpt = true;
+    // Unwrap nested sub-objects cleanly instead of rendering nested JSON/sub-card dumps
+    if (actualVal && typeof actualVal === 'object' && !Array.isArray(actualVal)) {
+      const nestedItems = collectRemainingFields(actualVal, consumed, hints, prefixGroup, depth + 1);
+      items.push(...nestedItems);
+      continue;
     }
+
+    if (Array.isArray(actualVal) && actualVal.every((x) => x && typeof x === 'object' && ('topic' in x || 'question' in x) && ('answer' in x || 'value' in x))) {
+      const { fieldPairs } = unwrapTermsResponseArray(actualVal);
+      for (const pair of fieldPairs) {
+        items.push({
+          key: pair.key,
+          label: pair.label,
+          value: pair.value,
+          isOptional: false,
+          isEmpty: false,
+          fullWidth: pair.value.length > 65
+        });
+      }
+      continue;
+    }
+
+    const empty = isValueEmpty(actualVal);
+    if (empty) continue;
+
+    if (typeof actualVal === 'string' && (isPlatformIndemnityText(actualVal) || isBannedNoiseText(actualVal))) continue;
 
     items.push({
       key: k,
-      label: humanizeFieldName(k),
+      label: cleanDisplayLabel(humanizeFieldName(k)) || humanizeFieldName(k),
       value: actualVal,
       isOptional: isOpt,
-      isEmpty: empty,
+      isEmpty: false,
       fullWidth: typeof actualVal === 'object' || (typeof actualVal === 'string' && actualVal.length > 65)
     });
   }
@@ -1060,16 +1476,41 @@ export function extractCompleteOrderInspection(order: Order): ExtractedOrderInsp
   const hints = buildFieldRequirementHints(scopes);
   const consumed = new Set<string>();
 
-  const combinedTitle = `${order.formType || ''} ${order.formName || ''} ${order.legalData?.documentTitle || ''} ${order.legalData?.documentType || ''}`.toLowerCase();
+  const combinedTitle = `${order.formType || ''} ${order.formName || ''} ${order.legalData?.documentTitle || ''} ${order.legalData?.documentType || ''} ${order.registrationData?.serviceTitle || ''}`.toLowerCase();
+  const parsedPropCheck = safeObj(order.legalData?.propertyDetails || (order.rawPayload as any)?.propertyDetails);
+  const hasRentPropValues = ['monthlyRent', 'monthlyRentOrConsideration', 'leaseCommencementDate', 'leaseTenure', 'securityDeposit', 'agreementDurationMonths']
+    .some((k) => !isValueEmpty(parsedPropCheck[k]));
+
   const isRentAgreement =
     combinedTitle.includes('rent') ||
     combinedTitle.includes('lease') ||
     combinedTitle.includes('tenancy') ||
     combinedTitle.includes('leave and license') ||
     combinedTitle.includes('leave_and_license') ||
-    Boolean(order.legalData?.propertyDetails) ||
-    Boolean((order.rawPayload as any)?.purposeOfTenancy) ||
-    Boolean((order.rawPayload as any)?.leaseCommencementDate);
+    hasRentPropValues ||
+    !isValueEmpty((order.rawPayload as any)?.purposeOfTenancy) ||
+    !isValueEmpty((order.rawPayload as any)?.leaseCommencementDate);
+
+  const isBusinessDoc = /\b(gst|msme|udyam|company|llp|partnership|proprietorship|firm|corporate|vendor|sponsorship|co-founder|cofounder|itr|income\s*tax|trademark|fssai|shop\s*act|trade\s*license|business|commercial|employment|nda|service\s*agreement)\b/i.test(combinedTitle);
+  const entityLower = String(ctx.party1.entityType || '').toLowerCase().trim();
+  const hasCorporateEntity = /\b(company|pvt|private|public|llp|partnership|firm|proprietor|trust|society|ngo|huf|corporate|business|organization|organisation|enterprise)\b/i.test(entityLower);
+  const hideBusinessFields = !isBusinessDoc && !hasCorporateEntity;
+
+  const isFieldApplicable = (fieldKey: string, val: any): boolean => {
+    const nk = normalizeKey(fieldKey);
+    if (isValueEmpty(val)) return false;
+    if (hideBusinessFields && BUSINESS_ONLY_KEYS.has(nk)) return false;
+    if (hideBusinessFields && (nk === 'entitytype' || nk === 'party1entitytype') && /^(individual|personal|self|natural\s*person)$/i.test(String(val).trim())) {
+      // Show Entity Type: Individual ONLY if explicitly part of party1 object or block2, omit if it's noise?
+      // Actually showing Entity Type: Individual when explicitly submitted is fine, while hiding constitution/business/trade-name!
+      return true;
+    }
+    if (!isRentAgreement && RENT_ONLY_KEYS.has(nk)) {
+      const hasAnyRealProp = Object.values(parsedPropCheck).some((pv) => !isValueEmpty(pv));
+      if (!hasAnyRealProp) return false;
+    }
+    return true;
+  };
 
   const sections: ExtractedFormSection[] = [];
 
@@ -1221,7 +1662,7 @@ export function extractCompleteOrderInspection(order: Order): ExtractedOrderInsp
 
     const docSetupScopes = [...block1DocStampScopes, ...block5WitnessMetaScopes, ...scopes];
     const p1Scopes = [p1Obj, ...block2FirstPartyScopes, ...scopes];
-    const p2Scopes = [p2Obj, ...block3SecondPartyScopes, ...scopes];
+    const p2Scopes = [p2Obj, ...block3SecondPartyScopes];
     const propScopes = [propObj, ...block4TermsInputsScopes, ...scopes];
 
     // Section 1: Document & Stamp Setup
@@ -1358,13 +1799,13 @@ export function extractCompleteOrderInspection(order: Order): ExtractedOrderInsp
       makeField(
         'party1Phone',
         'Phone / Mobile Number',
-        ['phone', 'mobile', 'mobileNumber', 'contactNumber', 'registeredPhone', 'whatsapp', 'landlordPhone', 'landlordMobile', 'clientPhone', 'party1Phone'],
+        ['phone', 'mobile', 'mobileNumber', 'contactNumber', 'registeredPhone', 'whatsapp', 'landlordPhone', 'landlordMobile', 'clientPhone', 'customerPhone', 'party1Phone'],
         { customScopes: p1Scopes, prefixGroup: 'party1', fallbackValue: ctx.party1.phone }
       ),
       makeField(
         'party1Email',
         'Email Address',
-        ['email', 'emailAddress', 'landlordEmail', 'lessorEmail', 'clientEmail', 'party1Email'],
+        ['email', 'emailAddress', 'landlordEmail', 'lessorEmail', 'clientEmail', 'customerEmail', 'party1Email'],
         { customScopes: p1Scopes, prefixGroup: 'party1', defaultOptional: true, fallbackValue: ctx.party1.email }
       ),
       makeField(
@@ -1520,8 +1961,9 @@ export function extractCompleteOrderInspection(order: Order): ExtractedOrderInsp
       });
     }
 
-    // Section 4: Property & Lease Terms (ONLY for Rent Agreements or when propertyDetails exists)
-    if (isRentAgreement || Object.keys(propObj).length > 0) {
+    // Section 4: Property & Lease Terms (ONLY for Rent Agreements or when propertyDetails actually has values)
+    const hasPopulatedProp = Object.values(propObj).some((v) => !isValueEmpty(v));
+    if (isRentAgreement || hasPopulatedProp) {
       const propFields: ExtractedFieldItem[] = [
         makeField(
           'rentedPropertyAddress',
@@ -1617,8 +2059,8 @@ export function extractCompleteOrderInspection(order: Order): ExtractedOrderInsp
       });
     }
 
-    // Affidavit Details if applicable
-    if (order.legalData?.affidavitDetails) {
+    // Affidavit Details ONLY if non-empty affidavit fields exist
+    if (order.legalData?.affidavitDetails && Object.values(order.legalData.affidavitDetails).some((v) => !isValueEmpty(v))) {
       const aff = order.legalData.affidavitDetails;
       sections.push({
         id: 'affidavit_details',
@@ -1653,63 +2095,177 @@ export function extractCompleteOrderInspection(order: Order): ExtractedOrderInsp
     }
   }
 
-  // Extract Checkboxes (Ticked & Unticked — strictly excluding Proof & Available Options catalog)
+  // Filter every built section strictly to remove empty/blank and inapplicable branch/business fields
+  for (let i = sections.length - 1; i >= 0; i--) {
+    sections[i].fields = sections[i].fields.filter((f) => {
+      if (f.isEmpty || isValueEmpty(f.value)) return false;
+      if (f.key === 'stampPaperValue' && Number(String(f.value).replace(/[^0-9.]/g, '')) === 0 && !order.stampDutyValue) {
+        return false;
+      }
+      if (f.key === 'party1FullName' && String(f.value).trim() === 'Client' && !ctx.clientPhone && !ctx.clientEmail) {
+        return false;
+      }
+      return isFieldApplicable(f.key, f.value);
+    });
+    if (sections[i].fields.length === 0) {
+      sections.splice(i, 1);
+    }
+  }
+
+  // Extract Checkboxes (strictly excluding Proof, Available Options & noisy system flags)
   const checkboxes = extractAllCheckboxes(order, scopes);
 
-  // Collect deduplicated human-readable Document-Specific / Additional fields (e.g. block4_terms_authority_and_inputs)
+  // Collect deduplicated human-readable Document-Specific / Additional fields in natural payload sequence
   const remainingFieldsMap = new Map<string, ExtractedFieldItem>();
   const seenLabelValuePairs = new Set<string>();
-
-  // Pre-seed already rendered field labels & keys so we never duplicate across Blocks/Sections/Steps
   const renderedKeys = new Set<string>();
+  const renderedValueNormsByCategory = new Set<string>();
+
   for (const sec of sections) {
     for (const fld of sec.fields) {
       renderedKeys.add(normalizeKey(fld.key));
       renderedKeys.add(normalizeKey(fld.label));
-      if (!fld.isEmpty) {
-        const valNorm = String(typeof fld.value === 'object' ? JSON.stringify(fld.value) : fld.value)
-          .toLowerCase()
-          .replace(/₹|rs\.?|\/-/gi, '')
-          .replace(/\s+/g, ' ')
-          .trim();
-        if (valNorm) {
-          seenLabelValuePairs.add(`${normalizeKey(fld.label)}:${valNorm}`);
-        }
+      const valNorm = String(typeof fld.value === 'object' ? JSON.stringify(fld.value) : fld.value)
+        .toLowerCase()
+        .replace(/₹|rs\.?|\/-/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (valNorm) {
+        seenLabelValuePairs.add(`${normalizeKey(fld.label)}:${valNorm}`);
+        renderedValueNormsByCategory.add(valNorm);
       }
     }
   }
 
-  const pushUniqueRemaining = (item: ExtractedFieldItem) => {
+  // Canonical alias groups so identical values aren't repeated under slightly different keys
+  const canonicalAliases = new Map<string, string>([
+    ['clientname', 'party1fullname'],
+    ['customername', 'party1fullname'],
+    ['applicantname', 'party1fullname'],
+    ['firstname', 'party1fullname'],
+    ['firstpartyname', 'party1fullname'],
+    ['deponentname', 'party1fullname'],
+    ['fullname', 'party1fullname'],
+    ['clientphone', 'party1phone'],
+    ['customerphone', 'party1phone'],
+    ['registeredphone', 'party1phone'],
+    ['contactnumber', 'party1phone'],
+    ['mobilenumber', 'party1phone'],
+    ['mobile', 'party1phone'],
+    ['phone', 'party1phone'],
+    ['clientemail', 'party1email'],
+    ['customeremail', 'party1email'],
+    ['emailaddress', 'party1email'],
+    ['email', 'party1email'],
+    ['fathername', 'party1relativename'],
+    ['husbandname', 'party1relativename'],
+    ['fatherhusbandname', 'party1relativename'],
+    ['fatherorhusbandname', 'party1relativename'],
+    ['age', 'party1age'],
+    ['dob', 'party1age'],
+    ['dateofbirth', 'party1age'],
+    ['ageordob', 'party1age'],
+    ['fulladdress', 'party1address'],
+    ['residentialaddress', 'party1address'],
+    ['permanentaddress', 'party1address'],
+    ['address', 'party1address'],
+    ['state', 'stateut'],
+    ['statename', 'stateut'],
+    ['jurisdictionstate', 'stateut'],
+    ['stateut', 'stateut'],
+    ['servicecategory', 'documentcategory'],
+    ['stampdutyvalue', 'stamppapervalue'],
+    ['stampdutyamount', 'stamppapervalue'],
+    ['stamppapervalue', 'stamppapervalue'],
+    ['stamppaperoverride', 'stamppapermode'],
+    ['stampprocurementmode', 'stamppapermode'],
+    ['stamppapermode', 'stamppapermode'],
+    ['stampdutypaidby', 'stampdutypaidby'],
+    ['verificationdate', 'executiondate'],
+    ['executiondate', 'executiondate'],
+    ['verificationplace', 'executionplace'],
+    ['executionplace', 'executionplace'],
+    ['incometaxpan', 'party1pan'],
+    ['pannumber', 'party1pan'],
+    ['pan', 'party1pan'],
+    ['aadhaarnumber', 'party1aadhaar'],
+    ['aadhaar', 'party1aadhaar']
+  ]);
+
+  // Pre-seed rendered keys & aliases symmetrically
+  for (const sec of sections) {
+    for (const fld of sec.fields) {
+      const fnk = normalizeKey(fld.key);
+      const flk = normalizeKey(fld.label);
+      renderedKeys.add(fnk);
+      renderedKeys.add(flk);
+      const aliased = canonicalAliases.get(fnk);
+      if (aliased) renderedKeys.add(aliased);
+    }
+  }
+
+  const pushUniqueRemaining = (item: ExtractedFieldItem, fromDocSpecificBlock = false) => {
     const nk = normalizeKey(item.key);
     const nl = normalizeKey(item.label);
-    if (SKIP_SYSTEM_KEYS.has(nk) || PROOF_LEAF_KEYS.has(nk) || isProofOrMetaContainerName(item.key) || isProofOrMetaContainerName(item.label)) {
+    const canonicalKey = canonicalAliases.get(nk) || nk;
+    if (
+      SKIP_SYSTEM_KEYS.has(nk) ||
+      PROOF_LEAF_KEYS.has(nk) ||
+      isBannedNoiseKey(item.key) ||
+      isBannedNoiseKey(item.label) ||
+      isProofOrMetaContainerName(item.key) ||
+      isProofOrMetaContainerName(item.label)
+    ) {
       return;
     }
-    if (renderedKeys.has(nk) || renderedKeys.has(nl)) return;
-    if (item.isEmpty) return; // Don't clutter Additional Custom Fields with empty metadata blanks
+    if (!fromDocSpecificBlock && hideBusinessFields && (BUSINESS_ONLY_KEYS.has(nk) || BUSINESS_ONLY_KEYS.has(nl))) return;
+    if (!isRentAgreement && (RENT_ONLY_KEYS.has(nk) || RENT_ONLY_KEYS.has(nl)) && !hasPopulatedPropFallback(order)) return;
+    if (renderedKeys.has(nk) || renderedKeys.has(nl) || renderedKeys.has(canonicalKey)) return;
+    if (item.isEmpty || isValueEmpty(item.value)) return;
+    if (typeof item.value === 'string' && (isPlatformIndemnityText(item.value) || isBannedNoiseText(item.value))) return;
 
-    const valNorm = String(typeof item.value === 'object' ? JSON.stringify(item.value) : item.value)
+    const cleanLbl = cleanDisplayLabel(item.label) || humanizeFieldName(item.key);
+    const cleanVal = typeof item.value === 'string' ? cleanLegalProseText(item.value) || item.value : item.value;
+    if (isValueEmpty(cleanVal)) return;
+
+    const valNorm = String(typeof cleanVal === 'object' ? JSON.stringify(cleanVal) : cleanVal)
       .toLowerCase()
       .replace(/₹|rs\.?|\/-/gi, '')
       .replace(/\s+/g, ' ')
       .trim();
     if (!valNorm) return;
-    if (seenLabelValuePairs.has(`${nl}:${valNorm}`) || remainingFieldsMap.has(nk)) return;
+    if (seenLabelValuePairs.has(`${nl}:${valNorm}`) || remainingFieldsMap.has(nk) || remainingFieldsMap.has(canonicalKey)) return;
+    // If exact same multi-character value was already rendered on an alias key
+    if (canonicalKey !== nk && renderedValueNormsByCategory.has(valNorm)) return;
 
     seenLabelValuePairs.add(`${nl}:${valNorm}`);
-    remainingFieldsMap.set(nk, item);
+    remainingFieldsMap.set(canonicalKey, {
+      ...item,
+      label: cleanLbl,
+      value: cleanVal,
+      fullWidth: item.fullWidth || (typeof cleanVal === 'string' && cleanVal.length > 65)
+    });
   };
 
-  // Prioritize block4_terms_authority_and_inputs / clean unwrapped block entries first
+  // Preserve natural Website 1 payload sequence across labeled entries (Block 4 / document inputs first)
   for (const entry of ctx.block4Entries) {
-    const nk = normalizeKey(entry.key);
-    if (consumed.has(nk)) continue;
     pushUniqueRemaining({
       key: entry.key,
       label: entry.label,
       value: entry.value,
       isOptional: false,
-      isEmpty: isValueEmpty(entry.value),
+      isEmpty: false,
+      fullWidth: typeof entry.value === 'object' || (typeof entry.value === 'string' && entry.value.length > 65)
+    }, true);
+  }
+
+  for (const entry of ctx.allCleanFields) {
+    pushUniqueRemaining({
+      key: entry.key,
+      label: entry.label,
+      value: entry.value,
+      isOptional: false,
+      isEmpty: false,
       fullWidth: typeof entry.value === 'object' || (typeof entry.value === 'string' && entry.value.length > 65)
     });
   }
@@ -1724,15 +2280,15 @@ export function extractCompleteOrderInspection(order: Order): ExtractedOrderInsp
   if (remainingFieldsMap.size > 0) {
     sections.push({
       id: 'additional_submitted_fields',
-      title: 'Document-Specific & Submitted Inputs',
-      subtitle: 'Clean deduplicated inputs and particulars submitted with the application',
+      title: 'Document-Specific Particulars & Submitted Inputs',
+      subtitle: 'Submitted application inputs in form sequence',
       fields: Array.from(remainingFieldsMap.values())
     });
   }
 
   const allFields = sections.flatMap((s) => s.fields);
   const filledFieldsCount = allFields.filter((f) => !f.isEmpty).length;
-  const optionalEmptyCount = allFields.filter((f) => f.isEmpty && f.isOptional).length;
+  const optionalEmptyCount = 0;
   const tickedCount = checkboxes.filter((c) => c.checked).length;
   const untickedCount = checkboxes.filter((c) => !c.checked).length;
 
@@ -1746,4 +2302,9 @@ export function extractCompleteOrderInspection(order: Order): ExtractedOrderInsp
     tickedCount,
     untickedCount
   };
+}
+
+function hasPopulatedPropFallback(order: Order): boolean {
+  const p = safeObj(order.legalData?.propertyDetails || (order.rawPayload as any)?.propertyDetails);
+  return Object.values(p).some((v) => !isValueEmpty(v));
 }

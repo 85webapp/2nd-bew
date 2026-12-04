@@ -418,7 +418,7 @@ export const ConsentProofView: React.FC = () => {
 
       {!configured && !loading && (
         <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900">
-          <strong>Proof Database (Neon PostgreSQL):</strong> Set <code className="bg-white px-1 py-0.5 rounded border border-amber-200">PROOF_DATABASE_URL</code> in your server environment variables to store consent proofs permanently in <code className="bg-white px-1 py-0.5 rounded border border-amber-200">consent_proof_logs</code>.
+          Consent proof storage is not active on the server yet.
         </div>
       )}
 

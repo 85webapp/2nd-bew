@@ -337,7 +337,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         Stamp Paper Price
                       </span>
                       <div className="text-lg sm:text-xl font-black text-slate-950 font-mono text-blue-600 leading-tight">
-                        ₹ {order.stampDutyValue}
+                        ₹ {nestedCtx.stampDutyValue || order.stampDutyValue || 0}
                       </div>
                       <span className="text-[11px] text-slate-500 font-medium block mt-0.5">
                         Date: {dateStd}

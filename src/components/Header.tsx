@@ -67,8 +67,8 @@ export const Header: React.FC<HeaderProps> = ({
 
             <button
               onClick={onOpenSettings}
-              className="p-2 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 border border-gray-200 transition-colors"
-              title="CTC System Settings & Master Key"
+              className="p-2 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 border border-gray-200 transition-colors cursor-pointer"
+              title="Settings"
               aria-label="Settings"
             >
               <Settings className="w-5 h-5 text-slate-700" />

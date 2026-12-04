@@ -55,13 +55,15 @@ export const UploadView: React.FC<UploadViewProps> = ({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
 
-  // Dual Boundary Offsets: Top Start Line & Bottom End Line
+  // 4-Sided Box Boundary Offsets: Top Start, Bottom Limit, Left Padding, Right Padding
   const [blankStartPercent, setBlankStartPercent] = useState<number>(54);
   const [blankEndPercent, setBlankEndPercent] = useState<number>(94);
+  const [leftPaddingPercent, setLeftPaddingPercent] = useState<number>(7);
+  const [rightPaddingPercent, setRightPaddingPercent] = useState<number>(7);
 
   // Interactive pointer drag support on the preview canvas
   const previewBoxRef = useRef<HTMLDivElement | null>(null);
-  const [draggingHandle, setDraggingHandle] = useState<'top' | 'bottom' | null>(null);
+  const [draggingHandle, setDraggingHandle] = useState<'top' | 'bottom' | 'left' | 'right' | null>(null);
 
   const filteredOrders = orders.filter((order) => {
     if (!searchQuery.trim()) return true;
@@ -80,6 +82,8 @@ export const UploadView: React.FC<UploadViewProps> = ({
     setFilePreview(existingPreview);
     setBlankStartPercent(order.stampData?.blankStartPercent || 54);
     setBlankEndPercent(order.stampData?.blankEndPercent || 94);
+    setLeftPaddingPercent(order.stampData?.leftPaddingPercent ?? 7);
+    setRightPaddingPercent(order.stampData?.rightPaddingPercent ?? 7);
     setUploadError(null);
     setSuccessNotice(null);
     setIsSubmitting(false);
@@ -105,15 +109,32 @@ export const UploadView: React.FC<UploadViewProps> = ({
     setBlankEndPercent(clamped);
   };
 
+  const updateLeftPadding = (val: number) => {
+    const maxLeft = Math.max(0, Math.min(35, 70 - rightPaddingPercent));
+    const clamped = Math.max(0, Math.min(maxLeft, Math.round(val)));
+    setLeftPaddingPercent(clamped);
+  };
+
+  const updateRightPadding = (val: number) => {
+    const maxRight = Math.max(0, Math.min(35, 70 - leftPaddingPercent));
+    const clamped = Math.max(0, Math.min(maxRight, Math.round(val)));
+    setRightPaddingPercent(clamped);
+  };
+
   const handlePreviewPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!draggingHandle || !previewBoxRef.current) return;
     const rect = previewBoxRef.current.getBoundingClientRect();
-    if (rect.height <= 0) return;
-    const pct = ((e.clientY - rect.top) / rect.height) * 100;
-    if (draggingHandle === 'top') {
-      updateTopLine(pct);
-    } else {
-      updateBottomLine(pct);
+    if (rect.height <= 0 || rect.width <= 0) return;
+    if (draggingHandle === 'top' || draggingHandle === 'bottom') {
+      const pctY = ((e.clientY - rect.top) / rect.height) * 100;
+      if (draggingHandle === 'top') updateTopLine(pctY);
+      else updateBottomLine(pctY);
+    } else if (draggingHandle === 'left') {
+      const pctLeft = ((e.clientX - rect.left) / rect.width) * 100;
+      updateLeftPadding(pctLeft);
+    } else if (draggingHandle === 'right') {
+      const pctRight = ((rect.right - e.clientX) / rect.width) * 100;
+      updateRightPadding(pctRight);
     }
   };
 
@@ -157,6 +178,8 @@ export const UploadView: React.FC<UploadViewProps> = ({
 
     const topOffsetPt = Math.round((blankStartPercent / 100) * 841.89);
     const bottomOffsetPt = Math.round((blankEndPercent / 100) * 841.89);
+    const leftOffsetPt = Math.round((leftPaddingPercent / 100) * 595.28);
+    const rightOffsetPt = Math.round((rightPaddingPercent / 100) * 595.28);
     const generatedUin =
       activeUploadOrder.stampData?.uin ||
       `IN-DL${Date.now().toString().slice(-8)}T`;
@@ -169,7 +192,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
         certificateNo: activeUploadOrder.stampData?.certificateNo || `CERT-${Date.now().toString().slice(-6)}`,
         issueDate: activeUploadOrder.stampData?.issueDate || new Date().toISOString().split('T')[0],
         firstParty: activeUploadOrder.legalData?.party1?.fullName || activeUploadOrder.clientName,
-        secondParty: activeUploadOrder.legalData?.party2?.fullName || 'Second Party',
+        secondParty: activeUploadOrder.legalData?.party2?.fullName || '',
         stampDutyPaidBy: activeUploadOrder.stampDutyPaidBy || 'First Party',
         stampDutyAmount: activeUploadOrder.stampDutyValue,
         article: activeUploadOrder.stampData?.article || 'Article 35 Agreement',
@@ -178,6 +201,8 @@ export const UploadView: React.FC<UploadViewProps> = ({
         eStampPaperUrl: filePreview,
         blankStartPercent,
         blankEndPercent,
+        leftPaddingPercent,
+        rightPaddingPercent,
         topOffsetPt,
         aiAnalyzed: false,
         verified: true,
@@ -195,8 +220,12 @@ export const UploadView: React.FC<UploadViewProps> = ({
           stampPaperImageBase64: filePreview,
           topOffset: topOffsetPt,
           bottomOffset: bottomOffsetPt,
+          leftOffset: leftOffsetPt,
+          rightOffset: rightOffsetPt,
           blankStartPercent,
           blankEndPercent,
+          leftPaddingPercent,
+          rightPaddingPercent,
           order: optimisticOrder
         })
       });
@@ -218,6 +247,8 @@ export const UploadView: React.FC<UploadViewProps> = ({
           provider: json.stampData?.provider || optimisticOrder.stampData!.provider,
           blankStartPercent,
           blankEndPercent,
+          leftPaddingPercent,
+          rightPaddingPercent,
           topOffsetPt,
           verified: true
         },
@@ -228,12 +259,12 @@ export const UploadView: React.FC<UploadViewProps> = ({
 
       if (onSendNotification) {
         onSendNotification(
-          `e-Stamp Paper uploaded & overlaid on ${activeUploadOrder.id} (Zone: ${blankStartPercent}% to ${blankEndPercent}%)`
+          `e-Stamp Paper uploaded & overlaid on ${activeUploadOrder.id} (Box: T:${blankStartPercent}% B:${blankEndPercent}% L:${leftPaddingPercent}% R:${rightPaddingPercent}%)`
         );
       }
 
       setSuccessNotice(
-        `e-Stamp uploaded & attached cleanly! Text overlays between ${blankStartPercent}% and ${blankEndPercent}% on Page 1.`
+        `e-Stamp uploaded & attached! Box set to Top ${blankStartPercent}%, Bottom ${blankEndPercent}%, Left ${leftPaddingPercent}%, Right ${rightPaddingPercent}%.`
       );
       setTimeout(() => {
         setSuccessNotice(null);
@@ -324,7 +355,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
                           <span>
                             e-Stamp Attached: {order.stampData?.uin}
                             {order.stampData?.blankStartPercent
-                              ? ` (${order.stampData.blankStartPercent}%–${order.stampData.blankEndPercent || 94}%)`
+                              ? ` (T:${order.stampData.blankStartPercent}% B:${order.stampData.blankEndPercent || 94}% L:${order.stampData.leftPaddingPercent ?? 7}% R:${order.stampData.rightPaddingPercent ?? 7}%)`
                               : ''}
                           </span>
                         </div>
@@ -430,13 +461,13 @@ export const UploadView: React.FC<UploadViewProps> = ({
                     </label>
                   </div>
 
-                  {/* Interactive Visual Overlay Preview with BOTH Top Start Line & Bottom End Line */}
+                  {/* Interactive 4-Sided Box Overlay Preview (Top, Bottom, Left & Right Boundaries) */}
                   <div
                     ref={previewBoxRef}
                     onPointerMove={handlePreviewPointerMove}
                     onPointerUp={() => setDraggingHandle(null)}
                     onPointerLeave={() => setDraggingHandle(null)}
-                    className="relative mx-auto w-[250px] h-[354px] rounded-lg overflow-hidden border border-slate-300 bg-white shadow-sm select-none touch-none"
+                    className="relative mx-auto w-[260px] h-[368px] rounded-lg overflow-hidden border border-slate-300 bg-white shadow-sm select-none touch-none"
                   >
                     {isPreviewPdf ? (
                       <div className="w-full h-full bg-slate-50 flex flex-col justify-between p-4 text-center">
@@ -447,7 +478,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
                           </div>
                         </div>
                         <div className="text-[10px] text-slate-400 mb-2">
-                          Adjust Top &amp; Bottom lines for Page 1 overlay
+                          Adjust Top, Bottom, Left &amp; Right box lines for Page 1 overlay
                         </div>
                       </div>
                     ) : (
@@ -460,7 +491,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
 
                     {/* Upper Certificate Zone (Above Top Line) */}
                     <div
-                      className="absolute inset-x-0 top-0 bg-slate-900/10 pointer-events-none"
+                      className="absolute inset-x-0 top-0 bg-slate-900/12 pointer-events-none"
                       style={{ height: `${blankStartPercent}%` }}
                     />
 
@@ -470,18 +501,42 @@ export const UploadView: React.FC<UploadViewProps> = ({
                       style={{ top: `${blankEndPercent}%` }}
                     />
 
-                    {/* Highlighted Blue Writing Zone BETWEEN Top Line & Bottom Line */}
+                    {/* Left Margin Mask */}
                     <div
-                      className="absolute inset-x-2 bg-blue-500/18 border-x border-dashed border-blue-500 flex items-center justify-center pointer-events-none"
+                      className="absolute left-0 bg-slate-900/12 pointer-events-none"
                       style={{
                         top: `${blankStartPercent}%`,
-                        bottom: `${100 - blankEndPercent}%`
+                        bottom: `${100 - blankEndPercent}%`,
+                        width: `${leftPaddingPercent}%`
+                      }}
+                    />
+
+                    {/* Right Margin Mask */}
+                    <div
+                      className="absolute right-0 bg-slate-900/12 pointer-events-none"
+                      style={{
+                        top: `${blankStartPercent}%`,
+                        bottom: `${100 - blankEndPercent}%`,
+                        width: `${rightPaddingPercent}%`
+                      }}
+                    />
+
+                    {/* Highlighted 4-Sided Blue Writing Box BETWEEN Top, Bottom, Left & Right */}
+                    <div
+                      className="absolute bg-blue-500/18 border border-dashed border-blue-600/80 flex items-center justify-center pointer-events-none"
+                      style={{
+                        top: `${blankStartPercent}%`,
+                        bottom: `${100 - blankEndPercent}%`,
+                        left: `${leftPaddingPercent}%`,
+                        right: `${rightPaddingPercent}%`
                       }}
                     >
-                      <span className="text-[10px] font-bold text-blue-900 bg-white/85 px-2 py-1 rounded shadow-2xs text-center leading-snug">
-                        Page 1 Text Writes Here ({blankStartPercent}% – {blankEndPercent}%)
+                      <span className="text-[10px] font-bold text-blue-900 bg-white/90 px-2 py-1 rounded shadow-2xs text-center leading-snug">
+                        Print Box ({blankStartPercent}%–{blankEndPercent}%)
                         <br />
-                        <span className="text-[9px] font-semibold text-blue-700">Overflow auto-shifts to Page 2+</span>
+                        <span className="text-[9px] font-semibold text-blue-700">
+                          L:{leftPaddingPercent}% • R:{rightPaddingPercent}%
+                        </span>
                       </span>
                     </div>
 
@@ -493,10 +548,10 @@ export const UploadView: React.FC<UploadViewProps> = ({
                       }}
                       className="absolute inset-x-0 border-t-[3px] border-blue-600 flex items-center justify-center cursor-ns-resize z-10"
                       style={{ top: `${blankStartPercent}%` }}
-                      title="Drag up/down to set where writing starts"
+                      title="Drag up/down to set Top padding"
                     >
-                      <span className="text-[9px] font-bold bg-blue-600 text-white px-2.5 py-0.5 rounded-full -mt-3 shadow-md">
-                        ▲ Top Start: {blankStartPercent}%
+                      <span className="text-[9px] font-bold bg-blue-600 text-white px-2 py-0.5 rounded-full -mt-3 shadow-md">
+                        ▲ Top: {blankStartPercent}%
                       </span>
                     </div>
 
@@ -508,10 +563,48 @@ export const UploadView: React.FC<UploadViewProps> = ({
                       }}
                       className="absolute inset-x-0 border-t-[3px] border-emerald-600 flex items-center justify-center cursor-ns-resize z-10"
                       style={{ top: `${blankEndPercent}%` }}
-                      title="Drag up/down to set bottom writing limit"
+                      title="Drag up/down to set Bottom limit"
                     >
-                      <span className="text-[9px] font-bold bg-emerald-600 text-white px-2.5 py-0.5 rounded-full -mt-2.5 shadow-md">
-                        ▼ Bottom Limit: {blankEndPercent}%
+                      <span className="text-[9px] font-bold bg-emerald-600 text-white px-2 py-0.5 rounded-full -mt-2.5 shadow-md">
+                        ▼ Bottom: {blankEndPercent}%
+                      </span>
+                    </div>
+
+                    {/* LINE 3: Left Padding Line (Draggable) */}
+                    <div
+                      onPointerDown={(e) => {
+                        e.preventDefault();
+                        setDraggingHandle('left');
+                      }}
+                      className="absolute border-l-[3px] border-violet-600 flex items-center cursor-ew-resize z-10"
+                      style={{
+                        left: `${leftPaddingPercent}%`,
+                        top: `${blankStartPercent}%`,
+                        bottom: `${100 - blankEndPercent}%`
+                      }}
+                      title="Drag left/right to set Left padding"
+                    >
+                      <span className="text-[8px] font-bold bg-violet-600 text-white px-1.5 py-0.5 rounded-full -ml-3 shadow-md">
+                        L:{leftPaddingPercent}%
+                      </span>
+                    </div>
+
+                    {/* LINE 4: Right Padding Line (Draggable) */}
+                    <div
+                      onPointerDown={(e) => {
+                        e.preventDefault();
+                        setDraggingHandle('right');
+                      }}
+                      className="absolute border-r-[3px] border-amber-600 flex items-center justify-end cursor-ew-resize z-10"
+                      style={{
+                        right: `${rightPaddingPercent}%`,
+                        top: `${blankStartPercent}%`,
+                        bottom: `${100 - blankEndPercent}%`
+                      }}
+                      title="Drag left/right to set Right padding"
+                    >
+                      <span className="text-[8px] font-bold bg-amber-600 text-white px-1.5 py-0.5 rounded-full -mr-3 shadow-md">
+                        R:{rightPaddingPercent}%
                       </span>
                     </div>
                   </div>
@@ -531,23 +624,23 @@ export const UploadView: React.FC<UploadViewProps> = ({
                     </label>
                   </p>
                   <p className="text-[11px] text-slate-400">
-                    Supports JPG, PNG, WEBP, and PDF e-Stamp papers. Set Top &amp; Bottom lines directly after selecting file.
+                    Supports JPG, PNG, WEBP, and PDF e-Stamp papers. Set Top, Bottom, Left &amp; Right padding to build the overlap print box.
                   </p>
                 </div>
               )}
             </div>
 
-            {/* Dual Sliders: Top Start Line & Bottom Limit Line */}
+            {/* 4-Sided Box Sliders: Top, Bottom, Left Padding, Right Padding */}
             {filePreview && (
-              <div className="rounded-xl border border-gray-200 bg-slate-50 p-3.5 space-y-3">
-                {/* Slider 1: Top Start Line */}
+              <div className="rounded-xl border border-gray-200 bg-slate-50 p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {/* Slider 1: Top Start */}
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-xs font-bold text-slate-700">
                     <span className="flex items-center gap-1.5">
                       <SlidersHorizontal className="w-3.5 h-3.5 text-blue-600" />
-                      <span>1. Top Line — Writing Starts Here</span>
+                      <span>1. Top Padding</span>
                     </span>
-                    <span className="font-mono text-blue-700">{blankStartPercent}% from top</span>
+                    <span className="font-mono text-blue-700">{blankStartPercent}%</span>
                   </div>
                   <input
                     type="range"
@@ -560,14 +653,14 @@ export const UploadView: React.FC<UploadViewProps> = ({
                   />
                 </div>
 
-                {/* Slider 2: Bottom End Line */}
-                <div className="space-y-1 pt-1 border-t border-slate-200/80">
+                {/* Slider 2: Bottom Limit */}
+                <div className="space-y-1">
                   <div className="flex items-center justify-between text-xs font-bold text-slate-700">
                     <span className="flex items-center gap-1.5">
                       <SlidersHorizontal className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>2. Bottom Line — Writing Ends Here</span>
+                      <span>2. Bottom Padding Limit</span>
                     </span>
-                    <span className="font-mono text-emerald-700">{blankEndPercent}% from top</span>
+                    <span className="font-mono text-emerald-700">{blankEndPercent}%</span>
                   </div>
                   <input
                     type="range"
@@ -577,6 +670,46 @@ export const UploadView: React.FC<UploadViewProps> = ({
                     value={blankEndPercent}
                     onChange={(e) => updateBottomLine(Number(e.target.value))}
                     className="w-full accent-emerald-600 cursor-pointer"
+                  />
+                </div>
+
+                {/* Slider 3: Left Padding */}
+                <div className="space-y-1 pt-2 border-t border-slate-200/80">
+                  <div className="flex items-center justify-between text-xs font-bold text-slate-700">
+                    <span className="flex items-center gap-1.5">
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-violet-600" />
+                      <span>3. Left Padding</span>
+                    </span>
+                    <span className="font-mono text-violet-700">{leftPaddingPercent}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.max(0, Math.min(35, 70 - rightPaddingPercent))}
+                    step={1}
+                    value={leftPaddingPercent}
+                    onChange={(e) => updateLeftPadding(Number(e.target.value))}
+                    className="w-full accent-violet-600 cursor-pointer"
+                  />
+                </div>
+
+                {/* Slider 4: Right Padding */}
+                <div className="space-y-1 pt-2 border-t border-slate-200/80">
+                  <div className="flex items-center justify-between text-xs font-bold text-slate-700">
+                    <span className="flex items-center gap-1.5">
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-amber-600" />
+                      <span>4. Right Padding</span>
+                    </span>
+                    <span className="font-mono text-amber-700">{rightPaddingPercent}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.max(0, Math.min(35, 70 - leftPaddingPercent))}
+                    step={1}
+                    value={rightPaddingPercent}
+                    onChange={(e) => updateRightPadding(Number(e.target.value))}
+                    className="w-full accent-amber-600 cursor-pointer"
                   />
                 </div>
               </div>

@@ -45,10 +45,18 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
   const nestedCtx = useMemo(() => extractNestedOrderContext(order), [order]);
   const isLegal = order.category === 'legal';
   const hasStamp = Boolean(order.stampData?.verified);
-  const stateName = nestedCtx.state || order.state || order.legalData?.state || order.rawPayload?.state || 'NCT of Delhi';
-  const stampDuty = nestedCtx.stampDutyValue || order.stampDutyValue;
-  const displayEmail = nestedCtx.clientEmail || order.clientEmail;
-  const displayPhone = nestedCtx.clientPhone || (order.clientPhone && order.clientPhone !== 'Not Provided' ? order.clientPhone : '');
+  const stateName = nestedCtx.state || order.state || order.legalData?.state || order.rawPayload?.state || '';
+  const stampDuty = nestedCtx.stampDutyValue || order.stampDutyValue || 0;
+  const displayName = nestedCtx.party1.fullName && !/^(client|customer|not provided)$/i.test(nestedCtx.party1.fullName.trim())
+    ? nestedCtx.party1.fullName.trim()
+    : (order.clientName && !/^(client|customer|not provided)$/i.test(order.clientName.trim()) ? order.clientName.trim() : '');
+  const displayEmail = nestedCtx.clientEmail || (order.clientEmail && !/^(not provided|n\/a)$/i.test(order.clientEmail) ? order.clientEmail : '');
+  const displayPhone = nestedCtx.clientPhone || (order.clientPhone && !/^(not provided|n\/a)$/i.test(order.clientPhone) ? order.clientPhone : '');
+  const displayAddress = nestedCtx.party1.address
+    ? (nestedCtx.party1.pincode && !nestedCtx.party1.address.includes(nestedCtx.party1.pincode)
+        ? `${nestedCtx.party1.address} — PIN: ${nestedCtx.party1.pincode}`
+        : nestedCtx.party1.address)
+    : '';
 
   const isPdfOrDoc = (url: string, kind?: string) => {
     if (kind === 'pdf' || kind === 'file') return true;
@@ -74,7 +82,10 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
   };
 
   const handleDownloadPdf = () => {
-    if (order.stampData?.pdfUrl) {
+    if (isLegal && order.id) {
+      const overlayParam = activeOverlay ? '&overlay=true' : '';
+      window.open(`/api/documents/render-pdf?orderId=${encodeURIComponent(order.id)}${overlayParam}`, '_blank');
+    } else if (order.stampData?.pdfUrl) {
       window.open(order.stampData.pdfUrl, '_blank');
     } else {
       window.print();
@@ -259,28 +270,36 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
             )}
           </div>
 
-          {/* Subheader: Reference ID (CTC-2026-200X) • Stamp Duty • State */}
+          {/* Subheader: Reference ID • Client • Contact • Stamp Duty • State */}
           <div className="flex items-center gap-3 text-xs text-slate-600 font-medium mt-1.5 flex-wrap">
             <div>
               <span className="text-slate-400">Reference ID:</span>{' '}
               <strong className="font-mono text-slate-900 bg-slate-100 px-2 py-0.5 rounded">{order.id}</strong>
             </div>
-            <span className="text-slate-300">•</span>
-            <div>
-              <span className="text-slate-400">Stamp Duty:</span>{' '}
-              <strong className="text-slate-900 font-mono">₹ {stampDuty}</strong>
-            </div>
-            <span className="text-slate-300">•</span>
-            <div>
-              <span className="text-slate-400">State:</span>{' '}
-              <strong className="text-slate-900">{stateName}</strong>
-            </div>
-            {displayEmail && (
+            {displayName && (
               <>
                 <span className="text-slate-300">•</span>
                 <div>
-                  <span className="text-slate-400">Email:</span>{' '}
-                  <strong className="text-slate-900">{displayEmail}</strong>
+                  <span className="text-slate-400">Applicant:</span>{' '}
+                  <strong className="text-slate-900">{displayName}</strong>
+                </div>
+              </>
+            )}
+            {(stampDuty > 0 || hasStamp) && (
+              <>
+                <span className="text-slate-300">•</span>
+                <div>
+                  <span className="text-slate-400">Stamp Duty:</span>{' '}
+                  <strong className="text-slate-900 font-mono">₹ {stampDuty}</strong>
+                </div>
+              </>
+            )}
+            {stateName && (
+              <>
+                <span className="text-slate-300">•</span>
+                <div>
+                  <span className="text-slate-400">State:</span>{' '}
+                  <strong className="text-slate-900">{stateName}</strong>
                 </div>
               </>
             )}
@@ -290,6 +309,15 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
                 <div>
                   <span className="text-slate-400">Phone:</span>{' '}
                   <strong className="text-slate-900">{displayPhone}</strong>
+                </div>
+              </>
+            )}
+            {displayEmail && (
+              <>
+                <span className="text-slate-300">•</span>
+                <div>
+                  <span className="text-slate-400">Email:</span>{' '}
+                  <strong className="text-slate-900">{displayEmail}</strong>
                 </div>
               </>
             )}
@@ -303,6 +331,12 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
               </>
             )}
           </div>
+          {displayAddress && (
+            <div className="text-xs text-slate-600 mt-1.5">
+              <span className="text-slate-400">Address:</span>{' '}
+              <span className="font-medium text-slate-800">{displayAddress}</span>
+            </div>
+          )}
         </div>
 
         {/* Attached Photos, PDFs & Files from Website 1 */}
@@ -364,7 +398,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
                 : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
             }`}
           >
-            Submitted Form Fields &amp; Checkboxes Only
+            Submitted Form Details Only
           </button>
           <button
             type="button"

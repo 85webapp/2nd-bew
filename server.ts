@@ -616,14 +616,22 @@ app.get('/api/documents/render-pdf', async (req: Request, res: Response) => {
     const useOverlay = overlay || Boolean(order.stampData?.verified && (order.stampData?.scanUrl || order.stampData?.eStampPaperUrl));
     const startPct = Number(order.stampData?.blankStartPercent) || 54;
     const endPct = Number(order.stampData?.blankEndPercent) || 94;
+    const leftPctRaw = Number(order.stampData?.leftPaddingPercent);
+    const rightPctRaw = Number(order.stampData?.rightPaddingPercent);
+    const leftPct = Math.max(0, Math.min(35, Number.isFinite(leftPctRaw) ? leftPctRaw : 7));
+    const rightPct = Math.max(0, Math.min(70 - leftPct, Math.min(35, Number.isFinite(rightPctRaw) ? rightPctRaw : 7)));
     const topBlank = Number(order.stampData?.topOffsetPt) || Math.round((startPct / 100) * 841.89);
     const bottomBlank = Math.round((endPct / 100) * 841.89);
+    const leftBlank = Math.round((leftPct / 100) * 595.28);
+    const rightBlank = Math.round((rightPct / 100) * 595.28);
     const pdfBuffer = await generateLegalAgreementPdf(
       { ...order, overlayProvision: useOverlay },
       {
         overlayProvision: useOverlay,
         topBlankSpace: topBlank,
         bottomBlankSpace: bottomBlank,
+        leftBlankSpace: leftBlank,
+        rightBlankSpace: rightBlank,
         stampImageBase64: useOverlay ? (order.stampData?.scanUrl || order.stampData?.eStampPaperUrl) : undefined
       }
     );
@@ -765,12 +773,16 @@ app.post('/api/ai/draft-legal', async (req: Request, res: Response) => {
 
     const targetId = order.id || order.orderId;
     if (targetId) {
-      const idx = activeOrdersStore.findIndex((o) => o.id === targetId);
-      const mergedOrder = idx >= 0
+      let idx = activeOrdersStore.findIndex((o) => o.id === targetId);
+      let baseOrder = idx >= 0 ? activeOrdersStore[idx] : undefined;
+      if (!baseOrder && isNeonMainDocConfigured()) {
+        baseOrder = await getMainDocumentOrderByIdFromNeon(String(targetId)).catch(() => undefined);
+      }
+      const mergedOrder = baseOrder
         ? {
-            ...activeOrdersStore[idx],
+            ...baseOrder,
             legalData: {
-              ...(activeOrdersStore[idx].legalData || {}),
+              ...(baseOrder.legalData || {}),
               ...result.orderData.legalData
             },
             updatedAt: new Date().toISOString()
@@ -786,8 +798,10 @@ app.post('/api/ai/draft-legal', async (req: Request, res: Response) => {
           };
       if (idx >= 0) {
         activeOrdersStore[idx] = mergedOrder;
+      } else {
+        activeOrdersStore.unshift(mergedOrder);
       }
-      saveOrderToSupabase(mergedOrder).catch(() => {});
+      await saveOrderToSupabase(mergedOrder).catch(() => {});
     }
 
     return res.json({
@@ -2261,13 +2275,21 @@ app.post('/api/documents/overlay-stamp', async (req: Request, res: Response) => 
     topOffset,
     blankStartPercent,
     blankEndPercent,
+    leftPaddingPercent,
+    rightPaddingPercent,
+    leftOffset,
+    rightOffset,
     aiDetectedNotice,
     aiAnalyzed,
     order: fallbackOrder
   } = req.body;
 
-  // Find order in active store or accept passed snapshot
+  // Find order in active store, Neon, or accept passed snapshot
   let order = activeOrdersStore.find((o) => o.id === orderId);
+  if (!order && orderId && isNeonMainDocConfigured()) {
+    order = await getMainDocumentOrderByIdFromNeon(String(orderId)).catch(() => undefined);
+    if (order) activeOrdersStore.unshift(order);
+  }
   if (!order && fallbackOrder && fallbackOrder.id === orderId) {
     order = fallbackOrder;
     activeOrdersStore.unshift(order);
@@ -2285,10 +2307,17 @@ app.post('/api/documents/overlay-stamp', async (req: Request, res: Response) => 
 
     const startPct = Math.max(15, Math.min(88, Number(blankStartPercent) || 54));
     const endPct = Math.max(startPct + 8, Math.min(98, Number(blankEndPercent) || 94));
+    const leftPctRaw = Number.isFinite(Number(leftPaddingPercent)) ? Number(leftPaddingPercent) : 7;
+    const rightPctRaw = Number.isFinite(Number(rightPaddingPercent)) ? Number(rightPaddingPercent) : 7;
+    const leftPct = Math.max(0, Math.min(35, leftPctRaw));
+    const rightPct = Math.max(0, Math.min(70 - leftPct, Math.min(35, rightPctRaw)));
+
     const computedTopPt = Number(topOffset) || Math.round((startPct / 100) * 841.89);
     const computedBottomPt = Number(req.body?.bottomOffset) || Math.round((endPct / 100) * 841.89);
+    const computedLeftPt = Number.isFinite(Number(leftOffset)) ? Number(leftOffset) : Math.round((leftPct / 100) * 595.28);
+    const computedRightPt = Number.isFinite(Number(rightOffset)) ? Number(rightOffset) : Math.round((rightPct / 100) * 595.28);
 
-    // Generate PDF with exact Top/Bottom boundary zone and embedded e-Stamp scan on Page 1
+    // Generate PDF with exact 4-sided boundary zone and embedded e-Stamp scan on Page 1
     const pdfBuffer = await generateLegalAgreementPdf(
       {
         ...order,
@@ -2298,6 +2327,8 @@ app.post('/api/documents/overlay-stamp', async (req: Request, res: Response) => 
         overlayProvision: true,
         topBlankSpace: computedTopPt,
         bottomBlankSpace: computedBottomPt,
+        leftBlankSpace: computedLeftPt,
+        rightBlankSpace: computedRightPt,
         stampImageBase64: stampUrl || stampPaperImageBase64
       }
     );
@@ -2306,7 +2337,7 @@ app.post('/api/documents/overlay-stamp', async (req: Request, res: Response) => 
     const hostUrl = req.headers.host ? `${req.protocol}://${req.headers.host}` : '';
     const downloadUrl = uploadResult.url.startsWith('http') ? uploadResult.url : `${hostUrl}${uploadResult.url}`;
 
-    // Update order with overlaid PDF & layout offsets
+    // Update order with overlaid PDF & 4-sided layout offsets
     order.stampData = {
       ...(order.stampData || {}),
       pdfUrl: downloadUrl,
@@ -2317,7 +2348,11 @@ app.post('/api/documents/overlay-stamp', async (req: Request, res: Response) => 
       eStampPaperUrl: stampUrl || stampPaperImageBase64 || order.stampData?.eStampPaperUrl,
       blankStartPercent: startPct,
       blankEndPercent: endPct,
+      leftPaddingPercent: leftPct,
+      rightPaddingPercent: rightPct,
       topOffsetPt: computedTopPt,
+      leftOffsetPt: computedLeftPt,
+      rightOffsetPt: computedRightPt,
       aiDetectedNotice: aiDetectedNotice || order.stampData?.aiDetectedNotice,
       aiAnalyzed: Boolean(aiAnalyzed ?? order.stampData?.aiAnalyzed)
     };

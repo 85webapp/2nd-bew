@@ -667,7 +667,23 @@ export default async function handler(req, res) {
         sourceData.category === 'registration' || (sourceData.registrationData && !sourceData.legalData)
           ? 'registration'
           : 'legal';
+      const cleanParty1Overlay = {};
+      if (party1 && typeof party1 === 'object') {
+        for (const [pk, pv] of Object.entries(party1)) {
+          if (typeof pv === 'string') {
+            const tr = pv.trim();
+            if (!tr || /^(client|customer|n\/a|na|unknown|none|null|undefined|not provided|not filled|-+|_+)$/i.test(tr)) {
+              continue;
+            }
+          }
+          if (pv !== undefined && pv !== null && pv !== '') {
+            cleanParty1Overlay[pk] = pv;
+          }
+        }
+      }
+
       const enrichedParty1 = {
+        ...cleanParty1Overlay,
         fullName: clientName,
         phone: clientPhone,
         email: clientEmail,
@@ -702,8 +718,7 @@ export default async function handler(req, res) {
           : {}),
         ...(pickNonGenericName(party1.entityType, blockHints.entitytype)
           ? { entityType: pickNonGenericName(party1.entityType, blockHints.entitytype) }
-          : {}),
-        ...party1
+          : {})
       };
 
       const structuredBlocks =
@@ -882,7 +897,7 @@ export default async function handler(req, res) {
         ? saveConsentProofToSecondSupabase(consentProof)
         : Promise.resolve({ saved: false, error: null }),
       process.env.GEMINI_API_KEY?.trim()
-        ? structureLegalDraftWithGemini(decryptedData, { timeoutMs: 4200, singleAttempt: true })
+        ? structureLegalDraftWithGemini(decryptedData, { timeoutMs: 5500, singleAttempt: true })
         : Promise.resolve({ aiFormatted: false, orderData: decryptedData }),
       rawPhoto
         ? uploadMedia(rawPhoto, `ctc_photo_${resolvedInitialOrderId}`)

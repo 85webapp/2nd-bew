@@ -383,7 +383,7 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
               disabled={isDeleting}
               className="w-4 h-4 rounded border-slate-300 text-red-600 focus:ring-red-500"
             />
-            <span>Also remove matching consent proof records from Proof DB (PROOF_DATABASE_URL • consent_proof_logs)</span>
+            <span>Also remove matching consent proof records</span>
           </label>
 
           <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
