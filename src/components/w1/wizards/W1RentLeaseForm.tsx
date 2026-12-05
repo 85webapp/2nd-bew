@@ -37,6 +37,7 @@ import {
   TOPIC_DIVIDER_CLASS,
 } from '../OptionControl';
 import { W1FileSlot } from './W1GstNocForm';
+import { W1PricingSummaryCard } from '../W1PricingSummaryCard';
 
 interface W1RentLeaseFormProps {
   value: W1RentLeaseState;
@@ -2166,6 +2167,14 @@ export const W1RentLeaseForm: React.FC<W1RentLeaseFormProps> = ({
               </div>
             </div>
           )}
+
+          <W1PricingSummaryCard
+            selectedState={value.selectedState}
+            stampValue={activeStampValue}
+            deliveryPreference={value.deliveryPreference}
+            isUnilateral={false}
+            savedPricing={value.pricing}
+          />
         </div>
       </div>
     </div>

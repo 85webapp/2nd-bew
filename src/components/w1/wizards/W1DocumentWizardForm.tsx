@@ -33,6 +33,7 @@ import { WitnessDetailsCard } from '../WitnessDetailsCard';
 import { AutoExpandTextarea } from '../AutoExpandTextarea';
 import { CircleIndicator, TOPIC_DIVIDER_CLASS } from '../OptionControl';
 import { W1FileSlot } from './W1GstNocForm';
+import { W1PricingSummaryCard } from '../W1PricingSummaryCard';
 
 import { AddressProofAffidavitPage4 } from '../page4/AddressProofAffidavitPage4';
 import { AntiRaggingAffidavitPage4 } from '../page4/AntiRaggingAffidavitPage4';
@@ -173,10 +174,14 @@ export const W1DocumentWizardForm: React.FC<W1DocumentWizardFormProps> = ({
     [value.firstPartyDobOrAge]
   );
 
+  const hasPopulatedGuardian = Boolean(
+    value.minorGuardianDetails?.guardianDeclared ||
+      value.minorGuardianDetails?.father?.name ||
+      value.minorGuardianDetails?.mother?.name
+  );
   const isMinorGuardianFlow =
     (isNameChangeForm || isDobCorrectionForm) &&
-    firstPartyAge !== null &&
-    firstPartyAge < 18;
+    ((firstPartyAge !== null && firstPartyAge < 18) || hasPopulatedGuardian);
   const isAntiRaggingMinorStudent =
     isAntiRaggingForm && firstPartyAge !== null && firstPartyAge < 18;
 
@@ -1861,6 +1866,20 @@ export const W1DocumentWizardForm: React.FC<W1DocumentWizardFormProps> = ({
 
           {value.deliveryPreference !== 'digital' && (
             <div className="space-y-3 pt-2">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Recipient Name <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  readOnly={readOnly}
+                  tabIndex={readOnly ? -1 : undefined}
+                  value={value.shippingRecipientName || ''}
+                  onChange={(e) => update('shippingRecipientName', e.target.value)}
+                  placeholder={getPlaceholder('Full name of person receiving courier')}
+                  className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-900"
+                />
+              </div>
               <AddressFieldGroup
                 label="Doorstep Courier Shipping Address"
                 defaultState={value.selectedState}
@@ -1901,6 +1920,14 @@ export const W1DocumentWizardForm: React.FC<W1DocumentWizardFormProps> = ({
               </div>
             </div>
           )}
+
+          <W1PricingSummaryCard
+            selectedState={value.selectedState}
+            stampValue={activeStampValue}
+            deliveryPreference={value.deliveryPreference}
+            isUnilateral={isUnilateral}
+            savedPricing={value.pricing}
+          />
         </div>
       </div>
     </div>

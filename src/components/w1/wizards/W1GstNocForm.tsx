@@ -33,6 +33,7 @@ import {
   useW1Mode,
 } from '../w1Metadata';
 import { W1GstNocState } from '../orderFormTypes';
+import { W1PricingSummaryCard } from '../W1PricingSummaryCard';
 
 interface FileSlotProps {
   label: string;
@@ -1229,6 +1230,20 @@ export const W1GstNocForm: React.FC<Props> = ({ value, onChange }) => {
               <strong>Tax Liability Indemnity:</strong> All commercial taxes, GST liabilities, and penalties remain solely with the tenant/grantee, not the property owner.
             </span>
           </label>
+
+          <label className={optionCardClass(value.clauseSubmeterConsent, readOnly ? 'cursor-default' : '', true)}>
+            <input
+              type="checkbox"
+              checked={value.clauseSubmeterConsent}
+              onChange={(e) => update('clauseSubmeterConsent', e.target.checked)}
+              className="sr-only"
+            />
+            <CircleIndicator checked={value.clauseSubmeterConsent} className="mt-0.5" />
+            <span className="text-xs text-slate-700">
+              <strong>Utility Sub-Meter Consent</strong>{' '}
+              <span className="text-slate-400 font-normal">(Optional)</span>: Landlord permits installation of a separate commercial electricity/water sub-meter at tenant&apos;s expense.
+            </span>
+          </label>
         </div>
 
         <div className={TOPIC_DIVIDER_CLASS}>
@@ -1426,6 +1441,14 @@ export const W1GstNocForm: React.FC<Props> = ({ value, onChange }) => {
             </div>
           </div>
         )}
+
+        <W1PricingSummaryCard
+          selectedState={value.selectedState}
+          stampValue={activeStampValue}
+          deliveryPreference={value.deliveryPreference}
+          isUnilateral={true}
+          savedPricing={value.pricing}
+        />
       </div>
     </div>
   );

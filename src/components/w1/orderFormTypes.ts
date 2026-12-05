@@ -189,9 +189,19 @@ export interface W1DocumentWizardState {
   witness1: W1WitnessState;
   witness2: W1WitnessState;
   deliveryPreference: 'digital' | 'physical' | 'hybrid';
+  shippingRecipientName?: string;
   shippingAddress: string;
   shippingPincode: string;
   shippingPhone: string;
+  pricing?: {
+    stamp?: number;
+    effectiveStamp?: number;
+    eSign?: number;
+    govtPurchasing?: number;
+    platformFee?: number;
+    courierFee?: number;
+    totalPayable?: number;
+  } | null;
 
   additionalFields: AdditionalFieldItem[];
 }
@@ -306,6 +316,15 @@ export interface W1RentLeaseState {
   shippingAddress: string;
   shippingPincode: string;
   shippingPhone: string;
+  pricing?: {
+    stamp?: number;
+    effectiveStamp?: number;
+    eSign?: number;
+    govtPurchasing?: number;
+    platformFee?: number;
+    courierFee?: number;
+    totalPayable?: number;
+  } | null;
 
   additionalFields: AdditionalFieldItem[];
 }
@@ -377,6 +396,10 @@ export interface W1CommercialNocState {
   clauseSignboard: boolean;
   clauseBooks: boolean;
   clauseStructural: boolean;
+  clauseFssai: boolean;
+  clauseFireSafety: boolean;
+  clauseHealthTrade: boolean;
+  meterLoadConsent: boolean;
   nocDuration: string;
   customNocDuration: string;
   sublettingPermission: 'Not Allowed' | 'Allowed' | '';
@@ -392,6 +415,15 @@ export interface W1CommercialNocState {
   shippingAddress: string;
   shippingPincode: string;
   shippingPhone: string;
+  pricing?: {
+    stamp?: number;
+    effectiveStamp?: number;
+    eSign?: number;
+    govtPurchasing?: number;
+    platformFee?: number;
+    courierFee?: number;
+    totalPayable?: number;
+  } | null;
 
   additionalFields: AdditionalFieldItem[];
 }
@@ -459,6 +491,7 @@ export interface W1GstNocState {
   clauseRule18Banner: boolean;
   clauseSec35Books: boolean;
   clauseTaxIndemnity: boolean;
+  clauseSubmeterConsent: boolean;
   agreementValidity: AgreementValidityValue;
   signatoryAuthorized: boolean;
   customGstClauses: W1CustomClause[];
@@ -468,6 +501,15 @@ export interface W1GstNocState {
   shippingAddress: string;
   shippingPincode: string;
   shippingPhone: string;
+  pricing?: {
+    stamp?: number;
+    effectiveStamp?: number;
+    eSign?: number;
+    govtPurchasing?: number;
+    platformFee?: number;
+    courierFee?: number;
+    totalPayable?: number;
+  } | null;
 
   additionalFields: AdditionalFieldItem[];
 }
@@ -641,9 +683,11 @@ export function createDefaultDocumentWizardState(
     witness1: createEmptyWitness(),
     witness2: createEmptyWitness(),
     deliveryPreference: 'digital',
+    shippingRecipientName: '',
     shippingAddress: '',
     shippingPincode: '',
     shippingPhone: '',
+    pricing: null,
 
     additionalFields: [],
   };
@@ -758,6 +802,7 @@ export function createDefaultRentLeaseState(
     shippingAddress: '',
     shippingPincode: '',
     shippingPhone: '',
+    pricing: null,
 
     additionalFields: [],
   };
@@ -829,6 +874,10 @@ export function createDefaultCommercialNocState(
     clauseSignboard: false,
     clauseBooks: false,
     clauseStructural: false,
+    clauseFssai: false,
+    clauseFireSafety: false,
+    clauseHealthTrade: false,
+    meterLoadConsent: false,
     nocDuration: 'Co-terminus with Tenancy',
     customNocDuration: '',
     sublettingPermission: 'Not Allowed',
@@ -843,6 +892,7 @@ export function createDefaultCommercialNocState(
     shippingAddress: '',
     shippingPincode: '',
     shippingPhone: '',
+    pricing: null,
 
     additionalFields: [],
   };
@@ -910,6 +960,7 @@ export function createDefaultGstNocState(
     clauseRule18Banner: false,
     clauseSec35Books: false,
     clauseTaxIndemnity: false,
+    clauseSubmeterConsent: false,
     agreementValidity: { ...DEFAULT_AGREEMENT_VALIDITY },
     signatoryAuthorized: false,
     customGstClauses: [],
@@ -918,6 +969,7 @@ export function createDefaultGstNocState(
     shippingAddress: '',
     shippingPincode: '',
     shippingPhone: '',
+    pricing: null,
 
     additionalFields: [],
   };

@@ -34,6 +34,7 @@ import {
   TOPIC_DIVIDER_CLASS,
 } from '../OptionControl';
 import { W1FileSlot } from './W1GstNocForm';
+import { W1PricingSummaryCard } from '../W1PricingSummaryCard';
 
 interface W1CommercialNocFormProps {
   value: W1CommercialNocState;
@@ -92,11 +93,18 @@ const NATURE_OF_OPERATIONS_OPTIONS = [
 const STAMP_DENOMINATIONS = [10, 20, 100, 200, 500, 1000];
 
 const NOC_DURATION_OPTIONS = [
+  '1 Month',
+  '2 Months',
+  '3 Months',
+  '6 Months',
   'Co-terminus with Tenancy',
+  'Until Lease Validity',
   '11 Months',
   '1 Year',
+  '2 Years',
   '3 Years',
   '5 Years',
+  'Forever (until cancelled in writing)',
   'Custom',
 ];
 
@@ -1239,6 +1247,66 @@ export const W1CommercialNocForm: React.FC<W1CommercialNocFormProps> = ({
               interior partitions, signage, and cabling without altering load-bearing walls.
             </span>
           </label>
+
+          <label className={optionCardClass(value.clauseFssai, readOnly ? 'cursor-default' : '', true)}>
+            <input
+              type="checkbox"
+              checked={value.clauseFssai}
+              onChange={(e) => update('clauseFssai', e.target.checked)}
+              className="sr-only"
+            />
+            <CircleIndicator checked={value.clauseFssai} className="mt-0.5" />
+            <span className="text-xs text-slate-700">
+              <strong>FSSAI Food Safety License NOC</strong>{' '}
+              <span className="text-slate-400 font-normal">(Optional)</span>: Consent for food
+              business licensing and FSSAI compliance at the premises.
+            </span>
+          </label>
+
+          <label className={optionCardClass(value.clauseFireSafety, readOnly ? 'cursor-default' : '', true)}>
+            <input
+              type="checkbox"
+              checked={value.clauseFireSafety}
+              onChange={(e) => update('clauseFireSafety', e.target.checked)}
+              className="sr-only"
+            />
+            <CircleIndicator checked={value.clauseFireSafety} className="mt-0.5" />
+            <span className="text-xs text-slate-700">
+              <strong>Fire &amp; Life Safety Clearance</strong>{' '}
+              <span className="text-slate-400 font-normal">(Optional)</span>: Tenant may install
+              fire safety equipment and obtain Fire Department NOC if applicable.
+            </span>
+          </label>
+
+          <label className={optionCardClass(value.clauseHealthTrade, readOnly ? 'cursor-default' : '', true)}>
+            <input
+              type="checkbox"
+              checked={value.clauseHealthTrade}
+              onChange={(e) => update('clauseHealthTrade', e.target.checked)}
+              className="sr-only"
+            />
+            <CircleIndicator checked={value.clauseHealthTrade} className="mt-0.5" />
+            <span className="text-xs text-slate-700">
+              <strong>Municipal Health &amp; Trade License NOC</strong>{' '}
+              <span className="text-slate-400 font-normal">(Optional)</span>: Consent for municipal
+              health trade license and sanitation inspection.
+            </span>
+          </label>
+
+          <label className={optionCardClass(value.meterLoadConsent, readOnly ? 'cursor-default' : '', true)}>
+            <input
+              type="checkbox"
+              checked={value.meterLoadConsent}
+              onChange={(e) => update('meterLoadConsent', e.target.checked)}
+              className="sr-only"
+            />
+            <CircleIndicator checked={value.meterLoadConsent} className="mt-0.5" />
+            <span className="text-xs text-slate-700">
+              <strong>Electricity Meter / Load Enhancement Consent</strong>{' '}
+              <span className="text-slate-400 font-normal">(Optional)</span>: Permission to apply
+              for commercial electricity sub-meter or sanctioned load enhancement at tenant&apos;s cost.
+            </span>
+          </label>
         </div>
 
         <div className={`${TOPIC_DIVIDER_CLASS} grid grid-cols-1 sm:grid-cols-3 gap-3`}>
@@ -1299,6 +1367,9 @@ export const W1CommercialNocForm: React.FC<W1CommercialNocFormProps> = ({
               value={value.propertyTaxEscalation}
               onChange={(val) => update('propertyTaxEscalation', val)}
               options={[
+                'Fully Paid by Landlord',
+                'Reimbursed by Tenant',
+                'Divided on Pro-rata Basis',
                 'Borne by Landlord',
                 'Borne by Tenant (Commercial Differential)',
                 '50-50% Shared',
@@ -1589,6 +1660,14 @@ export const W1CommercialNocForm: React.FC<W1CommercialNocFormProps> = ({
               </div>
             </div>
           )}
+
+          <W1PricingSummaryCard
+            selectedState={value.selectedState}
+            stampValue={activeStampValue}
+            deliveryPreference={value.deliveryPreference}
+            isUnilateral={false}
+            savedPricing={value.pricing}
+          />
         </div>
       </div>
     </div>

@@ -358,9 +358,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <h2 className="text-sm sm:text-base font-bold text-slate-900">
                   Final Documents &amp; System
                 </h2>
-                <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
-                  {finalDocumentOrders.length} Stamped Ready
-                </span>
               </div>
               <p className="text-xs text-slate-500 leading-relaxed">
                 View orders with uploaded e-Stamp paper, match Page 1 overlays, download final PDFs, and print A4 sheets.
@@ -374,10 +371,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <button
           type="button"
           onClick={() => setActiveSection('proof')}
-          className="w-full text-left bg-white hover:bg-emerald-50/30 border border-slate-200 hover:border-emerald-400 rounded-2xl p-5 shadow-xs transition-all flex items-center justify-between gap-4 cursor-pointer group"
+          className="w-full text-left bg-white hover:bg-blue-50/30 border border-slate-200 hover:border-blue-400 rounded-2xl p-5 shadow-xs transition-all flex items-center justify-between gap-4 cursor-pointer group"
         >
           <div className="flex items-start gap-4 min-w-0">
-            <div className="w-11 h-11 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center shrink-0">
+            <div className="w-11 h-11 rounded-xl bg-blue-50 border border-blue-200 text-blue-600 flex items-center justify-center shrink-0">
               <FileCheck2 className="w-5 h-5" />
             </div>
             <div className="min-w-0 space-y-1">
@@ -385,26 +382,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <h2 className="text-sm sm:text-base font-bold text-slate-900">
                   Proof
                 </h2>
-                <span className="text-[11px] font-bold text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-md">
-                  Consent Audit Logs
-                </span>
               </div>
               <p className="text-xs text-slate-500 leading-relaxed">
                 Search customer consent proof records, inspect declaration hashes and timestamps, and download proof certificates.
               </p>
             </div>
           </div>
-          <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-emerald-600 group-hover:translate-x-0.5 transition-all shrink-0" />
+          <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-blue-600 group-hover:translate-x-0.5 transition-all shrink-0" />
         </button>
 
         {/* 3. Delete */}
         <button
           type="button"
           onClick={() => setActiveSection('delete')}
-          className="w-full text-left bg-white hover:bg-red-50/30 border border-slate-200 hover:border-red-400 rounded-2xl p-5 shadow-xs transition-all flex items-center justify-between gap-4 cursor-pointer group"
+          className="w-full text-left bg-white hover:bg-blue-50/30 border border-slate-200 hover:border-blue-400 rounded-2xl p-5 shadow-xs transition-all flex items-center justify-between gap-4 cursor-pointer group"
         >
           <div className="flex items-start gap-4 min-w-0">
-            <div className="w-11 h-11 rounded-xl bg-red-50 border border-red-200 text-red-600 flex items-center justify-center shrink-0">
+            <div className="w-11 h-11 rounded-xl bg-blue-50 border border-blue-200 text-blue-600 flex items-center justify-center shrink-0">
               <Trash2 className="w-5 h-5" />
             </div>
             <div className="min-w-0 space-y-1">
@@ -412,16 +406,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <h2 className="text-sm sm:text-base font-bold text-slate-900">
                   Delete Data
                 </h2>
-                <span className="text-[11px] font-bold text-red-700 bg-red-50 border border-red-200 px-2 py-0.5 rounded-md">
-                  2-Step Confirmation
-                </span>
               </div>
               <p className="text-xs text-slate-500 leading-relaxed">
                 Permanently remove selected order records or clear all stored entries safely while keeping database structure intact.
               </p>
             </div>
           </div>
-          <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-red-600 group-hover:translate-x-0.5 transition-all shrink-0" />
+          <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-blue-600 group-hover:translate-x-0.5 transition-all shrink-0" />
         </button>
       </div>
     </div>

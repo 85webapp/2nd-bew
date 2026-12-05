@@ -617,7 +617,7 @@ export function getDocumentIdRule(docTitle: string): DocumentIdRule {
   if (t.includes('name change') || t.includes('address proof') || t.includes('date of birth')) {
     return { pan: 'optional', panMandatoryMinAge: 18, secondPartyPan: 'optional', requireWitnesses: false };
   }
-  if (t.includes('affidavit') || t.includes('declaration letter')) {
+  if (t.includes('affidavit') || t.includes('declaration letter') || t.includes('proprietorship')) {
     return { pan: 'optional', secondPartyPan: 'optional', requireWitnesses: false };
   }
   if (t.includes('used electronic') || t.includes('old vehicle')) {
@@ -625,3 +625,58 @@ export function getDocumentIdRule(docTitle: string): DocumentIdRule {
   }
   return { pan: 'mandatory', secondPartyPan: 'mandatory', requireWitnesses: true };
 }
+
+export interface W1PricingBreakdown {
+  stamp: number;
+  eSign: number;
+  govtPurchasing: number;
+  platformFee: number;
+  courierFee: number;
+  totalPayable: number;
+}
+
+export function calculateW1Pricing(
+  stampValue: number,
+  deliveryPreference: 'digital' | 'physical' | 'hybrid',
+  isUnilateral: boolean,
+  savedPricing?: Partial<W1PricingBreakdown & { effectiveStamp?: number }> | null
+): W1PricingBreakdown {
+  const stamp = Math.max(0, Math.round(Number(stampValue) || 0));
+  const eSign = isUnilateral ? 35 : 70;
+  const govtPurchasing = isUnilateral ? 20 : 40;
+  const platformFee = 49;
+  const courierFee = deliveryPreference === 'digital' ? 0 : 50;
+
+  if (
+    savedPricing &&
+    typeof savedPricing.totalPayable === 'number' &&
+    savedPricing.totalPayable > 0
+  ) {
+    const savedStamp = Number(savedPricing.stamp ?? savedPricing.effectiveStamp ?? stamp);
+    const savedCourier = Number(savedPricing.courierFee ?? courierFee);
+    if (savedStamp === stamp && savedCourier === courierFee) {
+      return {
+        stamp,
+        eSign: Number(savedPricing.eSign ?? eSign),
+        govtPurchasing: Number(savedPricing.govtPurchasing ?? govtPurchasing),
+        platformFee: Number(savedPricing.platformFee ?? platformFee),
+        courierFee,
+        totalPayable: Number(savedPricing.totalPayable),
+      };
+    }
+  }
+
+  const rawTotal = stamp + eSign + govtPurchasing + platformFee + courierFee;
+  const rem = rawTotal % 10;
+  const totalPayable = rem === 9 ? rawTotal : rawTotal + ((9 - rem + 10) % 10);
+
+  return {
+    stamp,
+    eSign,
+    govtPurchasing,
+    platformFee,
+    courierFee,
+    totalPayable,
+  };
+}
+
