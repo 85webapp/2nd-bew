@@ -10,6 +10,45 @@
   }
 }
 
+:root {
+  color-scheme: light;
+}
+
+.topic-taper-divider {
+  position: relative;
+}
+
+.topic-taper-divider::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3.5px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(203, 213, 225, 0.35) 0%,
+    rgba(148, 163, 184, 0.85) 50%,
+    rgba(203, 213, 225, 0.35) 100%
+  );
+  clip-path: polygon(0% 42%, 50% 0%, 100% 42%, 100% 58%, 50% 100%, 0% 58%);
+}
+
+input[type="date"],
+input[type="datetime-local"],
+input[type="month"],
+input[type="time"] {
+  color-scheme: light;
+  background-color: #ffffff;
+  color: #0f172a;
+}
+
+input[type="date"]::-webkit-calendar-picker-indicator {
+  color-scheme: light;
+  cursor: pointer;
+}
+
 /* Legal Document Typography */
 .font-legal {
   font-family: "Times New Roman", "Georgia", Cambria, serif;
