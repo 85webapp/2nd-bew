@@ -2,9 +2,10 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Edit Tab Component — Complete Website 1 Form-UI Editor
- * Allows searching/filtering orders and editing every submitted and optional field
- * inside the exact Website 1 Form UI, saving directly to Website 2's database.
+ * Edit Tab Component — Part-by-Part Question & Answer Editor
+ * - Displays exact document/form title at the top (editable).
+ * - Renders each part/step cleanly with Question -> Answer rows.
+ * - Allows editing BOTH Question titles and Answers directly and saving to Neon PostgreSQL.
  */
 
 import React, { useState } from 'react';
@@ -12,11 +13,10 @@ import { Order } from '../types';
 import { formatDateStandard } from '../utils/dateTime';
 import { REQUEST_GROUP_IDS } from '../utils/templates';
 import {
-  hydrateOrderToW1State,
-  serializeW1StateToOrder,
-} from './w1/orderFormAdapter';
-import { W1FormState } from './w1/orderFormTypes';
-import { W1OrderFormRenderer } from './w1/W1OrderFormRenderer';
+  QaDocument,
+  extractOrderQaDocument,
+  applyQaEditsToOrder
+} from '../utils/qaPayloadUtils';
 import {
   ArrowLeft,
   Check,
@@ -25,11 +25,13 @@ import {
   Loader2,
   Pencil,
   Phone,
+  Plus,
   RotateCcw,
   Save,
   Search,
   Sparkles,
-  User,
+  Trash2,
+  User
 } from 'lucide-react';
 
 interface EditViewProps {
@@ -45,8 +47,6 @@ export const EditView: React.FC<EditViewProps> = ({
   onSelectOrder,
   onSaveOrder,
 }) => {
-  const editableOrders = orders;
-
   const [categoryFilter, setCategoryFilter] = useState<
     | 'all'
     | 'requests'
@@ -60,7 +60,7 @@ export const EditView: React.FC<EditViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
 
   const [activeEditingOrder, setActiveEditingOrder] = useState<Order | null>(null);
-  const [w1Draft, setW1Draft] = useState<W1FormState | null>(null);
+  const [qaDraft, setQaDraft] = useState<QaDocument | null>(null);
   const [isSaved, setIsSaved] = useState(false);
   const [isAiDrafting, setIsAiDrafting] = useState(false);
   const [aiDraftFeedback, setAiDraftFeedback] = useState<{
@@ -68,7 +68,7 @@ export const EditView: React.FC<EditViewProps> = ({
     text: string;
   } | null>(null);
 
-  const filteredOrders = editableOrders
+  const filteredOrders = orders
     .filter((order) => {
       if (categoryFilter === 'requests') {
         const isReq =
@@ -111,48 +111,134 @@ export const EditView: React.FC<EditViewProps> = ({
   const handleOpenEdit = (order: Order) => {
     setActiveEditingOrder(order);
     onSelectOrder(order);
-    setW1Draft(hydrateOrderToW1State(order));
+    setQaDraft(extractOrderQaDocument(order));
     setIsSaved(false);
     setAiDraftFeedback(null);
   };
 
   const handleCloseEdit = () => {
     setActiveEditingOrder(null);
-    setW1Draft(null);
+    setQaDraft(null);
     setAiDraftFeedback(null);
   };
 
   const handleSaveFullOrder = () => {
-    if (!activeEditingOrder || !w1Draft) return;
-    const updatedOrder = serializeW1StateToOrder(activeEditingOrder, w1Draft);
+    if (!activeEditingOrder || !qaDraft) return;
+    const updatedOrder = applyQaEditsToOrder(activeEditingOrder, qaDraft);
     onSaveOrder(updatedOrder);
     setActiveEditingOrder(updatedOrder);
+    setQaDraft(extractOrderQaDocument(updatedOrder));
     setIsSaved(true);
     setTimeout(() => setIsSaved(false), 2500);
   };
 
-  if (activeEditingOrder && w1Draft) {
-    const syncedPreviewOrder = serializeW1StateToOrder(activeEditingOrder, w1Draft);
+  const handleUpdateDocTitle = (title: string) => {
+    if (!qaDraft) return;
+    setQaDraft({ ...qaDraft, title });
+  };
+
+  const handleUpdateSectionTitle = (secIdx: number, title: string) => {
+    if (!qaDraft) return;
+    const nextSections = qaDraft.sections.map((sec, idx) =>
+      idx === secIdx ? { ...sec, title } : sec
+    );
+    setQaDraft({ ...qaDraft, sections: nextSections });
+  };
+
+  const handleUpdateItem = (
+    secIdx: number,
+    itemIdx: number,
+    field: 'question' | 'answer',
+    value: string
+  ) => {
+    if (!qaDraft) return;
+    const nextSections = qaDraft.sections.map((sec, sIdx) => {
+      if (sIdx !== secIdx) return sec;
+      return {
+        ...sec,
+        items: sec.items.map((it, iIdx) =>
+          iIdx === itemIdx ? { ...it, [field]: value } : it
+        ),
+      };
+    });
+    setQaDraft({ ...qaDraft, sections: nextSections });
+  };
+
+  const handleAddItem = (secIdx: number) => {
+    if (!qaDraft) return;
+    const nextSections = qaDraft.sections.map((sec, sIdx) => {
+      if (sIdx !== secIdx) return sec;
+      return {
+        ...sec,
+        items: [
+          ...sec.items,
+          {
+            id: `${sec.id}_custom_${Date.now()}`,
+            question: '',
+            answer: '',
+          },
+        ],
+      };
+    });
+    setQaDraft({ ...qaDraft, sections: nextSections });
+  };
+
+  const handleRemoveItem = (secIdx: number, itemIdx: number) => {
+    if (!qaDraft) return;
+    const nextSections = qaDraft.sections.map((sec, sIdx) => {
+      if (sIdx !== secIdx) return sec;
+      return {
+        ...sec,
+        items: sec.items.filter((_, iIdx) => iIdx !== itemIdx),
+      };
+    });
+    setQaDraft({ ...qaDraft, sections: nextSections });
+  };
+
+  const handleAddPart = () => {
+    if (!qaDraft) return;
+    const nextNum = qaDraft.sections.length + 1;
+    setQaDraft({
+      ...qaDraft,
+      sections: [
+        ...qaDraft.sections,
+        {
+          id: `part_${nextNum}_${Date.now()}`,
+          title: `Additional Part ${nextNum}`,
+          items: [
+            {
+              id: `part_${nextNum}_item_${Date.now()}`,
+              question: '',
+              answer: '',
+            },
+          ],
+        },
+      ],
+    });
+  };
+
+  if (activeEditingOrder && qaDraft) {
+    const syncedPreviewOrder = applyQaEditsToOrder(activeEditingOrder, qaDraft);
 
     return (
-      <div className="space-y-5 pb-24 max-w-5xl mx-auto">
+      <div className="space-y-5 pb-24 max-w-4xl mx-auto">
         {/* Top Sticky Save Header */}
-        <div className="bg-white rounded-xl border border-gray-200 p-4 shadow-xs flex flex-wrap items-center justify-between gap-3 sticky top-14 z-20">
-          <div className="flex items-center gap-3">
+        <div className="bg-white rounded-xl border border-gray-200 p-4 shadow-xs flex flex-wrap items-center justify-between gap-3 sticky top-16 z-20">
+          <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={handleCloseEdit}
-              className="flex items-center gap-1.5 text-xs font-bold text-slate-700 hover:text-blue-600 bg-slate-100 hover:bg-slate-200 px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 text-xs font-bold text-slate-700 hover:text-blue-600 bg-slate-100 hover:bg-slate-200 px-3 py-1.5 rounded-lg transition-colors cursor-pointer shrink-0"
             >
               <ArrowLeft className="w-4 h-4" />
               <span>Back to Orders</span>
             </button>
-            <div>
-              <h2 className="text-sm sm:text-base font-black text-slate-900 uppercase">
-                {syncedPreviewOrder.formName || activeEditingOrder.formName}
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-black text-slate-900 uppercase truncate">
+                {qaDraft.title || activeEditingOrder.formName}
               </h2>
               <p className="text-[11px] text-slate-500 font-mono">
-                Order ID: {activeEditingOrder.id} • Interactive Form Editor
+                Order ID: {activeEditingOrder.id} • Question &amp; Answer Editor
               </p>
             </div>
           </div>
@@ -191,7 +277,6 @@ export const EditView: React.FC<EditViewProps> = ({
                     updatedAt: new Date().toISOString(),
                   };
                   setActiveEditingOrder(updatedWithAi);
-                  setW1Draft(hydrateOrderToW1State(updatedWithAi));
                   onSaveOrder(updatedWithAi);
                   setAiDraftFeedback({
                     type: 'success',
@@ -225,7 +310,7 @@ export const EditView: React.FC<EditViewProps> = ({
 
             <button
               type="button"
-              onClick={() => setW1Draft(hydrateOrderToW1State(activeEditingOrder))}
+              onClick={() => setQaDraft(extractOrderQaDocument(activeEditingOrder))}
               className="p-2 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg border border-gray-200 transition-colors cursor-pointer"
               title="Reset to Last Saved Values"
             >
@@ -259,16 +344,139 @@ export const EditView: React.FC<EditViewProps> = ({
           </div>
         )}
 
-        {/* Website 1 Exact Multi-Section Form UI */}
-        <W1OrderFormRenderer
-          state={w1Draft}
-          mode="edit"
-          onChange={setW1Draft}
-          orderId={activeEditingOrder.id}
-        />
+        {/* Editable Document / Form Title Header */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-2xs space-y-2">
+          <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500">
+            Document / Form Title
+          </label>
+          <input
+            type="text"
+            value={qaDraft.title}
+            onChange={(e) => handleUpdateDocTitle(e.target.value)}
+            placeholder="Enter Document / Agreement / Affidavit Title..."
+            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm sm:text-base font-bold text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+          />
+        </div>
 
-        {/* Bottom Save Button */}
-        <div className="max-w-4xl mx-auto flex justify-end pt-2">
+        {/* Part-by-Part Question & Answer Editor Cards */}
+        <div className="space-y-5">
+          {qaDraft.sections.map((section, secIdx) => (
+            <section
+              key={section.id}
+              className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden"
+            >
+              {/* Editable Part Header */}
+              <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 flex-1 min-w-[220px]">
+                  <span className="inline-flex items-center justify-center px-2.5 py-1 rounded-md bg-blue-600 text-white text-[11px] font-bold tracking-wide shrink-0">
+                    Part {secIdx + 1}
+                  </span>
+                  <input
+                    type="text"
+                    value={section.title}
+                    onChange={(e) => handleUpdateSectionTitle(secIdx, e.target.value)}
+                    placeholder={`Part ${secIdx + 1} Title`}
+                    className="flex-1 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleAddItem(secIdx)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 transition-colors cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Q&amp;A</span>
+                </button>
+              </div>
+
+              {/* Editable Question -> Answer Rows */}
+              <div className="divide-y divide-slate-100">
+                {section.items.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-500">
+                    No items in this part yet. Click &ldquo;Add Q&amp;A&rdquo; above to add a question and answer.
+                  </div>
+                ) : (
+                  section.items.map((item, itemIdx) => {
+                    const useMultiline =
+                      item.answer.includes('\n') || item.answer.length > 75;
+                    return (
+                      <div
+                        key={item.id}
+                        className="p-4 sm:px-5 sm:py-4 grid grid-cols-1 md:grid-cols-12 gap-3 items-start bg-white"
+                      >
+                        <div className="md:col-span-5">
+                          <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
+                            Question
+                          </label>
+                          <input
+                            type="text"
+                            value={item.question}
+                            onChange={(e) =>
+                              handleUpdateItem(secIdx, itemIdx, 'question', e.target.value)
+                            }
+                            placeholder="Enter question label..."
+                            className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs sm:text-[13px] font-semibold text-slate-800 bg-slate-50/70 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                          />
+                        </div>
+
+                        <div className="md:col-span-6">
+                          <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
+                            Answer
+                          </label>
+                          {useMultiline ? (
+                            <textarea
+                              rows={Math.min(Math.max(item.answer.split('\n').length + 1, 2), 6)}
+                              value={item.answer}
+                              onChange={(e) =>
+                                handleUpdateItem(secIdx, itemIdx, 'answer', e.target.value)
+                              }
+                              placeholder="Enter answer..."
+                              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 resize-y"
+                            />
+                          ) : (
+                            <input
+                              type="text"
+                              value={item.answer}
+                              onChange={(e) =>
+                                handleUpdateItem(secIdx, itemIdx, 'answer', e.target.value)
+                              }
+                              placeholder="Enter answer..."
+                              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            />
+                          )}
+                        </div>
+
+                        <div className="md:col-span-1 flex md:justify-end md:pt-5">
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveItem(secIdx, itemIdx)}
+                            className="p-2 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
+                            title="Remove this Question & Answer row"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </section>
+          ))}
+        </div>
+
+        {/* Bottom Controls: Add Part + Save */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+          <button
+            type="button"
+            onClick={handleAddPart}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-bold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 transition-colors cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add New Part</span>
+          </button>
+
           <button
             type="button"
             onClick={handleSaveFullOrder}
@@ -334,7 +542,7 @@ export const EditView: React.FC<EditViewProps> = ({
               No Editable Forms Found
             </h3>
             <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
-              Submitted forms from Website A will appear here for interactive editing.
+              Submitted forms from Website A will appear here for editing.
             </p>
           </div>
         ) : (

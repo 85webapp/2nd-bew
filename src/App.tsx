@@ -645,10 +645,15 @@ export default function App() {
       <Header
         onOpenSettings={() => {
           setViewingOrder(null);
+          setIsProfileOpen(false);
           setIsSettingsPageOpen(true);
           setSettingsNavTick((t) => t + 1);
         }}
-        onOpenProfile={() => setIsProfileOpen(true)}
+        onOpenProfile={() => {
+          setViewingOrder(null);
+          setIsSettingsPageOpen(false);
+          setIsProfileOpen(true);
+        }}
         onOpenUnlocker={() => setIsUnlockerOpen(true)}
         masterKeyConfigured={Boolean(masterKey)}
         totalOrdersCount={orders.length}
@@ -672,7 +677,7 @@ export default function App() {
 
       {/* 2. Main Content Container */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5">
-        <DocumentErrorBoundary onBack={() => { setViewingOrder(null); setIsSettingsPageOpen(false); setActiveTab('orders'); }} backLabel="Return to Orders">
+        <DocumentErrorBoundary onBack={() => { setViewingOrder(null); setIsSettingsPageOpen(false); setIsProfileOpen(false); setActiveTab('orders'); }} backLabel="Return to Orders">
           {/* DEDICATED FULL-PAGE SETTINGS SCREEN (Hub -> Final Documents / Proof / Delete) */}
           {isSettingsPageOpen ? (
             <SettingsView
@@ -681,6 +686,19 @@ export default function App() {
               onBack={() => setIsSettingsPageOpen(false)}
               onClearAllOrders={handleClearAllData}
               onDeletionComplete={handleSupabaseDeletionComplete}
+            />
+          ) : isProfileOpen ? (
+            <ProfileDrawerModal
+              isOpen={isProfileOpen}
+              onClose={() => setIsProfileOpen(false)}
+              orders={orders}
+              onConfirmOrder={handleConfirmOrder}
+              onCancelOrder={handleCancelOrder}
+              onSelectOrderForView={(order) => {
+                setIsProfileOpen(false);
+                setSelectedOrder(order);
+                setViewingOrder(order);
+              }}
             />
           ) : viewingOrder ? (
             <ViewDocumentScreen
@@ -745,7 +763,7 @@ export default function App() {
       </main>
 
       {/* 3. Bottom Navigation: Exactly 4 Fixed Tabs (Orders, Edit, Upload, Formats) */}
-      {!viewingOrder && !isSettingsPageOpen && (
+      {!viewingOrder && !isSettingsPageOpen && !isProfileOpen && (
         <BottomNav
           activeTab={activeTab}
           onTabChange={setActiveTab}
@@ -769,20 +787,6 @@ export default function App() {
         }}
         onIngestOrder={handleIngestOrder}
         onSendNotification={sendTelegramNotification}
-      />
-
-      {/* Profile & Order Management Drawer Modal */}
-      <ProfileDrawerModal
-        isOpen={isProfileOpen}
-        onClose={() => setIsProfileOpen(false)}
-        orders={orders}
-        onConfirmOrder={handleConfirmOrder}
-        onCancelOrder={handleCancelOrder}
-        onSelectOrderForView={(order) => {
-          setIsProfileOpen(false);
-          setSelectedOrder(order);
-          setViewingOrder(order);
-        }}
       />
 
     </div>
