@@ -52,23 +52,6 @@ interface ProfileDrawerModalProps {
 }
 
 function sanitizeJsonForRawView(obj: any): any {
-  if (obj === null || obj === undefined) return obj;
-  if (typeof obj === 'string') {
-    if (obj.startsWith('data:') && obj.includes(';base64,')) {
-      return '[Base64 Attachment Data Omitted]';
-    }
-    return obj;
-  }
-  if (Array.isArray(obj)) {
-    return obj.map(sanitizeJsonForRawView);
-  }
-  if (typeof obj === 'object') {
-    const out: Record<string, any> = {};
-    for (const [k, v] of Object.entries(obj)) {
-      out[k] = sanitizeJsonForRawView(v);
-    }
-    return out;
-  }
   return obj;
 }
 
@@ -714,13 +697,13 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
                             : 'hover:bg-slate-50 border border-transparent'
                         }`}
                       >
-                        <div className="text-xs font-black text-slate-900 uppercase line-clamp-1">
+                        <div className="text-xs font-black text-slate-900 uppercase break-words">
                           {ord.formName}
                         </div>
                         <div className="font-mono text-[11px] font-bold text-indigo-600 mt-0.5">
                           {ord.id}
                         </div>
-                        <div className="text-[11px] text-slate-600 mt-0.5 truncate">
+                        <div className="text-[11px] text-slate-600 mt-0.5 break-words">
                           {party1} • {formatDateStandard(ord.createdAt)}
                         </div>
                       </button>
@@ -735,7 +718,7 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
                   {/* Order Top Meta & View Mode Switch */}
                   <div className="p-4 sm:p-5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
                     <div className="min-w-0">
-                      <h4 className="text-sm sm:text-base font-black text-slate-900 uppercase truncate">
+                      <h4 className="text-sm sm:text-base font-black text-slate-900 uppercase break-words">
                         {activeDirectOrder.formName}
                       </h4>
                       <p className="text-xs text-slate-500 font-mono mt-0.5">

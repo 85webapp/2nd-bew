@@ -345,6 +345,7 @@ export default function App() {
       if (order.status === 'pending_decryption' && order.encryptedPayload) {
         const res = await decryptPayload(order.encryptedPayload, masterKey);
         if (res.success && res.data) {
+          const untouchedDecrypted = JSON.parse(JSON.stringify(res.data));
           const { sanitizedData: decryptedData, extractedConsentPayload } = separateConsentProofFromDecryptedPayload(res.data);
           if (extractedConsentPayload) {
             postConsentProofToServer({
@@ -367,7 +368,10 @@ export default function App() {
                   stampDutyValue: Number(decryptedData.stampDutyValue || decryptedData.stampDutyAmount || o.stampDutyValue),
                   legalData: decryptedData.legalData || (decryptedData.party1 ? decryptedData : o.legalData),
                   registrationData: decryptedData.registrationData || o.registrationData,
-                  rawPayload: decryptedData,
+                  rawPayload: {
+                    ...decryptedData,
+                    originalReceivedPayload: untouchedDecrypted
+                  },
                   updatedAt: new Date().toISOString()
                 };
                 return updatedTarget;
@@ -390,6 +394,7 @@ export default function App() {
 
       const result = await autoDecryptFromUrl(window.location.search, masterKey);
       if (result.detected && result.result) {
+        const untouchedDecrypted = JSON.parse(JSON.stringify(result.result));
         const { sanitizedData, extractedConsentPayload } = separateConsentProofFromDecryptedPayload(result.result);
         const unlockedOrder = sanitizedData as Order;
         
@@ -399,6 +404,11 @@ export default function App() {
         }
         unlockedOrder.source = 'Website A';
         unlockedOrder.status = 'decrypted';
+        unlockedOrder.rawPayload = {
+          ...(unlockedOrder.rawPayload || {}),
+          ...sanitizedData,
+          originalReceivedPayload: untouchedDecrypted
+        };
 
         if (extractedConsentPayload) {
           postConsentProofToServer({

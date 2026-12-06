@@ -530,7 +530,10 @@ export default async function handler(req, res) {
       decryptedData.registrationData?.applicantName
     );
 
-    // Separate consent checkboxes + consentProof from main order/agreement/debit payload
+    // Capture 100% untouched decrypted snapshot as-is before any extraction or AI formatting
+    const untouchedDecryptedPayload = JSON.parse(JSON.stringify(decryptedData));
+
+    // Extract consentProof for Proof DB without stripping/removing any fields from decryptedData
     const { consentProof, sanitizedOrderData } = extractAndSeparateConsentProof(decryptedData, {
       clientIp,
       userAgent,
@@ -731,6 +734,7 @@ export default async function handler(req, res) {
       const nowIso = new Date().toISOString();
       const completePayloadObject = {
         ...sourceData,
+        originalReceivedPayload: untouchedDecryptedPayload,
         id: orderId,
         orderId,
         docketId,

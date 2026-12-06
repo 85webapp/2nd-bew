@@ -114,69 +114,8 @@ function extractLabel(val) {
   return undefined;
 }
 
-export function stripConsentFromOrderPayload(input, insideFormBlock = false) {
-  if (!input || typeof input !== 'object') return input;
-  if (Array.isArray(input)) {
-    return input.map((item) => stripConsentFromOrderPayload(item, insideFormBlock));
-  }
-
-  const out = {};
-  for (const [k, v] of Object.entries(input)) {
-    const nk = normKey(k);
-    if (CONSENT_STRIP_KEYS.has(nk)) {
-      continue;
-    }
-    if (nk === 'proofdocument' && v && typeof v === 'object') {
-      continue;
-    }
-    if (!insideFormBlock && CHECKBOX_SUB_KEYS.has(nk)) {
-      continue;
-    }
-
-    const childInsideForm =
-      insideFormBlock ||
-      nk === 'blocks' ||
-      /^block\d+/.test(nk) ||
-      nk === 'declarations' ||
-      nk === 'clauses' ||
-      nk === 'formdata' ||
-      nk === 'fields' ||
-      nk === 'answers';
-
-    if (nk === 'checkboxes' && v && typeof v === 'object' && !Array.isArray(v) && !insideFormBlock) {
-      const cleanedBoxes = {};
-      for (const [bk, bv] of Object.entries(v)) {
-        if (!CHECKBOX_SUB_KEYS.has(normKey(bk))) {
-          cleanedBoxes[bk] = bv;
-        }
-      }
-      if (Object.keys(cleanedBoxes).length > 0) {
-        out[k] = cleanedBoxes;
-      }
-      continue;
-    }
-
-    if (nk === 'documentsections' && Array.isArray(v)) {
-      const keptSections = v
-        .filter((sec) => {
-          if (!sec || typeof sec !== 'object') return true;
-          const secLabel = normKey(sec.title || sec.name || sec.section || sec.type || sec.id || '');
-          return !secLabel.includes('proofofdocument') && secLabel !== 'proofdocument' && !secLabel.includes('consentproof');
-        })
-        .map((sec) => stripConsentFromOrderPayload(sec, childInsideForm));
-      if (keptSections.length > 0) {
-        out[k] = keptSections;
-      }
-      continue;
-    }
-
-    if (v && typeof v === 'object') {
-      out[k] = stripConsentFromOrderPayload(v, childInsideForm);
-    } else {
-      out[k] = v;
-    }
-  }
-  return out;
+export function stripConsentFromOrderPayload(input) {
+  return input;
 }
 
 function findDocumentSection(sections, targets) {
@@ -368,16 +307,8 @@ export function extractAndSeparateConsentProof(decryptedData, context = {}) {
       proofDocFlat.allaccepted !== undefined
   );
 
-  const sanitizedOrderData = stripConsentFromOrderPayload(orderSource);
-  if (sanitizedOrderData && typeof sanitizedOrderData === 'object') {
-    delete sanitizedOrderData.part2;
-    delete sanitizedOrderData.proofOfDocument;
-    delete sanitizedOrderData.proof_of_document;
-    delete sanitizedOrderData['Proof of Document'];
-    if (Array.isArray(mainDocBlocks) && mainDocBlocks.length > 0) {
-      sanitizedOrderData.structuredBlocks = stripConsentFromOrderPayload(mainDocBlocks);
-    }
-  }
+  // Preserve 100% of decryptedData untouched (0% removed/filtered/shortened) while still extracting consentProof for Proof DB
+  const sanitizedOrderData = decryptedData;
 
   if (!hasConsentSignals) {
     return { consentProof: null, sanitizedOrderData };

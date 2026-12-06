@@ -234,7 +234,7 @@ export const EditView: React.FC<EditViewProps> = ({
               <span>Back to Orders</span>
             </button>
             <div className="min-w-0">
-              <h2 className="text-sm sm:text-base font-black text-slate-900 uppercase truncate">
+              <h2 className="text-sm sm:text-base font-black text-slate-900 uppercase break-words">
                 {qaDraft.title || activeEditingOrder.formName}
               </h2>
               <p className="text-[11px] text-slate-500 font-mono">
@@ -365,17 +365,14 @@ export const EditView: React.FC<EditViewProps> = ({
               key={section.id}
               className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden"
             >
-              {/* Editable Part Header */}
+              {/* Editable Section Header */}
               <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 flex-1 min-w-[220px]">
-                  <span className="inline-flex items-center justify-center px-2.5 py-1 rounded-md bg-blue-600 text-white text-[11px] font-bold tracking-wide shrink-0">
-                    Part {secIdx + 1}
-                  </span>
                   <input
                     type="text"
                     value={section.title}
                     onChange={(e) => handleUpdateSectionTitle(secIdx, e.target.value)}
-                    placeholder={`Part ${secIdx + 1} Title`}
+                    placeholder="Section Title"
                     className="flex-1 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>
@@ -399,7 +396,7 @@ export const EditView: React.FC<EditViewProps> = ({
                 ) : (
                   section.items.map((item, itemIdx) => {
                     const useMultiline =
-                      item.answer.includes('\n') || item.answer.length > 75;
+                      item.answer.includes('\n') || item.answer.length > 60;
                     return (
                       <div
                         key={item.id}
@@ -426,7 +423,7 @@ export const EditView: React.FC<EditViewProps> = ({
                           </label>
                           {useMultiline ? (
                             <textarea
-                              rows={Math.min(Math.max(item.answer.split('\n').length + 1, 2), 6)}
+                              rows={Math.min(Math.max(item.answer.split('\n').length + 1, Math.ceil(item.answer.length / 60), 2), 14)}
                               value={item.answer}
                               onChange={(e) =>
                                 handleUpdateItem(secIdx, itemIdx, 'answer', e.target.value)

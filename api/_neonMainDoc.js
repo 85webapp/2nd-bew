@@ -518,54 +518,8 @@ function normMainKey(k) {
   return String(k || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
 }
 
-function stripConsentKeysForMainDoc(obj, insideFormBlock = false) {
-  if (Array.isArray(obj)) {
-    return obj
-      .filter((item) => {
-        if (item && typeof item === 'object' && !Array.isArray(item)) {
-          const title = String(item.title || item.name || item.section || item.type || item.id || '');
-          if (title && /(proof\s*(of)?\s*(document|summary)|consent\s*proof)/i.test(title)) {
-            return false;
-          }
-        }
-        return true;
-      })
-      .map((item) => stripConsentKeysForMainDoc(item, insideFormBlock));
-  }
-  if (!obj || typeof obj !== 'object') return obj;
-  const out = {};
-  for (const [k, v] of Object.entries(obj)) {
-    const nk = normMainKey(k);
-    if (CONSENT_STRIP_KEYS.has(nk)) continue;
-    // Strip proofDocument ONLY if it is a container object/array (section), never a scalar form answer like "Passport & Gazette"
-    if (nk === 'proofdocument' && v && typeof v === 'object') continue;
-    // Strip consent indemnity checkbox1..5 at root/proof level, preserve inside form blocks / declarations
-    if (!insideFormBlock && ROOT_CONSENT_CHECKBOX_KEYS.has(nk)) continue;
-
-    const childInsideForm =
-      insideFormBlock ||
-      nk === 'blocks' ||
-      /^block\d+/.test(nk) ||
-      nk === 'declarations' ||
-      nk === 'clauses' ||
-      nk === 'formdata' ||
-      nk === 'fields' ||
-      nk === 'answers';
-
-    if ((nk === 'documentsections' || nk === 'sections' || nk === 'blocks') && v && typeof v === 'object' && !Array.isArray(v)) {
-      const cleanedSections = {};
-      for (const [sk, sv] of Object.entries(v)) {
-        if (/proof/i.test(sk)) continue;
-        cleanedSections[sk] = stripConsentKeysForMainDoc(sv, childInsideForm);
-      }
-      if (Object.keys(cleanedSections).length > 0) {
-        out[k] = cleanedSections;
-      }
-      continue;
-    }
-    out[k] = stripConsentKeysForMainDoc(v, childInsideForm);
-  }
-  return out;
+function stripConsentKeysForMainDoc(obj) {
+  return obj;
 }
 
 function pickNonGenericName(...candidates) {

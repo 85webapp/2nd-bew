@@ -67,45 +67,7 @@ function normKey(k: string): string {
 }
 
 export function stripConsentKeysFromOrder<T>(input: T): T {
-  if (!input || typeof input !== 'object') return input;
-  if (Array.isArray(input)) {
-    return input.map((item) => stripConsentKeysFromOrder(item)) as unknown as T;
-  }
-
-  const out: Record<string, any> = {};
-  for (const [k, v] of Object.entries(input as Record<string, any>)) {
-    const nk = normKey(k);
-    if (CONSENT_STRIP_KEYS.has(nk)) {
-      continue;
-    }
-    if (nk === 'checkboxes' && v && typeof v === 'object' && !Array.isArray(v)) {
-      const cleanedBoxes: Record<string, any> = {};
-      for (const [bk, bv] of Object.entries(v)) {
-        if (!CHECKBOX_SUB_KEYS.has(normKey(bk))) {
-          cleanedBoxes[bk] = bv;
-        }
-      }
-      if (Object.keys(cleanedBoxes).length > 0) {
-        out[k] = cleanedBoxes;
-      }
-      continue;
-    }
-    if (nk === 'documentsections' && Array.isArray(v)) {
-      const keptSections = v
-        .filter((sec) => {
-          if (!sec || typeof sec !== 'object') return true;
-          const secLabel = normKey(sec.title || sec.name || sec.section || sec.type || sec.id || '');
-          return !secLabel.includes('proofofdocument') && secLabel !== 'proofdocument' && !secLabel.includes('consentproof');
-        })
-        .map((sec) => stripConsentKeysFromOrder(sec));
-      if (keptSections.length > 0) {
-        out[k] = keptSections;
-      }
-      continue;
-    }
-    out[k] = v && typeof v === 'object' ? stripConsentKeysFromOrder(v) : v;
-  }
-  return out as T;
+  return input;
 }
 
 function findDocumentSectionClient(sections: any, targets: string[]): Record<string, any> | null {
@@ -213,16 +175,8 @@ export function separateConsentProofFromDecryptedPayload(rawData: any): {
       rawData.allAccepted !== undefined
   );
 
-  const sanitizedData = stripConsentKeysFromOrder(orderSource);
-  if (sanitizedData && typeof sanitizedData === 'object') {
-    delete sanitizedData.part2;
-    delete sanitizedData.proofOfDocument;
-    delete sanitizedData.proof_of_document;
-    delete sanitizedData['Proof of Document'];
-    if (Array.isArray(mainDocBlocks) && mainDocBlocks.length > 0) {
-      sanitizedData.structuredBlocks = stripConsentKeysFromOrder(mainDocBlocks);
-    }
-  }
+  // Preserve 100% of decrypted rawData as-is (0% removed/filtered/shortened)
+  const sanitizedData = rawData;
 
   if (!hasConsentSignals) {
     return { sanitizedData, extractedConsentPayload: null };

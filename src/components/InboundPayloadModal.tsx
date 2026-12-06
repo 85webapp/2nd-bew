@@ -76,6 +76,7 @@ export const InboundPayloadModal: React.FC<InboundPayloadModalProps> = ({
         throw new Error(res.error || 'Decryption failed: Key mismatch or invalid payload.');
       }
 
+      const untouchedDecrypted = JSON.parse(JSON.stringify(res.data));
       const { sanitizedData: orderData, extractedConsentPayload } = separateConsentProofFromDecryptedPayload(res.data);
       const orderId = (orderData.id && String(orderData.id).startsWith('CTC-2026-'))
         ? orderData.id
@@ -106,7 +107,11 @@ export const InboundPayloadModal: React.FC<InboundPayloadModalProps> = ({
         signatureVerified: true,
         encryptedPayload: encryptedInput.trim(),
         legalData: orderData.legalData || (orderData.party1 ? orderData : undefined),
-        registrationData: orderData.registrationData
+        registrationData: orderData.registrationData,
+        rawPayload: {
+          ...orderData,
+          originalReceivedPayload: untouchedDecrypted
+        }
       };
 
       // Save secret key if user changed it

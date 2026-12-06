@@ -58,37 +58,32 @@ export const SubmittedFormDetailsView: React.FC<SubmittedFormDetailsViewProps> =
           No submitted responses found for this order.
         </div>
       ) : (
-        qaDoc.sections.map((section, secIdx) => (
+        qaDoc.sections.map((section) => (
           <section
             key={section.id}
             className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden"
           >
-            {/* Part Header */}
-            <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span className="inline-flex items-center justify-center px-2.5 py-0.5 rounded-md bg-blue-600 text-white text-[11px] font-bold tracking-wide shrink-0">
-                  Part {secIdx + 1}
-                </span>
-                <h3 className="text-sm sm:text-base font-bold text-slate-900 truncate">
-                  {section.title}
-                </h3>
-              </div>
+            {/* Exact Section Header As Received */}
+            <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <h3 className="text-sm sm:text-base font-bold text-slate-900 break-words">
+                {section.title}
+              </h3>
               <span className="text-xs font-medium text-slate-500 shrink-0">
                 {section.items.length} {section.items.length === 1 ? 'item' : 'items'}
               </span>
             </div>
 
-            {/* Question -> Answer Rows */}
+            {/* Question -> Answer Rows (0% Removed / 0% Shortened / 0% Added) */}
             <div className="divide-y divide-slate-100">
               {section.items.map((item) => (
                 <div
                   key={item.id}
                   className="px-5 py-3.5 grid grid-cols-1 sm:grid-cols-12 gap-1.5 sm:gap-4 items-start hover:bg-slate-50/60 transition-colors"
                 >
-                  <div className="sm:col-span-5 text-xs sm:text-[13px] font-semibold text-slate-600 leading-relaxed">
+                  <div className="sm:col-span-5 text-xs sm:text-[13px] font-semibold text-slate-600 leading-relaxed break-words">
                     {item.question}
                   </div>
-                  <div className="sm:col-span-7 text-sm font-semibold text-slate-900 leading-relaxed whitespace-pre-wrap break-words">
+                  <div className="sm:col-span-7 text-sm font-semibold text-slate-900 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] min-h-[1.25rem]">
                     {item.answer}
                   </div>
                 </div>
