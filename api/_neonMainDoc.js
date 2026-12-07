@@ -676,11 +676,17 @@ function extractFieldFromNestedContainers(containers, keyRegex) {
 }
 
 export function mapNeonOrderRowToOrder(r) {
+  const payloadCandidates = [
+    safeJsonParse(r.payload),
+    safeJsonParse(r.order_data),
+    safeJsonParse(r.raw_payload),
+    safeJsonParse(r.data)
+  ].filter((obj) => obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).length > 0);
+
   const pRaw =
-    safeJsonParse(r.payload) ||
-    safeJsonParse(r.order_data) ||
-    safeJsonParse(r.raw_payload) ||
-    safeJsonParse(r.data) ||
+    payloadCandidates.find((obj) => obj.qaDocument && Array.isArray(obj.qaDocument.sections)) ||
+    payloadCandidates.find((obj) => obj.originalReceivedPayload && typeof obj.originalReceivedPayload === 'object') ||
+    payloadCandidates[0] ||
     {};
   const pClean = stripConsentKeysForMainDoc(pRaw);
   const p = pClean && typeof pClean === 'object' && !Array.isArray(pClean) ? pClean : {};

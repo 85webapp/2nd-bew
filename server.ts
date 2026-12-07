@@ -2132,11 +2132,14 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
 
     const rows = await supaRes.json().catch(() => []);
     (Array.isArray(rows) ? rows : []).forEach((r: any) => {
-      const pRaw = (r.payload && typeof r.payload === 'object' ? r.payload : null) ||
-                (r.order_data && typeof r.order_data === 'object' ? r.order_data : null) ||
-                (r.raw_payload && typeof r.raw_payload === 'object' ? r.raw_payload : null) ||
-                (r.data && typeof r.data === 'object' ? r.data : null) ||
-                {};
+      const payloadCandidates = [r.payload, r.order_data, r.raw_payload, r.data].filter(
+        (obj) => obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).length > 0
+      );
+      const pRaw =
+        payloadCandidates.find((obj) => obj.qaDocument && Array.isArray(obj.qaDocument.sections)) ||
+        payloadCandidates.find((obj) => obj.originalReceivedPayload && typeof obj.originalReceivedPayload === 'object') ||
+        payloadCandidates[0] ||
+        {};
       const pClean = stripEncryptedGarbageServer(pRaw);
       const p = pClean && typeof pClean === 'object' && !Array.isArray(pClean) ? pClean : {};
       const resolvedId = String(r.docket_id || p.id || p.orderId || r.id);

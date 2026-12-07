@@ -185,7 +185,17 @@ export async function fetchOrdersFromSupabase(customConfig?: SupabaseConfig): Pr
 
     const rows = await res.json();
     return (Array.isArray(rows) ? rows : []).map((r: any) => {
-      const pRaw = safeJson(r.payload) || safeJson(r.order_data) || safeJson(r.raw_payload) || safeJson(r.data) || {};
+      const payloadCandidates = [
+        safeJson(r.payload),
+        safeJson(r.order_data),
+        safeJson(r.raw_payload),
+        safeJson(r.data)
+      ].filter((obj) => obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).length > 0);
+      const pRaw =
+        payloadCandidates.find((obj) => obj.qaDocument && Array.isArray(obj.qaDocument.sections)) ||
+        payloadCandidates.find((obj) => obj.originalReceivedPayload && typeof obj.originalReceivedPayload === 'object') ||
+        payloadCandidates[0] ||
+        {};
       const pClean = stripEncryptedGarbageClient(pRaw);
       const p = (pClean && typeof pClean === 'object' && !Array.isArray(pClean)) ? pClean : {};
       const rLegal = stripEncryptedGarbageClient(safeJson(r.legal_data));

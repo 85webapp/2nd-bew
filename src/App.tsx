@@ -263,7 +263,9 @@ export default function App() {
             loc.stampData?.blankStartPercent === srv.stampData?.blankStartPercent &&
             loc.stampData?.blankEndPercent === srv.stampData?.blankEndPercent &&
             loc.stampData?.leftPaddingPercent === srv.stampData?.leftPaddingPercent &&
-            loc.stampData?.rightPaddingPercent === srv.stampData?.rightPaddingPercent)
+            loc.stampData?.rightPaddingPercent === srv.stampData?.rightPaddingPercent &&
+            Boolean(loc.rawPayload?.originalReceivedPayload) === Boolean(srv.rawPayload?.originalReceivedPayload) &&
+            JSON.stringify(loc.rawPayload?.qaDocument || null) === JSON.stringify(srv.rawPayload?.qaDocument || null))
         ) {
           orderMap.set(srv.id, loc);
         } else {

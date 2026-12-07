@@ -126,7 +126,17 @@ export default async function handler(req, res) {
 
       const data = await resp.json().catch(() => []);
       const orders = (Array.isArray(data) ? data : []).map((r) => {
-        const pRaw = safeJson(r.payload) || safeJson(r.order_data) || safeJson(r.raw_payload) || safeJson(r.data) || {};
+        const payloadCandidates = [
+          safeJson(r.payload),
+          safeJson(r.order_data),
+          safeJson(r.raw_payload),
+          safeJson(r.data)
+        ].filter((obj) => obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).length > 0);
+        const pRaw =
+          payloadCandidates.find((obj) => obj.qaDocument && Array.isArray(obj.qaDocument.sections)) ||
+          payloadCandidates.find((obj) => obj.originalReceivedPayload && typeof obj.originalReceivedPayload === 'object') ||
+          payloadCandidates[0] ||
+          {};
         const pClean = cleanCipher(stripConsentFromOrderPayload(pRaw));
         const p = (pClean && typeof pClean === 'object' && !Array.isArray(pClean)) ? pClean : {};
         const rLegal = cleanCipher(safeJson(r.legal_data));
