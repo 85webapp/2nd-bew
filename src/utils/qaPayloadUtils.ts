@@ -98,17 +98,6 @@ function normKey(k: string): string {
   return String(k || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
 }
 
-function scalarToVerbatimString(val: any): string {
-  if (val === undefined || val === null) return '';
-  if (typeof val === 'string') return isEncryptedStringValue(val) ? '' : val;
-  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
-  try {
-    return JSON.stringify(val);
-  } catch {
-    return String(val);
-  }
-}
-
 // Strict internal form-builder/UI-schema keys that NEVER represent genuine user answers anywhere
 const STRICT_BUILDER_META_KEYS = new Set([
   'filled',
@@ -246,29 +235,6 @@ const SYSTEM_TRANSPORT_KEYS = new Set([
   'stepstatus'
 ]);
 
-// Root envelope metadata omitted from root scalar fallback (actual form fields like state, phone, email, duty ARE kept if not in sections)
-const ROOT_ENVELOPE_SKIP_KEYS = new Set([
-  'id',
-  'orderid',
-  'docketid',
-  'referencecode',
-  'formname',
-  'doctype',
-  'documenttitle',
-  'servicetitle',
-  'servicename',
-  'documentname',
-  'formtype',
-  'documenttype',
-  'category',
-  'legalgroup',
-  'subcategory',
-  'source',
-  'status',
-  'createdat',
-  'updatedat'
-]);
-
 const PROOF_CONTAINER_KEYS = new Set([
   'proofofdocument',
   'proofdocument',
@@ -372,17 +338,6 @@ function hasNestedContentContainer(obj: any): boolean {
     if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) return true;
   }
   return false;
-}
-
-function isProofTitle(title: any): boolean {
-  const nk = normKey(String(title || ''));
-  if (!nk) return false;
-  return (
-    PROOF_CONTAINER_KEYS.has(nk) ||
-    nk.includes('proofofdocument') ||
-    nk === 'proofdocument' ||
-    nk.includes('consentproof')
-  );
 }
 
 /**
@@ -564,734 +519,430 @@ function pickFieldQuestionAndAnswer(entry: Record<string, any>): {
   };
 }
 
+const CURRENT_QA_EXTRACTOR_VERSION = 3;
+
+const ACRONYM_MAP: Record<string, string> = {
+  id: 'ID',
+  uid: 'UID',
+  uin: 'UIN',
+  pan: 'PAN',
+  tan: 'TAN',
+  gst: 'GST',
+  gstin: 'GSTIN',
+  udyam: 'Udyam',
+  msme: 'MSME',
+  cin: 'CIN',
+  llpin: 'LLPIN',
+  din: 'DIN',
+  ifsc: 'IFSC',
+  upi: 'UPI',
+  otp: 'OTP',
+  dob: 'DOB',
+  pin: 'PIN',
+  ip: 'IP',
+  url: 'URL',
+  pdf: 'PDF',
+  noc: 'NOC',
+  nda: 'NDA',
+  poa: 'POA',
+  gpa: 'GPA',
+  spa: 'SPA',
+  fir: 'FIR',
+  rc: 'RC',
+  dl: 'DL',
+  emi: 'EMI',
+  tds: 'TDS',
+  itr: 'ITR',
+  utc: 'UTC',
+  ist: 'IST',
+  ua: 'UA',
+  qa: 'Q&A',
+  doc: 'Doc',
+  e: 'e'
+};
+
+const LOWERCASE_CONNECTORS = new Set(['and', 'or', 'of', 'the', 'in', 'on', 'at', 'to', 'for', 'by', 'with', 'from', 'as']);
+
+const SPECIAL_LABEL_OVERRIDES: Record<string, string> = {
+  id: 'Order ID',
+  orderid: 'Order ID',
+  docketid: 'Docket ID',
+  referencecode: 'Reference Code',
+  formname: 'Form Name',
+  formtype: 'Form Type',
+  doctype: 'Document Type',
+  documenttitle: 'Document Title',
+  documenttype: 'Document Type',
+  servicename: 'Service Name',
+  servicetitle: 'Service Title',
+  doclayer: 'Doc Layer',
+  legalgroup: 'Legal Group',
+  subcategory: 'Sub Category',
+  clientname: 'Client Name',
+  customername: 'Customer Name',
+  clientphone: 'Client Phone',
+  clientemail: 'Client Email',
+  stampdutyvalue: 'Stamp Duty Value',
+  stampdutyamount: 'Stamp Duty Amount',
+  stampdutypaidby: 'Stamp Duty Paid By',
+  executiondate: 'Execution Date',
+  executionplace: 'Execution Place',
+  propertydetails: 'Property Details',
+  firstpartydetails: 'First Party Details',
+  secondpartydetails: 'Second Party Details',
+  party1: 'First Party Details',
+  party2: 'Second Party Details',
+  consentproof: 'Consent Proof',
+  proofofdocument: 'Proof of Document',
+  consentid: 'Consent ID',
+  draftreferenceid: 'Draft Reference ID',
+  ipaddress: 'IP Address',
+  useragent: 'User Agent',
+  createdat: 'Created At',
+  updatedat: 'Updated At',
+  dob: 'Date of Birth',
+  pincode: 'PIN Code',
+  pannumber: 'PAN Number',
+  aadhaarnumber: 'Aadhaar Number',
+  fatherorhusbandname: 'Father / Husband Name',
+  fatherhusbandname: 'Father / Husband Name'
+};
+
+const CONTAINER_WRAPPER_KEYS = new Set([
+  'documentsections',
+  'maindocument',
+  'sections',
+  'steps',
+  'blocks',
+  'structuredblocks',
+  'formdata',
+  'legaldata',
+  'registrationdata',
+  'originalreceivedpayload'
+]);
+
+const INNER_LIST_WRAPPER_KEYS = new Set([
+  'fields',
+  'rows',
+  'items',
+  'inputs',
+  'qa',
+  'questions',
+  'entries',
+  'answers',
+  'values',
+  'data',
+  'details',
+  'extrafields',
+  'customfields',
+  'submittedinputs'
+]);
+
 /**
- * Collects clean Q&A rows from any section/container while suppressing internal schema metadata
- * tags ONLY inside field/section descriptors and preserving 100% of user values, nested terms, and empty optional fields.
+ * Formats code identifiers (camelCase, snake_case, block1_...) into clean readable
+ * Question/Section labels while keeping already human-readable sentences verbatim.
  */
-function collectCleanQaItems(
-  node: any,
-  itemsOut: QaItem[],
-  prefixLabel: string,
-  sectionPrefix: string,
-  depth = 0
-): void {
-  const pushRow = (rawKey: string, rawQuestion: string, rawAnswer: any, isOptional?: boolean) => {
-    if (isEncryptedStringValue(rawAnswer)) return;
-    itemsOut.push({
-      id: `${sectionPrefix}_item_${itemsOut.length + 1}`,
-      key: rawKey || undefined,
-      question: rawQuestion,
-      answer: scalarToVerbatimString(rawAnswer),
-      ...(isOptional !== undefined ? { isOptional } : {})
-    });
-  };
+export function formatHumanQuestionLabel(rawLabel: string): string {
+  const trimmed = String(rawLabel || '').trim().replace(/:+$/, '').trim();
+  if (!trimmed) return '';
 
-  const parsed = tryParseJson(node);
-  if (parsed === null || parsed === undefined || typeof parsed !== 'object') {
-    if (prefixLabel) {
-      pushRow(prefixLabel, prefixLabel, parsed);
-    }
-    return;
+  const nk = normKey(trimmed);
+  if (SPECIAL_LABEL_OVERRIDES[nk]) {
+    return SPECIAL_LABEL_OVERRIDES[nk];
   }
 
-  if (Array.isArray(parsed)) {
-    parsed.forEach((entry, idx) => {
-      const parsedEntry = tryParseJson(entry);
-      if (parsedEntry === null || parsedEntry === undefined || typeof parsedEntry !== 'object') {
-        const label = prefixLabel ? `${prefixLabel} [${idx + 1}]` : `Item ${idx + 1}`;
-        pushRow(label, label, parsedEntry);
-        return;
-      }
+  // Strip blockN_ prefix like block2_first_party_details
+  const withoutBlockPrefix = trimmed.replace(/^block\d+[_\-\s]+/i, '');
 
-      if (Array.isArray(parsedEntry)) {
-        const subPrefix = prefixLabel ? `${prefixLabel} [${idx + 1}]` : `Item ${idx + 1}`;
-        collectCleanQaItems(parsedEntry, itemsOut, subPrefix, sectionPrefix, depth + 1);
-        return;
-      }
-
-      if (hasNestedContentContainer(parsedEntry)) {
-        const innerHeading =
-          parsedEntry.sectionTitle ??
-          parsedEntry.title ??
-          parsedEntry.heading ??
-          parsedEntry.sectionName ??
-          parsedEntry.stepName ??
-          parsedEntry.name ??
-          (prefixLabel ? `${prefixLabel} [${idx + 1}]` : '');
-        const headingStr = String(innerHeading || '');
-        const nextPrefix =
-          prefixLabel && headingStr && normKey(prefixLabel) !== normKey(headingStr)
-            ? `${prefixLabel} — ${headingStr}`
-            : headingStr || prefixLabel;
-
-        // Walk ALL nested containers and sibling user fields inside this group (never early-return after .fields!)
-        const handledContainerKeys = new Set<string>();
-        for (const [ck, rawCv] of Object.entries(parsedEntry)) {
-          const nck = normKey(ck);
-          if (!NESTED_CONTAINER_ARRAY_OR_MAP_KEYS.has(nck)) continue;
-          const cv = tryParseJson(rawCv);
-          if (cv !== null && typeof cv === 'object') {
-            handledContainerKeys.add(ck);
-            const containerPrefix =
-              ['terms', 'mainterms', 'clauses', 'termsresponses', 'acceptedterms', 'declarations', 'checkboxresponses', 'declarationresponses', 'termsanddeclarations'].includes(nck)
-                ? (nextPrefix || ck)
-                : nextPrefix;
-            collectCleanQaItems(cv, itemsOut, containerPrefix, sectionPrefix, depth + 1);
-          }
-        }
-
-        // Collect any remaining non-header, non-container sibling fields on parsedEntry
-        for (const [sk, rawSv] of Object.entries(parsedEntry)) {
-          if (handledContainerKeys.has(sk)) continue;
-          const nsk = normKey(sk);
-          if (ENCRYPTED_KEY_RE.test(sk) || SYSTEM_TRANSPORT_KEYS.has(nsk)) continue;
-          if (SECTION_HEADER_META_KEYS.has(nsk) || STRICT_BUILDER_META_KEYS.has(nsk)) continue;
-          if (nsk === 'rawproof') continue;
-          const sv = tryParseJson(rawSv);
-          const sibLabel = nextPrefix ? `${nextPrefix} — ${sk}` : sk;
-          if (sv !== null && typeof sv === 'object') {
-            collectCleanQaItems(sv, itemsOut, sibLabel, sectionPrefix, depth + 1);
-          } else {
-            pushRow(sk, sibLabel, sv);
-          }
-        }
-        return;
-      }
-
-      if (isFieldDescriptorObject(parsedEntry)) {
-        const { question, answerVal, extraMeaningfulKeys, isOptional } =
-          pickFieldQuestionAndAnswer(parsedEntry);
-        const parsedVal = tryParseJson(answerVal);
-        const fullQ = prefixLabel && depth > 0 && question
-          ? (normKey(prefixLabel) === normKey(question) ? question : `${prefixLabel} — ${question}`)
-          : (question || prefixLabel || `Item ${idx + 1}`);
-
-        if (parsedVal !== null && typeof parsedVal === 'object') {
-          collectCleanQaItems(parsedVal, itemsOut, fullQ, sectionPrefix, depth + 1);
-        } else {
-          pushRow(
-            String(parsedEntry.key || parsedEntry.name || question || fullQ),
-            fullQ,
-            parsedVal,
-            isOptional
-          );
-        }
-
-        for (const ek of extraMeaningfulKeys) {
-          const ev = tryParseJson(parsedEntry[ek]);
-          const extraLabel = `${fullQ} (${ek})`;
-          if (ev !== null && typeof ev === 'object') {
-            collectCleanQaItems(ev, itemsOut, extraLabel, sectionPrefix, depth + 1);
-          } else {
-            pushRow(ek, extraLabel, ev);
-          }
-        }
-        return;
-      }
-
-      if (isPureFieldValueWrapper(parsedEntry)) {
-        const { question, answerVal, extraMeaningfulKeys, isOptional } =
-          pickFieldQuestionAndAnswer(parsedEntry);
-        const label = question || (prefixLabel ? `${prefixLabel} [${idx + 1}]` : `Item ${idx + 1}`);
-        const parsedVal = tryParseJson(answerVal);
-        if (parsedVal !== null && typeof parsedVal === 'object') {
-          collectCleanQaItems(parsedVal, itemsOut, label, sectionPrefix, depth + 1);
-        } else {
-          pushRow(label, label, parsedVal, isOptional);
-        }
-        for (const ek of extraMeaningfulKeys) {
-          const ev = tryParseJson(parsedEntry[ek]);
-          if (ev !== null && typeof ev === 'object') {
-            collectCleanQaItems(ev, itemsOut, `${label} (${ek})`, sectionPrefix, depth + 1);
-          } else {
-            pushRow(ek, `${label} (${ek})`, ev);
-          }
-        }
-        return;
-      }
-
-      const itemLabel = prefixLabel ? `${prefixLabel} [${idx + 1}]` : `Item ${idx + 1}`;
-      collectCleanQaItems(parsedEntry, itemsOut, itemLabel, sectionPrefix, depth + 1);
-    });
-    return;
+  // If already looks like human-readable prose/question (has spaces and not pure snake_case), preserve cleanly
+  if (/\s/.test(withoutBlockPrefix) && !/_/.test(withoutBlockPrefix)) {
+    const firstChar = withoutBlockPrefix.charAt(0);
+    if (firstChar >= 'a' && firstChar <= 'z') {
+      return firstChar.toUpperCase() + withoutBlockPrefix.slice(1);
+    }
+    return withoutBlockPrefix;
   }
 
-  // Plain object: unwrap ONLY if it is a pure scalar descriptor / wrapper (no nested containers!)
-  if (isFieldDescriptorObject(parsed) || isPureFieldValueWrapper(parsed)) {
-    const { question, answerVal, extraMeaningfulKeys, isOptional } = pickFieldQuestionAndAnswer(parsed);
-    const effectiveQ = question || prefixLabel;
-    const parsedA = tryParseJson(answerVal);
-    if (parsedA !== null && typeof parsedA === 'object') {
-      collectCleanQaItems(parsedA, itemsOut, effectiveQ, sectionPrefix, depth + 1);
-    } else if (effectiveQ) {
-      pushRow(String(parsed.key || parsed.name || effectiveQ), effectiveQ, parsedA, isOptional);
-    }
-    for (const ek of extraMeaningfulKeys) {
-      const ev = tryParseJson(parsed[ek]);
-      const extraLabel = effectiveQ ? `${effectiveQ} (${ek})` : ek;
-      if (ev !== null && typeof ev === 'object') {
-        collectCleanQaItems(ev, itemsOut, extraLabel, sectionPrefix, depth + 1);
-      } else {
-        pushRow(ek, extraLabel, ev);
-      }
-    }
-    return;
-  }
+  // Split camelCase, snake_case, kebab-case, and attached digits (e.g. party1, checkbox2, witness1Name)
+  const spaced = withoutBlockPrefix
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([a-zA-Z])(\d+)/g, '$1 $2')
+    .replace(/(\d+)([a-zA-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 
-  // Regular plain key-value object or section object: iterate ALL keys cleanly
-  const entries = Object.entries(parsed);
-  for (const [k, rawV] of entries) {
-    const nk = normKey(k);
-    if (ENCRYPTED_KEY_RE.test(k) || SYSTEM_TRANSPORT_KEYS.has(nk) || STRICT_BUILDER_META_KEYS.has(nk)) {
-      continue;
-    }
-    if (depth === 0 && SECTION_HEADER_META_KEYS.has(nk) && (rawV === null || typeof rawV !== 'object')) {
-      continue;
-    }
-    // Suppress redundant `rawProof` inside `consentProof` when parent already holds all proof fields
-    if (nk === 'rawproof' && typeof rawV === 'object' && rawV !== null) {
-      continue;
-    }
+  if (!spaced) return trimmed;
 
-    const v = tryParseJson(rawV);
-
-    if (
-      depth === 0 &&
-      (NESTED_CONTAINER_ARRAY_OR_MAP_KEYS.has(nk) || ['answers', 'data', 'values', 'details'].includes(nk)) &&
-      v !== null &&
-      typeof v === 'object'
-    ) {
-      // Unwrap section's direct content keys cleanly without forcing redundant prefix at section top-level,
-      // while keeping distinct sub-label for named sub-blocks like `clauses` or `terms` if sibling fields exist
-      collectCleanQaItems(v, itemsOut, prefixLabel, sectionPrefix, depth + 1);
-      continue;
-    }
-
-    if (v !== null && typeof v === 'object') {
-      if (isPureFieldValueWrapper(v) || isFieldDescriptorObject(v)) {
-        const { question, answerVal, extraMeaningfulKeys, isOptional } = pickFieldQuestionAndAnswer(v as Record<string, any>);
-        const innerLabel = question || k;
-        const fullLabel = prefixLabel ? `${prefixLabel} — ${innerLabel}` : innerLabel;
-        const parsedInner = tryParseJson(answerVal);
-        if (parsedInner !== null && typeof parsedInner === 'object') {
-          collectCleanQaItems(parsedInner, itemsOut, fullLabel, sectionPrefix, depth + 1);
-        } else {
-          pushRow(k, fullLabel, parsedInner, isOptional);
-        }
-        for (const ek of extraMeaningfulKeys) {
-          const ev = tryParseJson((v as Record<string, any>)[ek]);
-          const extraLabel = `${fullLabel} (${ek})`;
-          if (ev !== null && typeof ev === 'object') {
-            collectCleanQaItems(ev, itemsOut, extraLabel, sectionPrefix, depth + 1);
-          } else {
-            pushRow(ek, extraLabel, ev);
-          }
-        }
-        continue;
-      }
-
-      const fullLabel = prefixLabel ? `${prefixLabel} — ${k}` : k;
-      collectCleanQaItems(v, itemsOut, fullLabel, sectionPrefix, depth + 1);
-    } else {
-      const fullLabel = prefixLabel ? `${prefixLabel} — ${k}` : k;
-      pushRow(k, fullLabel, v);
-    }
-  }
+  const words = spaced.split(' ');
+  return words
+    .map((word, idx) => {
+      const lower = word.toLowerCase();
+      if (ACRONYM_MAP[lower]) return ACRONYM_MAP[lower];
+      if (idx > 0 && LOWERCASE_CONNECTORS.has(lower)) return lower;
+      if (/^\d+$/.test(word)) return word;
+      return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
+    })
+    .join(' ');
 }
 
-function isSectionArray(arr: any[]): boolean {
-  if (!Array.isArray(arr) || arr.length === 0) return false;
-  return arr.some(
-    (item) =>
-      item &&
-      typeof item === 'object' &&
-      !Array.isArray(item) &&
-      ('fields' in item ||
-        'rows' in item ||
-        'items' in item ||
-        'inputs' in item ||
-        'qa' in item ||
-        'questions' in item ||
-        'entries' in item ||
-        'terms' in item ||
-        'mainTerms' in item ||
-        'clauses' in item ||
-        'termsResponses' in item ||
-        'declarations' in item ||
-        'checkboxes' in item ||
-        'answers' in item ||
-        'data' in item ||
-        'values' in item ||
-        'sectionTitle' in item ||
-        'sectionName' in item ||
-        'stepName' in item ||
-        (!isFieldDescriptorObject(item) && ('title' in item || 'heading' in item)))
-  );
-}
+function buildQaDocumentFromDirectData(order: Order): QaDocument {
+  const directSource = getDirectDataSource(order);
+  const lines = buildDirectDataLines(directSource);
 
-function extractSectionsFromSource(order: Order): QaDocument {
-  const src = getRawAsIsSource(order);
   const resolvedTitle = String(
-    src.formName ||
-      src.documentTitle ||
-      src.serviceTitle ||
-      src.serviceName ||
+    directSource?.formName ||
+      directSource?.documentTitle ||
+      directSource?.serviceTitle ||
+      directSource?.serviceName ||
       order.formName ||
       order.legalData?.documentTitle ||
       order.registrationData?.serviceTitle ||
       ''
   );
 
+  const overviewItems: QaItem[] = [];
+  const overviewSeen = new Set<string>();
   const sections: QaSection[] = [];
-  // Track non-empty `question::answer` pairs globally across parallel mirrors (Sections vs Blocks vs formData vs legalData)
-  const seenNonEmptyPairs = new Set<string>();
-  // Track `(sectionTitleNorm::questionNorm)` so identical empty optional fields in DIFFERENT sections NEVER collide!
-  const seenSectionQuestionKeys = new Set<string>();
-  let hasPrimarySection = false;
+  const sectionItemSeen = new Map<string, Set<string>>();
 
-  const proofItems: QaItem[] = [];
-  const proofSeen = new Set<string>();
-
-  const pushProofItems = (container: any, prefix = '') => {
-    const temp: QaItem[] = [];
-    collectCleanQaItems(container, temp, prefix, 'proof', 0);
-    for (const it of temp) {
-      const sig = `${normKey(it.question)}::${it.answer.trim()}`;
-      if (proofSeen.has(sig)) continue;
-      proofSeen.add(sig);
-      proofItems.push({
-        ...it,
-        id: `proof_item_${proofItems.length + 1}`
-      });
-    }
+  const addQaItemToList = (
+    list: QaItem[],
+    seenSet: Set<string>,
+    secPrefix: string,
+    rawKey: string | undefined,
+    question: string,
+    answer: string
+  ) => {
+    const cleanQ = question.trim() || 'Detail';
+    const cleanA = String(answer ?? '');
+    const sig = `${normKey(cleanQ)}::${cleanA.trim()}`;
+    if (seenSet.has(sig)) return;
+    seenSet.add(sig);
+    list.push({
+      id: `${secPrefix}_item_${list.length + 1}`,
+      ...(rawKey ? { key: rawKey } : {}),
+      question: cleanQ,
+      answer: cleanA
+    });
   };
 
-  const addSection = (
-    title: string,
-    container: any,
-    mode: 'primary' | 'secondary'
-  ) => {
-    if (container === undefined || container === null) return;
-    if (isProofTitle(title)) {
-      pushProofItems(container);
-      return;
+  type StackEntry = {
+    depth: number;
+    rawTitle: string;
+    label: string;
+    isWrapper: boolean;
+    section: QaSection | null;
+  };
+
+  const stack: StackEntry[] = [];
+
+  const getActiveSectionEntry = (): StackEntry | null => {
+    for (let j = stack.length - 1; j >= 0; j--) {
+      if (!stack[j].isWrapper && stack[j].section) {
+        return stack[j];
+      }
+    }
+    return null;
+  };
+
+  const getSubPrefixParts = (sectionDepth: number): string[] => {
+    const parts: string[] = [];
+    for (const entry of stack) {
+      if (entry.depth <= sectionDepth) continue;
+      if (entry.isWrapper) continue;
+      if (INNER_LIST_WRAPPER_KEYS.has(normKey(entry.rawTitle))) continue;
+      parts.push(entry.label);
+    }
+    return parts;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lineDepth = line.depth ?? 0;
+
+    // Pop stack entries at or deeper than current line depth
+    while (stack.length > 0 && stack[stack.length - 1].depth >= lineDepth) {
+      stack.pop();
     }
 
-    const secId = `section_${sections.length + 1}`;
-    const rawItems: QaItem[] = [];
-    collectCleanQaItems(container, rawItems, '', secId, 0);
+    if (line.type === 'heading') {
+      const next = lines[i + 1];
+      const afterNext = lines[i + 2];
+      const nextDepth = next?.depth ?? -1;
+      const afterNextDepth = afterNext?.depth ?? -1;
 
-    const normTitle = normKey(title);
-    const finalItems: QaItem[] = [];
-
-    for (const item of rawItems) {
-      const qNorm = normKey(item.question);
-      const ansTrim = String(item.answer ?? '').trim();
-      const secQSig = `${normTitle}::${qNorm}`;
-      const nonEmptySig = `${qNorm}::${ansTrim}`;
-
-      // Within the exact same section title, prevent adding the exact same question+answer twice
-      if (seenSectionQuestionKeys.has(`${secQSig}::${ansTrim}`)) {
+      // Single long field emitted as heading + single paragraph at depth + 1
+      if (
+        next &&
+        next.type === 'paragraph' &&
+        nextDepth === lineDepth + 1 &&
+        (!afterNext || afterNext.type !== 'paragraph' || afterNextDepth <= lineDepth)
+      ) {
+        const qLabel = formatHumanQuestionLabel(line.text);
+        const activeSecEntry = lineDepth === 0 ? null : getActiveSectionEntry();
+        if (!activeSecEntry || !activeSecEntry.section) {
+          addQaItemToList(overviewItems, overviewSeen, 'overview', line.text, qLabel, next.text);
+        } else {
+          const subParts = getSubPrefixParts(activeSecEntry.depth);
+          const fullQ = subParts.length > 0 ? `${subParts.join(' — ')} — ${qLabel}` : qLabel;
+          let secSeen = sectionItemSeen.get(activeSecEntry.section.id);
+          if (!secSeen) {
+            secSeen = new Set<string>();
+            sectionItemSeen.set(activeSecEntry.section.id, secSeen);
+          }
+          addQaItemToList(activeSecEntry.section.items, secSeen, activeSecEntry.section.id, line.text, fullQ, next.text);
+        }
+        i += 1;
         continue;
       }
 
-      if (mode === 'secondary') {
-        if (ansTrim !== '' && seenNonEmptyPairs.has(nonEmptySig)) {
-          continue;
-        }
-        if (seenSectionQuestionKeys.has(secQSig)) {
-          continue;
-        }
-      }
+      const rawHeading = line.text;
+      const nkHeading = normKey(rawHeading);
+      const humanHeading = formatHumanQuestionLabel(rawHeading) || rawHeading;
 
-      seenSectionQuestionKeys.add(secQSig);
-      seenSectionQuestionKeys.add(`${secQSig}::${ansTrim}`);
-      if (ansTrim !== '') {
-        seenNonEmptyPairs.add(nonEmptySig);
-      }
+      // Check if this heading is a pure wrapper container (followed immediately by deeper headings, or an inner list wrapper like 'fields')
+      const nextIsDeeperHeading = Boolean(next && next.type === 'heading' && nextDepth > lineDepth);
+      const isContainerWrapper =
+        INNER_LIST_WRAPPER_KEYS.has(nkHeading) ||
+        (CONTAINER_WRAPPER_KEYS.has(nkHeading) && nextIsDeeperHeading);
 
-      finalItems.push({
-        ...item,
-        id: `${secId}_item_${finalItems.length + 1}`
-      });
-    }
-
-    if (finalItems.length > 0) {
-      sections.push({
-        id: secId,
-        title: title || `Section ${sections.length + 1}`,
-        items: finalItems
-      });
-      if (mode === 'primary') hasPrimarySection = true;
-    }
-  };
-
-  const processSectionContainer = (
-    container: any,
-    fallbackTitle: string,
-    preferredMode: 'primary' | 'secondary'
-  ) => {
-    const parsed = tryParseJson(container);
-    if (!parsed || typeof parsed !== 'object') return;
-
-    if (Array.isArray(parsed)) {
-      if (isSectionArray(parsed)) {
-        parsed.forEach((secObj: any, idx: number) => {
-          if (!secObj || typeof secObj !== 'object') return;
-          const title = String(
-            secObj.sectionTitle ??
-              secObj.title ??
-              secObj.heading ??
-              secObj.sectionName ??
-              secObj.stepName ??
-              secObj.name ??
-              `${fallbackTitle} ${idx + 1}`
-          );
-          if (isProofTitle(title)) {
-            pushProofItems(secObj);
-          } else {
-            addSection(title, secObj, preferredMode);
-          }
+      if (isContainerWrapper) {
+        stack.push({
+          depth: lineDepth,
+          rawTitle: rawHeading,
+          label: humanHeading,
+          isWrapper: true,
+          section: null
         });
-      } else if (parsed.length > 0) {
-        addSection(fallbackTitle, parsed, preferredMode);
+        continue;
       }
-      return;
-    }
 
-    // Object container: check if it wraps `sections`/`Sections`/`Steps`/`structuredBlocks`/`Blocks`
-    const subKeysHandled = new Set<string>();
-    const innerSections =
-      (Array.isArray((parsed as any).sections) && (parsed as any).sections) ||
-      (Array.isArray((parsed as any).Sections) && (parsed as any).Sections) ||
-      (Array.isArray((parsed as any).Steps) && (parsed as any).Steps) ||
-      (Array.isArray((parsed as any).steps) && (parsed as any).steps) ||
-      (Array.isArray((parsed as any).structuredBlocks) && (parsed as any).structuredBlocks) ||
-      null;
-
-    if (innerSections) {
-      for (const k of ['sections', 'Sections', 'Steps', 'steps', 'structuredBlocks']) {
-        if (k in parsed) subKeysHandled.add(k);
-      }
-      processSectionContainer(innerSections, fallbackTitle, preferredMode);
-    }
-
-    const innerBlocks =
-      ((parsed as any).Blocks && typeof (parsed as any).Blocks === 'object' && !Array.isArray((parsed as any).Blocks) ? (parsed as any).Blocks : null) ||
-      ((parsed as any).blocks && typeof (parsed as any).blocks === 'object' && !Array.isArray((parsed as any).blocks) ? (parsed as any).blocks : null);
-
-    if (innerBlocks) {
-      for (const k of ['Blocks', 'blocks']) {
-        if (k in parsed) subKeysHandled.add(k);
-      }
-      for (const [blkKey, blkVal] of Object.entries(innerBlocks)) {
-        if (isProofTitle(blkKey)) {
-          pushProofItems(blkVal);
-          continue;
-        }
-        const parsedBlk = tryParseJson(blkVal);
-        if (Array.isArray(parsedBlk) && isSectionArray(parsedBlk)) {
-          processSectionContainer(parsedBlk, blkKey, innerSections ? 'secondary' : preferredMode);
-        } else {
-          const blkTitle =
-            (parsedBlk &&
-              typeof parsedBlk === 'object' &&
-              !Array.isArray(parsedBlk) &&
-              ((parsedBlk as any).sectionTitle ??
-                (parsedBlk as any).title ??
-                (parsedBlk as any).heading ??
-                (parsedBlk as any).sectionName)) ||
-            blkKey;
-          addSection(String(blkTitle), parsedBlk, innerSections ? 'secondary' : preferredMode);
-        }
-      }
-    }
-
-    // Process remaining keys on `parsed` (e.g. `Main Terms`, `terms`, `clauses`, `party1`, or full plain section)
-    if (subKeysHandled.size > 0) {
-      const remainder: Record<string, any> = {};
-      for (const [rk, rv] of Object.entries(parsed)) {
-        if (subKeysHandled.has(rk)) continue;
-        const nrk = normKey(rk);
-        if (ENCRYPTED_KEY_RE.test(rk) || SYSTEM_TRANSPORT_KEYS.has(nrk) || ROOT_ENVELOPE_SKIP_KEYS.has(nrk)) continue;
-        if (SECTION_HEADER_META_KEYS.has(nrk) && (rv === null || typeof rv !== 'object')) continue;
-        remainder[rk] = rv;
-      }
-      if (Object.keys(remainder).length > 0) {
-        addSection(`${fallbackTitle} Details`, remainder, 'secondary');
-      }
-    } else {
-      const objTitle =
-        (parsed as any).sectionTitle ??
-        (parsed as any).title ??
-        (parsed as any).heading ??
-        (parsed as any).sectionName ??
-        fallbackTitle;
-      addSection(String(objTitle), parsed, preferredMode);
-    }
-  };
-
-  // 1. Walk `documentSections` / `document_sections` (supporting BOTH Object and Array!)
-  const docSectionsRaw = tryParseJson(src.documentSections ?? src.document_sections);
-  if (docSectionsRaw && typeof docSectionsRaw === 'object') {
-    if (Array.isArray(docSectionsRaw)) {
-      docSectionsRaw.forEach((dsEntry: any, idx: number) => {
-        if (!dsEntry || typeof dsEntry !== 'object') return;
-        const dsTitle = String(
-          dsEntry.sectionTitle ??
-            dsEntry.title ??
-            dsEntry.heading ??
-            dsEntry.section ??
-            dsEntry.name ??
-            `Document Section ${idx + 1}`
-        );
-        if (isProofTitle(dsTitle)) {
-          pushProofItems(dsEntry);
-        } else {
-          processSectionContainer(dsEntry, dsTitle, 'primary');
-        }
-      });
-    } else {
-      for (const [dsKey, dsVal] of Object.entries(docSectionsRaw)) {
-        if (isProofTitle(dsKey)) {
-          pushProofItems(dsVal);
-          continue;
-        }
-        const parsedDs = tryParseJson(dsVal);
-        if (parsedDs && typeof parsedDs === 'object') {
-          processSectionContainer(parsedDs, dsKey, 'primary');
-        } else if (parsedDs !== undefined && parsedDs !== null) {
-          addSection('Document Details', { [dsKey]: parsedDs }, 'primary');
-        }
-      }
-    }
-  }
-
-  // 2. Walk top-level structured Section arrays (`sections`, `Sections`, `Steps`, `steps`, `structuredBlocks`)
-  //    Never skip them blindly even when `documentSections` also exists — `secondary` dedupe eliminates exact mirrors while keeping anything unique!
-  for (const secKey of ['sections', 'Sections', 'Steps', 'steps', 'structuredBlocks']) {
-    const val = tryParseJson((src as any)[secKey]);
-    if (Array.isArray(val) && val.length > 0) {
-      processSectionContainer(val, secKey, hasPrimarySection ? 'secondary' : 'primary');
-    }
-  }
-
-  // 3. ALWAYS walk `Blocks` / `blocks` too (never skip via `else if` — this preserves `block4_terms_authority_and_inputs` / `Main Terms` when `Sections` lacks it!)
-  for (const blkContainerKey of ['Blocks', 'blocks']) {
-    const blkMap = tryParseJson((src as any)[blkContainerKey]);
-    if (blkMap && typeof blkMap === 'object' && !Array.isArray(blkMap)) {
-      for (const [blkKey, blkVal] of Object.entries(blkMap)) {
-        if (isProofTitle(blkKey)) {
-          pushProofItems(blkVal);
-          continue;
-        }
-        const parsedBlk = tryParseJson(blkVal);
-        if (Array.isArray(parsedBlk) && isSectionArray(parsedBlk)) {
-          processSectionContainer(parsedBlk, blkKey, hasPrimarySection ? 'secondary' : 'primary');
-        } else {
-          const blkTitle =
-            (parsedBlk &&
-              typeof parsedBlk === 'object' &&
-              !Array.isArray(parsedBlk) &&
-              ((parsedBlk as any).sectionTitle ??
-                (parsedBlk as any).title ??
-                (parsedBlk as any).heading ??
-                (parsedBlk as any).sectionName)) ||
-            blkKey;
-          addSection(String(blkTitle), parsedBlk, hasPrimarySection ? 'secondary' : 'primary');
-        }
-      }
-    }
-  }
-
-  // 4. Explicit Terms / Clauses / Declarations containers at root (always inspected in secondary mode)
-  const termsContainerKeys: Array<[string, string]> = [
-    ['Main Terms', 'Main Terms'],
-    ['mainTerms', 'Main Terms'],
-    ['main_terms', 'Main Terms'],
-    ['terms', 'Main Terms & Conditions'],
-    ['termsResponses', 'Main Terms Responses'],
-    ['termsAndDeclarations', 'Terms & Declarations'],
-    ['clauses', 'Clauses & Terms'],
-    ['declarations', 'Declarations'],
-    ['customClauses', 'Custom Clauses'],
-    ['selectedTerms', 'Selected Terms']
-  ];
-  const handledRootKeys = new Set([
-    'documentsections',
-    'sections',
-    'steps',
-    'structuredblocks',
-    'blocks',
-    ...termsContainerKeys.map(([k]) => normKey(k))
-  ]);
-
-  for (const [tk, label] of termsContainerKeys) {
-    if (tk in src && (src as any)[tk] !== undefined && (src as any)[tk] !== null) {
-      const tv = tryParseJson((src as any)[tk]);
-      if (tv !== null && typeof tv === 'object') {
-        addSection(label, tv, hasPrimarySection ? 'secondary' : 'primary');
+      const existingSectionEntry = getActiveSectionEntry();
+      if (!existingSectionEntry) {
+        // Start a brand new top-level Section card!
+        const secId = `section_${sections.length + 1}`;
+        const newSection: QaSection = {
+          id: secId,
+          title: humanHeading,
+          items: []
+        };
+        sections.push(newSection);
+        sectionItemSeen.set(secId, new Set<string>());
+        stack.push({
+          depth: lineDepth,
+          rawTitle: rawHeading,
+          label: humanHeading,
+          isWrapper: false,
+          section: newSection
+        });
       } else {
-        addSection(label, { [tk]: tv }, hasPrimarySection ? 'secondary' : 'primary');
+        // Nested sub-heading inside the active section (e.g. Boundaries inside Property Details, Address inside First Party Details)
+        stack.push({
+          depth: lineDepth,
+          rawTitle: rawHeading,
+          label: humanHeading,
+          isWrapper: false,
+          section: null
+        });
       }
-    }
-  }
-
-  // 5. Flat form maps (`formData`, `fields`, `answers`, `extraFields`, `customFields`, `submittedInputs`)
-  const secondaryFlatKeys = [
-    'formData',
-    'fields',
-    'answers',
-    'extraFields',
-    'customFields',
-    'submittedInputs'
-  ];
-  for (const sk of secondaryFlatKeys) {
-    handledRootKeys.add(normKey(sk));
-    const sv = tryParseJson((src as any)[sk]);
-    if (sv && typeof sv === 'object') {
-      addSection(
-        sk === 'formData' ? 'Submitted Form Details' : sk,
-        sv,
-        hasPrimarySection ? 'secondary' : 'primary'
-      );
-    }
-  }
-
-  // 6. Walk ALL remaining object/array containers on `src` (including `legalData`, `registrationData`, `party1`, `party2`, `propertyDetails`, `witnesses`, `checkboxes` if form terms, etc.)
-  for (const [k, rawV] of Object.entries(src)) {
-    const nk = normKey(k);
-    if (ENCRYPTED_KEY_RE.test(k) || SYSTEM_TRANSPORT_KEYS.has(nk) || ROOT_ENVELOPE_SKIP_KEYS.has(nk)) continue;
-    if (PROOF_CONTAINER_KEYS.has(nk) || PROOF_SCALAR_KEYS.has(nk)) continue;
-    if (handledRootKeys.has(nk)) continue;
-
-    const v = tryParseJson(rawV);
-    if (v !== null && typeof v === 'object') {
-      // Distinguish proof checkboxes `{ checkbox1..5, allAccepted }` from regular form term checkboxes
-      if (nk === 'checkboxes' && !Array.isArray(v)) {
-        const boxKeys = Object.keys(v).map(normKey);
-        if (boxKeys.some((bk) => /^checkbox[1-5]$|^cb[1-5]$|^allaccepted$/.test(bk))) {
-          pushProofItems(v);
-          continue;
-        }
-      }
-      const heading =
-        !Array.isArray(v) &&
-        ((v as any).sectionTitle ?? (v as any).title ?? (v as any).heading ?? (v as any).sectionName)
-          ? String(
-              (v as any).sectionTitle ??
-                (v as any).title ??
-                (v as any).heading ??
-                (v as any).sectionName
-            )
-          : (nk === 'legaldata'
-              ? 'Legal Document Details'
-              : nk === 'registrationdata'
-                ? 'Registration Details'
-                : k);
-      addSection(heading, v, hasPrimarySection ? 'secondary' : 'primary');
-    }
-  }
-
-  // Ensure any unique fields from `order.legalData` / `order.registrationData` (if populated by DB columns outside `src`) are also preserved
-  if (order.legalData && typeof order.legalData === 'object') {
-    addSection('Legal Document Details', stripEncryptedGarbageClient(order.legalData), 'secondary');
-  }
-  if (order.registrationData && typeof order.registrationData === 'object') {
-    addSection('Registration Details', stripEncryptedGarbageClient(order.registrationData), 'secondary');
-  }
-
-  // 7. Collect any unique root scalar user inputs not already shown in sections (including clientPhone, clientEmail, state, stampDutyPaidBy, etc.)
-  const rootScalarItems: QaItem[] = [];
-  for (const [k, rawV] of Object.entries(src)) {
-    const nk = normKey(k);
-    if (
-      ENCRYPTED_KEY_RE.test(k) ||
-      SYSTEM_TRANSPORT_KEYS.has(nk) ||
-      ROOT_ENVELOPE_SKIP_KEYS.has(nk) ||
-      PROOF_SCALAR_KEYS.has(nk) ||
-      STRICT_BUILDER_META_KEYS.has(nk)
-    ) {
       continue;
     }
-    const v = tryParseJson(rawV);
-    if (v !== null && typeof v === 'object') continue;
-    const ansStr = scalarToVerbatimString(v);
-    const sig = `${nk}::${ansStr.trim()}`;
-    if (ansStr.trim() !== '' && seenNonEmptyPairs.has(sig)) continue;
-    if (seenSectionQuestionKeys.has(`additionaldetails::${nk}`)) continue;
-    seenSectionQuestionKeys.add(`additionaldetails::${nk}`);
-    if (ansStr.trim() !== '') seenNonEmptyPairs.add(sig);
-    rootScalarItems.push({
-      id: `root_item_${rootScalarItems.length + 1}`,
-      key: k,
-      question: k,
-      answer: ansStr
-    });
-  }
-  if (rootScalarItems.length > 0) {
-    sections.push({
-      id: `section_${sections.length + 1}`,
-      title: 'Additional Submitted Details',
-      items: rootScalarItems
-    });
-  }
 
-  // 8. Extract Real Proof / Consent / Timestamps cleanly (once, without duplicate rawProof)
-  for (const [k, rawV] of Object.entries(src)) {
-    const nk = normKey(k);
-    if (PROOF_CONTAINER_KEYS.has(nk) && rawV && typeof rawV === 'object') {
-      if (nk === 'part2') {
-        const obj = tryParseJson(rawV);
-        const isProofPart2 =
-          obj &&
-          typeof obj === 'object' &&
-          ('checkboxes' in obj ||
-            'consentId' in obj ||
-            'draftReferenceId' in obj ||
-            'checkbox1' in obj);
-        if (isProofPart2) {
-          pushProofItems(obj);
-        } else {
-          addSection('Part 2', obj, 'secondary');
-        }
+    if (line.type === 'pair') {
+      const rawKey = line.label || 'Detail';
+      const qLabel = formatHumanQuestionLabel(rawKey) || rawKey;
+      const activeSecEntry = lineDepth === 0 ? null : getActiveSectionEntry();
+
+      if (!activeSecEntry || !activeSecEntry.section) {
+        addQaItemToList(overviewItems, overviewSeen, 'overview', rawKey, qLabel, line.text);
       } else {
-        pushProofItems(tryParseJson(rawV));
+        const subParts = getSubPrefixParts(activeSecEntry.depth);
+        const fullQ = subParts.length > 0 ? `${subParts.join(' — ')} — ${qLabel}` : qLabel;
+        let secSeen = sectionItemSeen.get(activeSecEntry.section.id);
+        if (!secSeen) {
+          secSeen = new Set<string>();
+          sectionItemSeen.set(activeSecEntry.section.id, secSeen);
+        }
+        addQaItemToList(activeSecEntry.section.items, secSeen, activeSecEntry.section.id, rawKey, fullQ, line.text);
       }
-    } else if (PROOF_SCALAR_KEYS.has(nk) && (rawV === null || typeof rawV !== 'object')) {
-      const valStr = scalarToVerbatimString(rawV);
-      const sig = `${nk}::${valStr.trim()}`;
-      if (!proofSeen.has(sig)) {
-        proofSeen.add(sig);
-        proofItems.push({
-          id: `proof_item_${proofItems.length + 1}`,
-          key: k,
-          question: k,
-          answer: valStr
-        });
+      continue;
+    }
+
+    if (line.type === 'paragraph') {
+      const activeSecEntry = lineDepth === 0 ? null : getActiveSectionEntry();
+      if (!activeSecEntry || !activeSecEntry.section) {
+        const qLabel = `Detail ${overviewItems.length + 1}`;
+        addQaItemToList(overviewItems, overviewSeen, 'overview', undefined, qLabel, line.text);
+      } else {
+        const subParts = getSubPrefixParts(activeSecEntry.depth);
+        const itemNum = activeSecEntry.section.items.length + 1;
+        const fullQ = subParts.length > 0 ? `${subParts.join(' — ')} — Item ${itemNum}` : `Item ${itemNum}`;
+        let secSeen = sectionItemSeen.get(activeSecEntry.section.id);
+        if (!secSeen) {
+          secSeen = new Set<string>();
+          sectionItemSeen.set(activeSecEntry.section.id, secSeen);
+        }
+        addQaItemToList(activeSecEntry.section.items, secSeen, activeSecEntry.section.id, undefined, fullQ, line.text);
       }
     }
   }
 
-  if (proofItems.length > 0) {
-    sections.push({
-      id: `section_${sections.length + 1}`,
-      title: 'Consent Proof & Timestamps',
-      items: proofItems
+  // Ensure key top-level order overview fields (ID, State, Source, Category, Form Name) are present if omitted from rawPayload
+  const ensureOverviewField = (rawKey: string, question: string, value: any) => {
+    if (value === undefined || value === null || String(value).trim() === '') return;
+    const nk = normKey(rawKey);
+    const qnk = normKey(question);
+    const alreadyPresent = overviewItems.some(
+      (it) => normKey(it.key || '') === nk || normKey(it.question) === qnk
+    );
+    if (!alreadyPresent) {
+      addQaItemToList(overviewItems, overviewSeen, 'overview', rawKey, question, String(value));
+    }
+  };
+
+  ensureOverviewField('id', 'Order ID', order.id);
+  ensureOverviewField('state', 'State', order.state);
+  ensureOverviewField('source', 'Source', order.source);
+  ensureOverviewField('category', 'Category', order.category);
+  if (order.legalGroup) ensureOverviewField('legalGroup', 'Legal Group', order.legalGroup);
+  if (order.subCategory) ensureOverviewField('subCategory', 'Sub Category', order.subCategory);
+  ensureOverviewField('formName', 'Form Name', order.formName);
+
+  const nonEmptySections = sections.filter((s) => s.items.length > 0);
+  const finalSections: QaSection[] = [];
+
+  if (overviewItems.length > 0) {
+    finalSections.push({
+      id: 'section_1',
+      title: 'Order & Form Details',
+      items: overviewItems
     });
   }
+
+  nonEmptySections.forEach((sec) => {
+    const newId = `section_${finalSections.length + 1}`;
+    finalSections.push({
+      ...sec,
+      id: newId,
+      items: sec.items.map((it, idx) => ({
+        ...it,
+        id: `${newId}_item_${idx + 1}`
+      }))
+    });
+  });
 
   return {
     title: resolvedTitle,
-    sections,
-    extractorVersion: 2
+    sections: finalSections,
+    extractorVersion: CURRENT_QA_EXTRACTOR_VERSION
   };
 }
 
 /**
- * Extracts clean, deduplicated Form Questions & Answers (filled + optional + Main Terms),
- * plus real Proof / Consent / Timestamp records, with ZERO encrypted cipher strings
- * and ZERO internal metadata noise.
+ * Extracts clean, deduplicated Form Questions & Answers matching 100% of Direct Data,
+ * formatted cleanly into Question -> Answer sections for View and Edit.
  */
 export function extractOrderQaDocument(order: Order): QaDocument {
   if (!order) {
@@ -1303,68 +954,33 @@ export function extractOrderQaDocument(order: Order): QaDocument {
       ? stripEncryptedGarbageClient(order.rawPayload as Record<string, any>)
       : {};
 
-  // If admin explicitly edited and saved Q&A on Website 2 with the v2 extractor, honor the saved snapshot directly
+  // Honor saved admin edits created with the current v3 Direct-Data-parity extractor
   if (raw.qaDocument && Array.isArray(raw.qaDocument.sections)) {
-    const savedDoc: QaDocument = {
-      title: String(raw.qaDocument.title ?? order.formName ?? ''),
-      extractorVersion: Number(raw.qaDocument.extractorVersion || 0) || undefined,
-      sections: raw.qaDocument.sections.map((sec: any, sIdx: number) => ({
-        id: String(sec.id || `section_${sIdx + 1}`),
-        title: String(sec.title ?? ''),
-        items: Array.isArray(sec.items)
-          ? sec.items
-              .filter((it: any) => !isEncryptedStringValue(it?.answer))
-              .map((it: any, iIdx: number) => ({
-                id: String(it.id || `section_${sIdx + 1}_item_${iIdx + 1}`),
-                key: it.key !== undefined ? String(it.key) : undefined,
-                question: String(it.question ?? ''),
-                answer: String(it.answer ?? ''),
-                ...(typeof it.isOptional === 'boolean' ? { isOptional: it.isOptional } : {})
-              }))
-          : []
-      }))
-    };
-
-    if ((savedDoc.extractorVersion || 0) >= 2) {
-      return savedDoc;
+    const savedVersion = Number(raw.qaDocument.extractorVersion || 0);
+    if (savedVersion >= CURRENT_QA_EXTRACTOR_VERSION) {
+      return {
+        title: String(raw.qaDocument.title ?? order.formName ?? ''),
+        extractorVersion: savedVersion,
+        sections: raw.qaDocument.sections.map((sec: any, sIdx: number) => ({
+          id: String(sec.id || `section_${sIdx + 1}`),
+          title: String(sec.title ?? ''),
+          items: Array.isArray(sec.items)
+            ? sec.items
+                .filter((it: any) => !isEncryptedStringValue(it?.answer))
+                .map((it: any, iIdx: number) => ({
+                  id: String(it.id || `section_${sIdx + 1}_item_${iIdx + 1}`),
+                  key: it.key !== undefined ? String(it.key) : undefined,
+                  question: String(it.question ?? ''),
+                  answer: String(it.answer ?? ''),
+                  ...(typeof it.isOptional === 'boolean' ? { isOptional: it.isOptional } : {})
+                }))
+            : []
+        }))
+      };
     }
-
-    // Legacy pre-v2 saved qaDocument: preserve saved edits AND recover any sections/items missing from the old extractor (e.g. Main Terms)
-    const freshDoc = extractSectionsFromSource(order);
-    const savedTitleSet = new Set(savedDoc.sections.map((s) => normKey(s.title)));
-    const savedPairsSet = new Set<string>();
-    for (const s of savedDoc.sections) {
-      for (const it of s.items) {
-        const a = String(it.answer ?? '').trim();
-        if (a !== '') savedPairsSet.add(`${normKey(it.question)}::${a}`);
-      }
-    }
-
-    const mergedSections = [...savedDoc.sections];
-    for (const fSec of freshDoc.sections) {
-      const fNorm = normKey(fSec.title);
-      if (!savedTitleSet.has(fNorm)) {
-        const novelItems = fSec.items.filter((it) => {
-          const a = String(it.answer ?? '').trim();
-          return a === '' || !savedPairsSet.has(`${normKey(it.question)}::${a}`);
-        });
-        if (novelItems.length > 0) {
-          mergedSections.push({
-            ...fSec,
-            id: `section_${mergedSections.length + 1}`,
-            items: novelItems
-          });
-        }
-      }
-    }
-
-    return {
-      title: savedDoc.title || freshDoc.title,
-      sections: mergedSections
-    };
   }
 
-  return extractSectionsFromSource(order);
+  return buildQaDocumentFromDirectData(order);
 }
 
 /**
@@ -1394,7 +1010,7 @@ export function applyQaEditsToOrder(order: Order, qaDoc: QaDocument): Order {
 
   const normalizedDoc: QaDocument = {
     title: String(qaDoc.title ?? order.formName ?? ''),
-    extractorVersion: 2,
+    extractorVersion: CURRENT_QA_EXTRACTOR_VERSION,
     sections: normalizedSections
   };
 

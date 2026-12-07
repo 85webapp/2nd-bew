@@ -11,7 +11,7 @@
  * 5. Direct Data — Verbatim untouched data received from Website 1 (paragraphs / line-by-line / raw)
  */
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Order } from '../types';
 import { formatDateStandard } from '../utils/dateTime';
 import {
@@ -37,6 +37,7 @@ import {
 } from 'lucide-react';
 
 export type ProfileSection =
+  | 'hub'
   | 'confirmed'
   | 'cancelled'
   | 'pending'
@@ -50,6 +51,7 @@ interface ProfileDrawerModalProps {
   onConfirmOrder: (orderId: string) => void;
   onCancelOrder: (orderId: string, reason?: string) => void;
   onSelectOrderForView: (order: Order) => void;
+  navTick?: number;
 }
 
 function sanitizeJsonForRawView(obj: any): any {
@@ -62,13 +64,20 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
   orders,
   onConfirmOrder,
   onCancelOrder,
-  onSelectOrderForView
+  onSelectOrderForView,
+  navTick = 0
 }) => {
-  const [activeSection, setActiveSection] = useState<ProfileSection>('confirmed');
+  const [activeSection, setActiveSection] = useState<ProfileSection>('hub');
   const [directSearch, setDirectSearch] = useState('');
   const [selectedDirectOrderId, setSelectedDirectOrderId] = useState<string | null>(null);
   const [directViewFormat, setDirectViewFormat] = useState<'readable' | 'raw'>('readable');
   const [copiedDirect, setCopiedDirect] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setActiveSection('hub');
+    }
+  }, [isOpen, navTick]);
 
   const sortedOrders = useMemo(
     () =>
@@ -146,193 +155,242 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
     }
   };
 
-  return (
-    <div className="space-y-5 pb-20 max-w-6xl mx-auto">
-      {/* Top Full-Page Header */}
-      <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-2xs flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3 min-w-0">
-          <button
-            type="button"
-            onClick={onClose}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 transition-colors cursor-pointer shrink-0"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            <span>Back to Orders</span>
-          </button>
-
+  // ================= MAIN PROFILE HUB (5 FULL-WIDTH STACKED VERTICAL OPTIONS) =================
+  if (activeSection === 'hub') {
+    return (
+      <div className="space-y-6 pb-16 max-w-4xl mx-auto">
+        {/* Top Bar */}
+        <div className="bg-white border border-slate-200 rounded-xl px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-full bg-blue-600 text-white flex items-center justify-center font-bold shadow-xs shrink-0">
-              <User className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <h2 className="text-base sm:text-lg font-black text-slate-900 tracking-tight truncate">
-                Profile &amp; Order Management
-              </h2>
-              <p className="text-[11px] text-slate-500 font-medium truncate">
-                Order Lifecycle Status &amp; Direct Website 1 Data Archive
-              </p>
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>Back to Orders</span>
+            </button>
+
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-full bg-blue-600 text-white flex items-center justify-center font-bold shadow-xs shrink-0">
+                <User className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h1 className="text-base sm:text-lg font-bold text-slate-900 tracking-tight truncate">
+                  Profile &amp; Order Management
+                </h1>
+                <p className="text-xs text-slate-500 truncate">
+                  Select an option below to open its dedicated view.
+                </p>
+              </div>
             </div>
           </div>
         </div>
-      </div>
 
-      {/* 5 Navigation Sections */}
-      <div className="bg-white border border-slate-200 rounded-2xl p-3 shadow-2xs">
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+        {/* 5 Vertical Stacked Full-Width Option Cards */}
+        <div className="grid grid-cols-1 gap-4">
           {/* 1. Confirmed */}
           <button
             type="button"
             onClick={() => setActiveSection('confirmed')}
-            className={`flex items-center justify-between px-3.5 py-2.5 rounded-xl font-bold text-xs transition-all cursor-pointer ${
-              activeSection === 'confirmed'
-                ? 'bg-blue-600 text-white shadow-xs'
-                : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-            }`}
+            className="w-full text-left bg-white hover:bg-emerald-50/40 border border-slate-200 hover:border-emerald-400 rounded-2xl p-5 shadow-xs transition-all flex items-center justify-between gap-4 cursor-pointer group"
           >
-            <div className="flex items-center gap-1.5 truncate">
-              <CheckCircle2
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  activeSection === 'confirmed' ? 'text-white' : 'text-emerald-600'
-                }`}
-              />
-              <span className="truncate">Confirmed</span>
+            <div className="flex items-start gap-4 min-w-0">
+              <div className="w-11 h-11 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center shrink-0">
+                <CheckCircle2 className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <h2 className="text-sm sm:text-base font-bold text-slate-900">
+                    Confirmed
+                  </h2>
+                  <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                    {confirmedOrders.length}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  View approved orders with verified e-Stamp paper attached and confirmation complete.
+                </p>
+              </div>
             </div>
-            <span
-              className={`text-[10px] px-1.5 py-0.5 rounded-full font-mono ${
-                activeSection === 'confirmed'
-                  ? 'bg-blue-700 text-white'
-                  : 'bg-slate-200 text-slate-700'
-              }`}
-            >
-              {confirmedOrders.length}
-            </span>
+            <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-emerald-600 group-hover:translate-x-0.5 transition-all shrink-0" />
           </button>
 
           {/* 2. Cancelled */}
           <button
             type="button"
             onClick={() => setActiveSection('cancelled')}
-            className={`flex items-center justify-between px-3.5 py-2.5 rounded-xl font-bold text-xs transition-all cursor-pointer ${
-              activeSection === 'cancelled'
-                ? 'bg-blue-600 text-white shadow-xs'
-                : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-            }`}
+            className="w-full text-left bg-white hover:bg-red-50/40 border border-slate-200 hover:border-red-400 rounded-2xl p-5 shadow-xs transition-all flex items-center justify-between gap-4 cursor-pointer group"
           >
-            <div className="flex items-center gap-1.5 truncate">
-              <XCircle
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  activeSection === 'cancelled' ? 'text-white' : 'text-red-500'
-                }`}
-              />
-              <span className="truncate">Cancelled</span>
+            <div className="flex items-start gap-4 min-w-0">
+              <div className="w-11 h-11 rounded-xl bg-red-50 border border-red-200 text-red-600 flex items-center justify-center shrink-0">
+                <XCircle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <h2 className="text-sm sm:text-base font-bold text-slate-900">
+                    Cancelled
+                  </h2>
+                  <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-red-100 text-red-800 border border-red-200">
+                    {cancelledOrders.length}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Review all cancelled orders and inspect their archived form details.
+                </p>
+              </div>
             </div>
-            <span
-              className={`text-[10px] px-1.5 py-0.5 rounded-full font-mono ${
-                activeSection === 'cancelled'
-                  ? 'bg-blue-700 text-white'
-                  : 'bg-slate-200 text-slate-700'
-              }`}
-            >
-              {cancelledOrders.length}
-            </span>
+            <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-red-600 group-hover:translate-x-0.5 transition-all shrink-0" />
           </button>
 
           {/* 3. Pending */}
           <button
             type="button"
             onClick={() => setActiveSection('pending')}
-            className={`flex items-center justify-between px-3.5 py-2.5 rounded-xl font-bold text-xs transition-all cursor-pointer ${
-              activeSection === 'pending'
-                ? 'bg-blue-600 text-white shadow-xs'
-                : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-            }`}
+            className="w-full text-left bg-white hover:bg-amber-50/40 border border-slate-200 hover:border-amber-400 rounded-2xl p-5 shadow-xs transition-all flex items-center justify-between gap-4 cursor-pointer group"
           >
-            <div className="flex items-center gap-1.5 truncate">
-              <Clock
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  activeSection === 'pending' ? 'text-white' : 'text-amber-500'
-                }`}
-              />
-              <span className="truncate">Pending</span>
+            <div className="flex items-start gap-4 min-w-0">
+              <div className="w-11 h-11 rounded-xl bg-amber-50 border border-amber-200 text-amber-600 flex items-center justify-center shrink-0">
+                <Clock className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <h2 className="text-sm sm:text-base font-bold text-slate-900">
+                    Pending
+                  </h2>
+                  <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
+                    {pendingOrders.length}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Track orders waiting for e-Stamp paper upload before final confirmation.
+                </p>
+              </div>
             </div>
-            <span
-              className={`text-[10px] px-1.5 py-0.5 rounded-full font-mono ${
-                activeSection === 'pending'
-                  ? 'bg-blue-700 text-white'
-                  : 'bg-slate-200 text-slate-700'
-              }`}
-            >
-              {pendingOrders.length}
-            </span>
+            <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-amber-600 group-hover:translate-x-0.5 transition-all shrink-0" />
           </button>
 
           {/* 4. Submit Request */}
           <button
             type="button"
             onClick={() => setActiveSection('submit_request')}
-            className={`flex items-center justify-between px-3.5 py-2.5 rounded-xl font-bold text-xs transition-all cursor-pointer ${
-              activeSection === 'submit_request'
-                ? 'bg-blue-600 text-white shadow-xs'
-                : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-            }`}
+            className="w-full text-left bg-white hover:bg-blue-50/40 border border-slate-200 hover:border-blue-400 rounded-2xl p-5 shadow-xs transition-all flex items-center justify-between gap-4 cursor-pointer group"
           >
-            <div className="flex items-center gap-1.5 truncate">
-              <Send
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  activeSection === 'submit_request' ? 'text-white' : 'text-blue-500'
-                }`}
-              />
-              <span className="truncate">Submit Request</span>
+            <div className="flex items-start gap-4 min-w-0">
+              <div className="w-11 h-11 rounded-xl bg-blue-50 border border-blue-200 text-blue-600 flex items-center justify-center shrink-0">
+                <Send className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <h2 className="text-sm sm:text-base font-bold text-slate-900">
+                    Submit Request
+                  </h2>
+                  <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-blue-100 text-blue-800 border border-blue-200">
+                    {submitRequests.length}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Review incoming submissions, approve orders with attached e-Stamp, or cancel requests.
+                </p>
+              </div>
             </div>
-            <span
-              className={`text-[10px] px-1.5 py-0.5 rounded-full font-mono ${
-                activeSection === 'submit_request'
-                  ? 'bg-blue-700 text-white'
-                  : 'bg-slate-200 text-slate-700'
-              }`}
-            >
-              {submitRequests.length}
-            </span>
+            <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-blue-600 group-hover:translate-x-0.5 transition-all shrink-0" />
           </button>
 
           {/* 5. Direct Data */}
           <button
             type="button"
             onClick={() => setActiveSection('direct_data')}
-            className={`flex items-center justify-between px-3.5 py-2.5 rounded-xl font-bold text-xs transition-all cursor-pointer col-span-2 sm:col-span-1 ${
-              activeSection === 'direct_data'
-                ? 'bg-slate-900 text-white shadow-xs'
-                : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200'
-            }`}
+            className="w-full text-left bg-white hover:bg-indigo-50/40 border border-slate-200 hover:border-indigo-400 rounded-2xl p-5 shadow-xs transition-all flex items-center justify-between gap-4 cursor-pointer group"
           >
-            <div className="flex items-center gap-1.5 truncate">
-              <Database
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  activeSection === 'direct_data' ? 'text-white' : 'text-indigo-600'
-                }`}
-              />
-              <span className="truncate">Direct Data</span>
+            <div className="flex items-start gap-4 min-w-0">
+              <div className="w-11 h-11 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-600 flex items-center justify-center shrink-0">
+                <Database className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <h2 className="text-sm sm:text-base font-bold text-slate-900">
+                    Direct Data
+                  </h2>
+                  <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200">
+                    {orders.length}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Inspect complete verbatim Website 1 submission payloads line-by-line or in raw format.
+                </p>
+              </div>
             </div>
-            <span
-              className={`text-[10px] px-1.5 py-0.5 rounded-full font-mono ${
-                activeSection === 'direct_data'
-                  ? 'bg-slate-700 text-white'
-                  : 'bg-indigo-200/80 text-indigo-900'
-              }`}
-            >
-              {orders.length}
-            </span>
+            <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-indigo-600 group-hover:translate-x-0.5 transition-all shrink-0" />
           </button>
         </div>
+      </div>
+    );
+  }
+
+  const sectionMetaMap: Record<
+    Exclude<ProfileSection, 'hub'>,
+    { title: string; subtitle: string; count: number }
+  > = {
+    confirmed: {
+      title: 'Confirmed Orders',
+      subtitle: 'e-Stamp attached & approved in Submit Request',
+      count: confirmedOrders.length
+    },
+    cancelled: {
+      title: 'Cancelled Orders',
+      subtitle: 'Orders marked as cancelled',
+      count: cancelledOrders.length
+    },
+    pending: {
+      title: 'Pending Orders',
+      subtitle: 'Orders where e-Stamp paper is not attached yet',
+      count: pendingOrders.length
+    },
+    submit_request: {
+      title: 'Submit Request',
+      subtitle: 'Review queue with Confirm & Cancel actions',
+      count: submitRequests.length
+    },
+    direct_data: {
+      title: 'Direct Data',
+      subtitle: 'Verbatim Website 1 submission data archive',
+      count: sortedOrders.length
+    }
+  };
+
+  const currentMeta = sectionMetaMap[activeSection];
+
+  return (
+    <div className="space-y-5 pb-20 max-w-6xl mx-auto">
+      {/* Dedicated Sub-Screen Header with Back to Profile */}
+      <div className="bg-white border border-slate-200 rounded-xl px-4 py-3.5 shadow-2xs flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={() => setActiveSection('hub')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span>Back to Profile</span>
+          </button>
+
+          <div className="min-w-0">
+            <h2 className="text-base sm:text-lg font-bold text-slate-900 tracking-tight truncate">
+              {currentMeta.title}
+            </h2>
+            <p className="text-xs text-slate-500 truncate">{currentMeta.subtitle}</p>
+          </div>
+        </div>
+
+        <span className="text-xs font-mono font-bold px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 border border-slate-200">
+          {currentMeta.count} {currentMeta.count === 1 ? 'Record' : 'Records'}
+        </span>
       </div>
 
       {/* ================= SECTION 1: CONFIRMED ================= */}
       {activeSection === 'confirmed' && (
         <div className="space-y-3">
-          <div className="flex items-center justify-between text-xs text-slate-600 font-semibold px-1">
-            <span>Confirmed Orders (e-Stamp attached &amp; approved in Submit Request):</span>
-            <span>{confirmedOrders.length} Records</span>
-          </div>
 
           {confirmedOrders.length === 0 ? (
             <div className="bg-white rounded-2xl border border-gray-200 p-12 text-center">
@@ -395,11 +453,6 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
       {/* ================= SECTION 2: CANCELLED ================= */}
       {activeSection === 'cancelled' && (
         <div className="space-y-3">
-          <div className="flex items-center justify-between text-xs text-slate-600 font-semibold px-1">
-            <span>Cancelled Orders:</span>
-            <span>{cancelledOrders.length} Records</span>
-          </div>
-
           {cancelledOrders.length === 0 ? (
             <div className="bg-white rounded-2xl border border-gray-200 p-12 text-center">
               <XCircle className="w-10 h-10 text-slate-300 mx-auto mb-2" />
@@ -458,11 +511,6 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
       {/* ================= SECTION 3: PENDING ================= */}
       {activeSection === 'pending' && (
         <div className="space-y-3">
-          <div className="flex items-center justify-between text-xs text-slate-600 font-semibold px-1">
-            <span>Pending Orders (e-Stamp paper not attached yet):</span>
-            <span>{pendingOrders.length} Records</span>
-          </div>
-
           {pendingOrders.length === 0 ? (
             <div className="bg-white rounded-2xl border border-gray-200 p-12 text-center">
               <Clock className="w-10 h-10 text-slate-300 mx-auto mb-2" />

@@ -102,6 +102,7 @@ export default function App() {
   const [isSettingsPageOpen, setIsSettingsPageOpen] = useState(false);
   const [settingsNavTick, setSettingsNavTick] = useState(0);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
+  const [profileNavTick, setProfileNavTick] = useState(0);
   const [isUnlockerOpen, setIsUnlockerOpen] = useState(false);
   const [autoDecryptNotice, setAutoDecryptNotice] = useState<string | null>(null);
   const [ordersSyncWarning, setOrdersSyncWarning] = useState<string | null>(null);
@@ -676,6 +677,7 @@ export default function App() {
           setViewingOrder(null);
           setIsSettingsPageOpen(false);
           setIsProfileOpen(true);
+          setProfileNavTick((t) => t + 1);
         }}
         onOpenUnlocker={() => setIsUnlockerOpen(true)}
         masterKeyConfigured={Boolean(masterKey)}
@@ -713,6 +715,7 @@ export default function App() {
           ) : isProfileOpen ? (
             <ProfileDrawerModal
               isOpen={isProfileOpen}
+              navTick={profileNavTick}
               onClose={() => setIsProfileOpen(false)}
               orders={orders}
               onConfirmOrder={handleConfirmOrder}

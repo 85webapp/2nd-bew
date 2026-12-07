@@ -26,7 +26,7 @@ export const SubmittedFormDetailsView: React.FC<SubmittedFormDetailsViewProps> =
   const totalQuestions = qaDoc.sections.reduce((acc, s) => acc + s.items.length, 0);
 
   return (
-    <div className="no-print space-y-5 max-w-4xl mx-auto">
+    <div className="no-print space-y-5 w-full">
       {/* Document Title Header */}
       <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-2xs flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-start gap-3 min-w-0">
@@ -73,7 +73,7 @@ export const SubmittedFormDetailsView: React.FC<SubmittedFormDetailsViewProps> =
               </span>
             </div>
 
-            {/* Question -> Answer Rows (0% Removed / 0% Shortened / 0% Added) */}
+            {/* Question -> Answer Rows */}
             <div className="divide-y divide-slate-100">
               {section.items.map((item) => (
                 <div
@@ -84,7 +84,11 @@ export const SubmittedFormDetailsView: React.FC<SubmittedFormDetailsViewProps> =
                     {item.question}
                   </div>
                   <div className="sm:col-span-7 text-sm font-semibold text-slate-900 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] min-h-[1.25rem]">
-                    {item.answer}
+                    {item.answer ? (
+                      item.answer
+                    ) : (
+                      <span className="text-slate-400 font-normal">—</span>
+                    )}
                   </div>
                 </div>
               ))}
