@@ -17,7 +17,8 @@ import { formatDateStandard } from '../utils/dateTime';
 import {
   getDirectDataSource,
   buildDirectDataLines,
-  directDataLinesToPlainText
+  directDataLinesToPlainText,
+  stripEncryptedGarbageClient
 } from '../utils/qaPayloadUtils';
 import {
   ArrowLeft,
@@ -52,7 +53,7 @@ interface ProfileDrawerModalProps {
 }
 
 function sanitizeJsonForRawView(obj: any): any {
-  return obj;
+  return stripEncryptedGarbageClient(obj);
 }
 
 export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({

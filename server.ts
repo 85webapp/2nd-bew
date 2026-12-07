@@ -305,8 +305,41 @@ function decryptAES256(encryptedInput: any, keyString: string = MASTER_KEY): { s
       }
     }
 
-    // Try base64 decoded string (could be JSON or colon-delimited AES payload)
+    // Try base64 decoded string (could be CryptoJS Salted__, JSON, or colon-delimited AES payload)
     try {
+      const b64Buf = Buffer.from(trimmed.replace(/\s+/g, ''), 'base64');
+      if (b64Buf.length > 16 && b64Buf.subarray(0, 8).toString('ascii') === 'Salted__') {
+        const salt = b64Buf.subarray(8, 16);
+        const ciphertext = b64Buf.subarray(16);
+        const passBuf = Buffer.from(String(keyString).trim(), 'utf8');
+        const evpKdf = (alg: string) => {
+          const blocks: Buffer[] = [];
+          let prev: Buffer = Buffer.alloc(0);
+          let total = 0;
+          while (total < 48) {
+            const h = crypto.createHash(alg);
+            h.update(prev);
+            h.update(passBuf);
+            h.update(salt);
+            prev = h.digest();
+            blocks.push(prev);
+            total += prev.length;
+          }
+          const derived = Buffer.concat(blocks);
+          return { key: derived.subarray(0, 32), iv: derived.subarray(32, 48) };
+        };
+        for (const alg of ['md5', 'sha256']) {
+          try {
+            const { key, iv } = evpKdf(alg);
+            const decipher = crypto.createDecipheriv('aes-256-cbc', key, iv);
+            const out = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+            if (out.trim().startsWith('{') || out.trim().startsWith('[')) {
+              return { success: true, data: JSON.parse(out) };
+            }
+          } catch {}
+        }
+      }
+
       const decoded = Buffer.from(trimmed, 'base64').toString('utf8');
       if (decoded.startsWith('{') || decoded.startsWith('[')) {
         return { success: true, data: JSON.parse(decoded) };
@@ -321,6 +354,43 @@ function decryptAES256(encryptedInput: any, keyString: string = MASTER_KEY): { s
   } catch (err: any) {
     return { success: false, error: err?.message || 'Decryption failed' };
   }
+}
+
+const ENCRYPTED_GARBAGE_KEY_REGEX = /^(encrypted_?payload|encrypted_?data|cipher_?text|cipher|enc_?key|raw_?input|hmac_?signature|signature)$/i;
+
+function isEncryptedCipherStringServer(val: any): boolean {
+  if (typeof val !== 'string') return false;
+  const s = val.trim();
+  if (!s) return false;
+  if (/^U2FsdGVk[A-Za-z0-9+/=_-]{12,}$/.test(s)) return true;
+  if (/^[0-9a-fA-F]{24,}:[0-9a-fA-F]{16,}(:[0-9a-fA-F]{16,})?$/.test(s)) return true;
+  if (s.startsWith('b64:') && s.length > 40) return true;
+  return false;
+}
+
+function stripEncryptedGarbageServer<T = any>(input: T): T {
+  if (input === null || input === undefined) return input;
+  if (typeof input === 'string') {
+    return (isEncryptedCipherStringServer(input) ? undefined : input) as unknown as T;
+  }
+  if (Array.isArray(input)) {
+    return input
+      .map((item) => stripEncryptedGarbageServer(item))
+      .filter((item) => item !== undefined) as unknown as T;
+  }
+  if (typeof input === 'object') {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(input as Record<string, any>)) {
+      if (ENCRYPTED_GARBAGE_KEY_REGEX.test(k)) continue;
+      if (typeof v === 'string' && isEncryptedCipherStringServer(v)) continue;
+      const cleaned = stripEncryptedGarbageServer(v);
+      if (cleaned !== undefined) {
+        out[k] = cleaned;
+      }
+    }
+    return out as T;
+  }
+  return input;
 }
 
 /**
@@ -997,7 +1067,7 @@ async function getOrdersTableColumns(resolvedSupabase: string, supabaseKey: stri
 }
 
 async function saveOrderToSupabase(orderRecord: any): Promise<{ saved: boolean; networkError?: boolean; error?: any }> {
-  const fullPayloadObj = orderRecord.rawPayload || orderRecord;
+  const fullPayloadObj = stripEncryptedGarbageServer(orderRecord.rawPayload || orderRecord);
   const fullFieldMap: Record<string, any> = {
     id: orderRecord.id,
     docket_id: orderRecord.rawPayload?.docketId || orderRecord.id,
@@ -1417,7 +1487,7 @@ async function handleReceiveOrder(req: Request, res: Response) {
   }
 
   // Merge outer wrapper identifiers/consentProof if Website 1 sent them beside body.payload
-  const rawDecryptedData: Record<string, any> = {
+  const rawDecryptedData: Record<string, any> = stripEncryptedGarbageServer({
     ...(body.orderId && !decryptedObj.orderId ? { orderId: body.orderId } : {}),
     ...(body.docketId && !decryptedObj.docketId ? { docketId: body.docketId } : {}),
     ...(body.consentProof && !decryptedObj.consentProof ? { consentProof: body.consentProof } : {}),
@@ -1425,9 +1495,11 @@ async function handleReceiveOrder(req: Request, res: Response) {
     ...(body.proofData && !decryptedObj.proofData ? { proofData: body.proofData } : {}),
     ...(body.proof && !decryptedObj.proof ? { proof: body.proof } : {}),
     ...decryptedObj
-  };
+  });
 
-  // Separate consent checkboxes + consentProof from main order/agreement/debit payload
+  const untouchedDecryptedSnapshot = JSON.parse(JSON.stringify(rawDecryptedData));
+
+  // Separate consent checkboxes + consentProof for Proof DB without removing user fields
   const { consentProof, sanitizedOrderData: baseOrderData } = extractAndSeparateConsentProof(rawDecryptedData, {
     clientIp,
     userAgent: String(req.headers['user-agent'] || '')
@@ -1845,7 +1917,8 @@ async function handleReceiveOrder(req: Request, res: Response) {
     mediaUrls: mediaResult.mediaUrls,
     uploadedFiles: mediaResult.uploadedFiles,
     rawPayload: {
-      ...orderData,
+      ...(stripEncryptedGarbageServer(orderData) || {}),
+      originalReceivedPayload: untouchedDecryptedSnapshot,
       state,
       clientEmail,
       uploadedFiles: mediaResult.uploadedFiles
@@ -2059,11 +2132,13 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
 
     const rows = await supaRes.json().catch(() => []);
     (Array.isArray(rows) ? rows : []).forEach((r: any) => {
-      const p = (r.payload && typeof r.payload === 'object' ? r.payload : null) ||
+      const pRaw = (r.payload && typeof r.payload === 'object' ? r.payload : null) ||
                 (r.order_data && typeof r.order_data === 'object' ? r.order_data : null) ||
                 (r.raw_payload && typeof r.raw_payload === 'object' ? r.raw_payload : null) ||
                 (r.data && typeof r.data === 'object' ? r.data : null) ||
                 {};
+      const pClean = stripEncryptedGarbageServer(pRaw);
+      const p = pClean && typeof pClean === 'object' && !Array.isArray(pClean) ? pClean : {};
       const resolvedId = String(r.docket_id || p.id || p.orderId || r.id);
       const existing = orderMap.get(resolvedId);
       const resolvedClientName = r.client_name || r.customer_name || p.clientName || p.party1?.fullName || p.firstParty || existing?.clientName || 'Client';
@@ -2085,7 +2160,7 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
         state: resolvedState,
         stampDutyValue: r.stamp_duty_value ?? p.stampDutyValue ?? p.stampDutyAmount ?? existing?.stampDutyValue ?? 0,
         status: r.status || p.status || existing?.status || 'decrypted',
-        legalData: r.legal_data || p.legalData || existing?.legalData || (p.party1 || p.structuredBlocks ? {
+        legalData: stripEncryptedGarbageServer(r.legal_data) || p.legalData || existing?.legalData || (p.party1 || p.structuredBlocks ? {
           documentType: p.formType || 'custom_document',
           documentTitle: resolvedFormName,
           stampDutyAmount: r.stamp_duty_value ?? p.stampDutyAmount ?? 500,
@@ -2098,12 +2173,12 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
           clauses: p.clauses,
           structuredBlocks: p.structuredBlocks || p.documentSections?.['Main Document']?.structuredBlocks
         } : undefined),
-        registrationData: r.registration_data || p.registrationData || existing?.registrationData,
+        registrationData: stripEncryptedGarbageServer(r.registration_data) || p.registrationData || existing?.registrationData,
         stampData: r.stamp_data || p.stampData || existing?.stampData,
         photoUrl: r.photo_url || p.photoUrl || existing?.photoUrl || null,
         mediaUrls: r.media_urls || p.mediaUrls || existing?.mediaUrls || [],
         uploadedFiles: p.uploadedFiles || existing?.uploadedFiles || [],
-        rawPayload: Object.keys(p).length > 0 ? p : (existing?.rawPayload || r),
+        rawPayload: Object.keys(p).length > 0 ? p : (existing?.rawPayload || stripEncryptedGarbageServer(r)),
         createdAt: r.created_at || p.createdAt || existing?.createdAt,
         updatedAt: r.updated_at || r.created_at || existing?.updatedAt,
         source: r.source || p.source || existing?.source || 'Website A',
@@ -2133,8 +2208,9 @@ const handlePutOrder = async (req: Request, res: Response) => {
     return res.status(400).json({ success: false, error: 'Order ID and updated order object are required' });
   }
 
+  const cleanIncoming = stripEncryptedGarbageServer(incomingOrder);
   const updatedOrder = {
-    ...incomingOrder,
+    ...cleanIncoming,
     id: orderId,
     updatedAt: new Date().toISOString()
   };
@@ -2474,7 +2550,7 @@ app.post('/api/webhook/website-a', async (req: Request, res: Response) => {
     status: 'decrypted',
     legalData: orderData.legalData || null,
     registrationData: orderData.registrationData || null,
-    rawPayload: orderData,
+    rawPayload: stripEncryptedGarbageServer(orderData),
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     source: 'Website A'

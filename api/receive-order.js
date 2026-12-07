@@ -83,6 +83,85 @@ function tryAesPartsDecrypt(ivBuf, cipherBuf, tagBuf, keys) {
   return null;
 }
 
+function tryCryptoJsSaltedDecrypt(trimmed, passphrase) {
+  try {
+    if (!trimmed || typeof trimmed !== 'string') return null;
+    const buf = Buffer.from(trimmed.replace(/\s+/g, ''), 'base64');
+    if (buf.length <= 16 || buf.subarray(0, 8).toString('ascii') !== 'Salted__') {
+      return null;
+    }
+    const salt = buf.subarray(8, 16);
+    const ciphertext = buf.subarray(16);
+    const passBuf = Buffer.from(String(passphrase).trim(), 'utf8');
+
+    const evpKdf = (alg) => {
+      const blocks = [];
+      let prev = Buffer.alloc(0);
+      let total = 0;
+      while (total < 48) {
+        const h = crypto.createHash(alg);
+        h.update(prev);
+        h.update(passBuf);
+        h.update(salt);
+        prev = h.digest();
+        blocks.push(prev);
+        total += prev.length;
+      }
+      const derived = Buffer.concat(blocks);
+      return { key: derived.subarray(0, 32), iv: derived.subarray(32, 48) };
+    };
+
+    for (const alg of ['md5', 'sha256']) {
+      try {
+        const { key, iv } = evpKdf(alg);
+        const decipher = crypto.createDecipheriv('aes-256-cbc', key, iv);
+        const out = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+        if (out.trim().startsWith('{') || out.trim().startsWith('[')) {
+          return JSON.parse(out);
+        }
+      } catch {}
+    }
+  } catch {}
+  return null;
+}
+
+const ENCRYPTED_GARBAGE_KEY_REGEX = /^(encrypted_?payload|encrypted_?data|cipher_?text|cipher|enc_?key|raw_?input|hmac_?signature|signature)$/i;
+
+function isEncryptedCipherString(val) {
+  if (typeof val !== 'string') return false;
+  const s = val.trim();
+  if (!s) return false;
+  if (/^U2FsdGVk[A-Za-z0-9+/=_-]{12,}$/.test(s)) return true;
+  if (/^[0-9a-fA-F]{24,}:[0-9a-fA-F]{16,}(:[0-9a-fA-F]{16,})?$/.test(s)) return true;
+  if (s.startsWith('b64:') && s.length > 40) return true;
+  return false;
+}
+
+function stripEncryptedGarbage(input) {
+  if (input === null || input === undefined) return input;
+  if (typeof input === 'string') {
+    return isEncryptedCipherString(input) ? undefined : input;
+  }
+  if (Array.isArray(input)) {
+    return input
+      .map(stripEncryptedGarbage)
+      .filter((item) => item !== undefined);
+  }
+  if (typeof input === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(input)) {
+      if (ENCRYPTED_GARBAGE_KEY_REGEX.test(k)) continue;
+      if (typeof v === 'string' && isEncryptedCipherString(v)) continue;
+      const cleaned = stripEncryptedGarbage(v);
+      if (cleaned !== undefined) {
+        out[k] = cleaned;
+      }
+    }
+    return out;
+  }
+  return input;
+}
+
 function decryptPayload(encryptedInput, privateKeyOrPass) {
   if (!privateKeyOrPass || !String(privateKeyOrPass).trim()) {
     throw new Error('Server configuration error: PRIVATE_KEY is missing in environment variables.');
@@ -210,6 +289,10 @@ function decryptPayload(encryptedInput, privateKeyOrPass) {
       if (parsed !== null) return parsed;
     }
   }
+
+  // 3b. OpenSSL / CryptoJS Salted__ (U2FsdGVkX1...) AES-256-CBC
+  const saltedParsed = tryCryptoJsSaltedDecrypt(trimmed, privateKeyOrPass);
+  if (saltedParsed !== null) return saltedParsed;
 
   // 4. Plaintext JSON or Base64 JSON
   try {
@@ -463,9 +546,13 @@ export default async function handler(req, res) {
     }
 
     if (!decryptedData || typeof decryptedData !== 'object') {
-      decryptedData = (typeof payload === 'object' && payload !== null) ? payload : { rawInput: payload };
-      isDecrypted = false;
+      return res.status(422).json({
+        success: false,
+        hmacVerified,
+        error: 'Decryption failed: Unable to decrypt payload with configured key. Raw encrypted text was not stored.'
+      });
     }
+    decryptedData = stripEncryptedGarbage(decryptedData) || {};
 
     const clientIpHeader = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '';
     const rawIp = Array.isArray(clientIpHeader) ? clientIpHeader[0] : String(clientIpHeader || '');
@@ -530,8 +617,8 @@ export default async function handler(req, res) {
       decryptedData.registrationData?.applicantName
     );
 
-    // Capture 100% untouched decrypted snapshot as-is before any extraction or AI formatting
-    const untouchedDecryptedPayload = JSON.parse(JSON.stringify(decryptedData));
+    // Capture 100% untouched decrypted snapshot (minus any encrypted cipher strings) before AI formatting
+    const untouchedDecryptedPayload = stripEncryptedGarbage(JSON.parse(JSON.stringify(decryptedData)));
 
     // Extract consentProof for Proof DB without stripping/removing any fields from decryptedData
     const { consentProof, sanitizedOrderData } = extractAndSeparateConsentProof(decryptedData, {
@@ -732,8 +819,9 @@ export default async function handler(req, res) {
         undefined;
 
       const nowIso = new Date().toISOString();
+      const cleanedSourceData = stripEncryptedGarbage(sourceData) || {};
       const completePayloadObject = {
-        ...sourceData,
+        ...cleanedSourceData,
         originalReceivedPayload: untouchedDecryptedPayload,
         id: orderId,
         orderId,
@@ -1032,7 +1120,32 @@ export default async function handler(req, res) {
       draftReferenceId: consentProof?.draftReferenceId || null,
       consentProofError: consentProofSaveRes.error || null,
       aiFormatted,
-      order: dbResult.data?.[0] || finalNormalized.completePayloadObject,
+      order: dbResult.data?.[0] || {
+        id: finalNormalized.orderId,
+        referenceCode: finalNormalized.fullFieldMap.reference_code,
+        clientName: finalNormalized.clientName,
+        clientPhone: finalNormalized.clientPhone,
+        clientEmail: finalNormalized.clientEmail,
+        formType: finalNormalized.fullFieldMap.form_type,
+        formName: finalNormalized.formName,
+        category: finalNormalized.fullFieldMap.category,
+        state: finalNormalized.state,
+        stampDutyValue: finalNormalized.duty,
+        status: 'received',
+        legalData: finalNormalized.fullFieldMap.legal_data,
+        registrationData: finalNormalized.fullFieldMap.registration_data,
+        ...(finalNormalized.fullFieldMap.structured_blocks
+          ? { structuredBlocks: finalNormalized.fullFieldMap.structured_blocks }
+          : {}),
+        photoUrl,
+        mediaUrls,
+        uploadedFiles,
+        rawPayload: finalNormalized.completePayloadObject,
+        createdAt: finalNormalized.fullFieldMap.created_at,
+        updatedAt: finalNormalized.nowIso,
+        source: finalNormalized.fullFieldMap.source,
+        signatureVerified: hmacVerified
+      },
       processedAt: finalNormalized.nowIso
     });
   } catch (error) {

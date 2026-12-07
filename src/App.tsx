@@ -17,6 +17,7 @@ import {
   separateConsentProofFromDecryptedPayload,
   postConsentProofToServer
 } from './utils/consentProofClient';
+import { stripEncryptedGarbageClient } from './utils/qaPayloadUtils';
 
 // Components
 import { Header } from './components/Header';
@@ -47,7 +48,13 @@ export default function App() {
         localStorage.removeItem('ctc_orders_v3');
       }
       const saved = localStorage.getItem(STORAGE_ORDERS_KEY);
-      return saved ? JSON.parse(saved) : INITIAL_ORDERS;
+      if (!saved) return INITIAL_ORDERS;
+      const parsed = JSON.parse(saved);
+      return Array.isArray(parsed)
+        ? parsed.map((o: any) =>
+            o && o.status !== 'pending_decryption' ? stripEncryptedGarbageClient(o) : o
+          )
+        : INITIAL_ORDERS;
     } catch {
       return INITIAL_ORDERS;
     }
@@ -345,8 +352,9 @@ export default function App() {
       if (order.status === 'pending_decryption' && order.encryptedPayload) {
         const res = await decryptPayload(order.encryptedPayload, masterKey);
         if (res.success && res.data) {
-          const untouchedDecrypted = JSON.parse(JSON.stringify(res.data));
-          const { sanitizedData: decryptedData, extractedConsentPayload } = separateConsentProofFromDecryptedPayload(res.data);
+          const cleanResData = stripEncryptedGarbageClient(res.data);
+          const untouchedDecrypted = JSON.parse(JSON.stringify(cleanResData));
+          const { sanitizedData: decryptedData, extractedConsentPayload } = separateConsentProofFromDecryptedPayload(cleanResData);
           if (extractedConsentPayload) {
             postConsentProofToServer({
               ...extractedConsentPayload,
@@ -358,8 +366,9 @@ export default function App() {
           setOrders((prev) =>
             prev.map((o) => {
               if (o.id === order.id) {
+                const { encryptedPayload: _dropCipher, ...restOrder } = o;
                 updatedTarget = {
-                  ...o,
+                  ...restOrder,
                   status: 'decrypted',
                   clientName: decryptedData.clientName || decryptedData.party1?.fullName || o.clientName,
                   formName: decryptedData.formName || decryptedData.documentTitle || o.formName,
@@ -394,9 +403,11 @@ export default function App() {
 
       const result = await autoDecryptFromUrl(window.location.search, masterKey);
       if (result.detected && result.result) {
-        const untouchedDecrypted = JSON.parse(JSON.stringify(result.result));
-        const { sanitizedData, extractedConsentPayload } = separateConsentProofFromDecryptedPayload(result.result);
+        const cleanResult = stripEncryptedGarbageClient(result.result);
+        const untouchedDecrypted = JSON.parse(JSON.stringify(cleanResult));
+        const { sanitizedData, extractedConsentPayload } = separateConsentProofFromDecryptedPayload(cleanResult);
         const unlockedOrder = sanitizedData as Order;
+        delete unlockedOrder.encryptedPayload;
         
         // Assign sequential CTC-2026-XXXX format ID
         if (!unlockedOrder.id || !unlockedOrder.id.startsWith('CTC-2026-')) {

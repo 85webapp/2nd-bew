@@ -518,8 +518,43 @@ function normMainKey(k) {
   return String(k || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
 }
 
-function stripConsentKeysForMainDoc(obj) {
+const ENCRYPTED_GARBAGE_KEY_RE = /^(encrypted_?payload|encrypted_?data|cipher_?text|cipher|enc_?key|raw_?input|hmac_?signature|signature)$/i;
+
+function isEncryptedCipherStr(val) {
+  if (typeof val !== 'string') return false;
+  const s = val.trim();
+  if (!s) return false;
+  if (/^U2FsdGVk[A-Za-z0-9+/=_-]{12,}$/.test(s)) return true;
+  if (/^[0-9a-fA-F]{24,}:[0-9a-fA-F]{16,}(:[0-9a-fA-F]{16,})?$/.test(s)) return true;
+  if (s.startsWith('b64:') && s.length > 40) return true;
+  return false;
+}
+
+function stripEncryptedGarbageForDb(obj) {
+  if (obj === null || obj === undefined) return obj;
+  if (typeof obj === 'string') {
+    return isEncryptedCipherStr(obj) ? undefined : obj;
+  }
+  if (Array.isArray(obj)) {
+    return obj.map(stripEncryptedGarbageForDb).filter((item) => item !== undefined);
+  }
+  if (typeof obj === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (ENCRYPTED_GARBAGE_KEY_RE.test(k)) continue;
+      if (typeof v === 'string' && isEncryptedCipherStr(v)) continue;
+      const cleaned = stripEncryptedGarbageForDb(v);
+      if (cleaned !== undefined) {
+        out[k] = cleaned;
+      }
+    }
+    return out;
+  }
   return obj;
+}
+
+function stripConsentKeysForMainDoc(obj) {
+  return stripEncryptedGarbageForDb(obj);
 }
 
 function pickNonGenericName(...candidates) {

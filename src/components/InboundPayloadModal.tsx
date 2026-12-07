@@ -26,6 +26,7 @@ import {
   separateConsentProofFromDecryptedPayload,
   postConsentProofToServer
 } from '../utils/consentProofClient';
+import { stripEncryptedGarbageClient } from '../utils/qaPayloadUtils';
 import { Order } from '../types';
 
 interface InboundPayloadModalProps {
@@ -76,8 +77,9 @@ export const InboundPayloadModal: React.FC<InboundPayloadModalProps> = ({
         throw new Error(res.error || 'Decryption failed: Key mismatch or invalid payload.');
       }
 
-      const untouchedDecrypted = JSON.parse(JSON.stringify(res.data));
-      const { sanitizedData: orderData, extractedConsentPayload } = separateConsentProofFromDecryptedPayload(res.data);
+      const cleanDecrypted = stripEncryptedGarbageClient(res.data);
+      const untouchedDecrypted = JSON.parse(JSON.stringify(cleanDecrypted));
+      const { sanitizedData: orderData, extractedConsentPayload } = separateConsentProofFromDecryptedPayload(cleanDecrypted);
       const orderId = (orderData.id && String(orderData.id).startsWith('CTC-2026-'))
         ? orderData.id
         : `CTC-2026-${Math.floor(2020 + Math.random() * 8000)}`;
@@ -105,7 +107,6 @@ export const InboundPayloadModal: React.FC<InboundPayloadModalProps> = ({
         status: 'decrypted',
         source: 'Website A',
         signatureVerified: true,
-        encryptedPayload: encryptedInput.trim(),
         legalData: orderData.legalData || (orderData.party1 ? orderData : undefined),
         registrationData: orderData.registrationData,
         rawPayload: {

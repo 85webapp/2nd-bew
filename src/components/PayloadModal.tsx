@@ -9,6 +9,7 @@
 import React, { useState } from 'react';
 import { X, Zap, Lock, Unlock, ShieldCheck, ArrowRight } from 'lucide-react';
 import { encryptPayload, decryptPayload } from '../utils/crypto';
+import { stripEncryptedGarbageClient } from '../utils/qaPayloadUtils';
 import { Order } from '../types';
 
 interface PayloadModalProps {
@@ -214,9 +215,15 @@ export const PayloadModal: React.FC<PayloadModalProps> = ({
         throw new Error(decryptedResult.error || 'Decryption failed');
       }
 
-      const newOrder = decryptedResult.data as Order;
-      newOrder.encryptedPayload = encryptedCipher;
+      const cleanDecrypted = stripEncryptedGarbageClient(decryptedResult.data);
+      const untouchedDecrypted = JSON.parse(JSON.stringify(cleanDecrypted));
+      const newOrder = cleanDecrypted as Order;
+      delete newOrder.encryptedPayload;
       newOrder.status = 'decrypted';
+      newOrder.rawPayload = {
+        ...cleanDecrypted,
+        originalReceivedPayload: untouchedDecrypted
+      };
 
       await new Promise(r => setTimeout(r, 300));
 

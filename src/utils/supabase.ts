@@ -7,6 +7,7 @@
  */
 
 import { Order, AuditLog } from '../types';
+import { stripEncryptedGarbageClient } from './qaPayloadUtils';
 
 export interface SupabaseConfig {
   url: string;
@@ -185,10 +186,11 @@ export async function fetchOrdersFromSupabase(customConfig?: SupabaseConfig): Pr
     const rows = await res.json();
     return (Array.isArray(rows) ? rows : []).map((r: any) => {
       const pRaw = safeJson(r.payload) || safeJson(r.order_data) || safeJson(r.raw_payload) || safeJson(r.data) || {};
-      const p = (pRaw && typeof pRaw === 'object' && !Array.isArray(pRaw)) ? pRaw : {};
-      const rLegal = safeJson(r.legal_data);
+      const pClean = stripEncryptedGarbageClient(pRaw);
+      const p = (pClean && typeof pClean === 'object' && !Array.isArray(pClean)) ? pClean : {};
+      const rLegal = stripEncryptedGarbageClient(safeJson(r.legal_data));
       const pLegal = safeJson(p.legalData);
-      const rReg = safeJson(r.registration_data);
+      const rReg = stripEncryptedGarbageClient(safeJson(r.registration_data));
       const pReg = safeJson(p.registrationData);
       const rStamp = safeJson(r.stamp_data);
       const pStamp = safeJson(p.stampData);
@@ -223,7 +225,7 @@ export async function fetchOrdersFromSupabase(customConfig?: SupabaseConfig): Pr
         photoUrl: r.photo_url || p.photoUrl || null,
         mediaUrls: Array.isArray(rMedia) ? rMedia : (Array.isArray(pMedia) ? pMedia : []),
         uploadedFiles: Array.isArray(p.uploadedFiles) ? p.uploadedFiles : [],
-        rawPayload: Object.keys(p).length > 0 ? p : r,
+        rawPayload: Object.keys(p).length > 0 ? p : stripEncryptedGarbageClient(r),
         source: r.source || p.source || 'Website A',
         signatureVerified: Boolean(p.hmacVerified ?? true)
       };

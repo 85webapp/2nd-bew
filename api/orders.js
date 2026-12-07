@@ -112,14 +112,26 @@ export default async function handler(req, res) {
         return null;
       };
 
+      const cleanCipher = (val) => {
+        if (!val || typeof val !== 'object') return val;
+        if (Array.isArray(val)) return val.map(cleanCipher);
+        const out = {};
+        for (const [k, v] of Object.entries(val)) {
+          if (/^(encrypted_?payload|encrypted_?data|cipher_?text|cipher|enc_?key|raw_?input|hmac_?signature|signature)$/i.test(k)) continue;
+          if (typeof v === 'string' && /^U2FsdGVk[A-Za-z0-9+/=_-]{12,}$/.test(v.trim())) continue;
+          out[k] = cleanCipher(v);
+        }
+        return out;
+      };
+
       const data = await resp.json().catch(() => []);
       const orders = (Array.isArray(data) ? data : []).map((r) => {
         const pRaw = safeJson(r.payload) || safeJson(r.order_data) || safeJson(r.raw_payload) || safeJson(r.data) || {};
-        const pClean = stripConsentFromOrderPayload(pRaw);
+        const pClean = cleanCipher(stripConsentFromOrderPayload(pRaw));
         const p = (pClean && typeof pClean === 'object' && !Array.isArray(pClean)) ? pClean : {};
-        const rLegal = safeJson(r.legal_data);
+        const rLegal = cleanCipher(safeJson(r.legal_data));
         const pLegal = safeJson(p.legalData);
-        const rReg = safeJson(r.registration_data);
+        const rReg = cleanCipher(safeJson(r.registration_data));
         const pReg = safeJson(p.registrationData);
         const rStamp = safeJson(r.stamp_data);
         const pStamp = safeJson(p.stampData);
@@ -176,7 +188,7 @@ export default async function handler(req, res) {
           photoUrl: r.photo_url || p.photoUrl || null,
           mediaUrls: Array.isArray(rMedia) ? rMedia : (Array.isArray(pMedia) ? pMedia : []),
           uploadedFiles: Array.isArray(p.uploadedFiles) ? p.uploadedFiles : [],
-          rawPayload: Object.keys(p).length > 0 ? p : stripConsentFromOrderPayload(r),
+          rawPayload: Object.keys(p).length > 0 ? p : cleanCipher(stripConsentFromOrderPayload(r)),
           createdAt: r.created_at || p.createdAt || new Date().toISOString(),
           updatedAt: r.updated_at || r.created_at || new Date().toISOString(),
           source: r.source || p.source || 'Website A',
@@ -208,7 +220,19 @@ export default async function handler(req, res) {
       return res.status(200).json({ success: true, order: incoming, supabaseSaved: false });
     }
 
-    const sanitizedPayload = stripConsentFromOrderPayload(incoming.rawPayload || incoming);
+    const cleanRawInput = (val) => {
+      if (!val || typeof val !== 'object') return val;
+      if (Array.isArray(val)) return val.map(cleanRawInput);
+      const out = {};
+      for (const [k, v] of Object.entries(val)) {
+        if (/^(encrypted_?payload|encrypted_?data|cipher_?text|cipher|enc_?key|raw_?input|hmac_?signature|signature)$/i.test(k)) continue;
+        if (typeof v === 'string' && /^U2FsdGVk[A-Za-z0-9+/=_-]{12,}$/.test(v.trim())) continue;
+        out[k] = cleanRawInput(v);
+      }
+      return out;
+    };
+
+    const sanitizedPayload = stripConsentFromOrderPayload(cleanRawInput(incoming.rawPayload || incoming));
     const structuredBlocks =
       incoming.legalData?.structuredBlocks ||
       sanitizedPayload?.structuredBlocks ||
@@ -248,7 +272,7 @@ export default async function handler(req, res) {
     return res.status(200).json({
       success: true,
       storage: useNeonMainDb ? 'Neon PostgreSQL' : 'Primary Supabase',
-      order: incoming,
+      order: cleanRawInput(incoming),
       supabaseSaved: Boolean(result.ok),
       supabaseError: result.ok ? null : (result.error || null)
     });
