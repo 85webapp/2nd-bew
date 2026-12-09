@@ -1479,78 +1479,124 @@ export async function updateMainDocumentStampInNeon(orderId, orderSnapshot, stam
 
 /**
  * Deletes rows from Neon PostgreSQL `public.orders` without dropping or altering the table.
+ * Checks all reachable Neon main DB pools and matches both top-level columns and JSONB ID fields.
  * @param {{ mode: 'all' | 'selected'; ids?: string[] }} params
  */
 export async function deleteMainDocumentOrdersFromNeon({ mode, ids = [] }) {
-  const ready = await ensureMainDocumentTablesReady();
-  if (!ready.ok) {
-    return { ok: false, configured: ready.configured, deletedCount: 0, error: ready.error };
-  }
-
-  const { poolBundle, schemaInfo } = ready;
-  if (!poolBundle) {
+  const configs = resolveAllNeonConnectionConfigs();
+  if (configs.length === 0) {
     return { ok: false, configured: false, deletedCount: 0, error: { message: 'Neon PostgreSQL not configured.' } };
   }
 
-  try {
-    if (mode === 'all') {
-      const res = await poolBundle.pool.query('DELETE FROM public.orders RETURNING id;');
-      return {
-        ok: true,
-        configured: true,
-        storage: 'Neon PostgreSQL',
-        deletedCount: res.rowCount || res.rows?.length || 0
-      };
-    }
+  const sanitized = Array.from(
+    new Set(
+      (ids || [])
+        .map((v) => String(v || '').trim())
+        .filter((s) => s.length > 0 && s.length <= 200)
+    )
+  ).slice(0, 400);
 
-    if (mode === 'selected') {
-      const sanitized = Array.from(
-        new Set(
-          (ids || [])
-            .map((v) => String(v || '').trim())
-            .filter((s) => s.length > 0 && s.length <= 160)
-        )
-      ).slice(0, 200);
-
-      if (sanitized.length === 0) {
-        return {
-          ok: false,
-          configured: true,
-          deletedCount: 0,
-          error: { message: 'No valid record IDs provided for deletion.' }
-        };
-      }
-
-      const whereClauses = [];
-      if (!schemaInfo || schemaInfo.columnsMap.has('id')) whereClauses.push('id::text = ANY($1::text[])');
-      if (!schemaInfo || schemaInfo.columnsMap.has('docket_id')) whereClauses.push('docket_id = ANY($1::text[])');
-      if (!schemaInfo || schemaInfo.columnsMap.has('reference_code')) whereClauses.push('reference_code = ANY($1::text[])');
-      if (whereClauses.length === 0) {
-        return { ok: false, configured: true, deletedCount: 0, error: { message: 'No matchable ID column in orders table.' } };
-      }
-
-      const res = await poolBundle.pool.query(
-        `DELETE FROM public.orders WHERE ${whereClauses.join(' OR ')} RETURNING id;`,
-        [sanitized]
-      );
-      return {
-        ok: true,
-        configured: true,
-        storage: 'Neon PostgreSQL',
-        deletedCount: res.rowCount || res.rows?.length || 0
-      };
-    }
-
-    return { ok: false, configured: true, deletedCount: 0, error: { message: 'Invalid deletion mode.' } };
-  } catch (err) {
+  if (mode === 'selected' && sanitized.length === 0) {
     return {
       ok: false,
       configured: true,
       deletedCount: 0,
-      error: {
-        message: redactConnectionCredentials(err?.message || 'Neon PostgreSQL delete failed'),
-        code: err?.code || undefined
-      }
+      error: { message: 'No valid record IDs provided for deletion.' }
     };
   }
+  if (mode !== 'all' && mode !== 'selected') {
+    return { ok: false, configured: true, deletedCount: 0, error: { message: 'Invalid deletion mode.' } };
+  }
+
+  let totalDeleted = 0;
+  let anySucceeded = false;
+  let lastError = null;
+  const testedPoolKeys = new Set();
+
+  for (const cfg of configs) {
+    const poolBundle = getOrCreatePoolForConfig(cfg);
+    if (!poolBundle || testedPoolKeys.has(poolBundle.key)) continue;
+    testedPoolKeys.add(poolBundle.key);
+
+    const schemaRes = await ensureMainDocumentSchemaForBundle(poolBundle);
+    if (!schemaRes.ok) {
+      lastError = schemaRes.error;
+      continue;
+    }
+
+    const { schemaInfo } = schemaRes;
+
+    try {
+      if (mode === 'all') {
+        const res = await poolBundle.pool.query('DELETE FROM public.orders RETURNING id;');
+        let deletedHere = res.rowCount || res.rows?.length || 0;
+        const verifyRes = await poolBundle.pool.query('SELECT COUNT(*)::int AS remaining FROM public.orders;');
+        const remaining = Number(verifyRes.rows?.[0]?.remaining || 0);
+        if (remaining > 0) {
+          lastError = {
+            message: `PostgreSQL delete left ${remaining} remaining row(s) in public.orders.`
+          };
+          continue;
+        }
+        anySucceeded = true;
+        totalDeleted += deletedHere;
+      } else {
+        const whereClauses = [];
+        if (!schemaInfo || schemaInfo.columnsMap.has('id')) {
+          whereClauses.push("TRIM(COALESCE(id::text, '')) = ANY($1::text[])");
+        }
+        if (!schemaInfo || schemaInfo.columnsMap.has('docket_id')) {
+          whereClauses.push("TRIM(COALESCE(docket_id::text, '')) = ANY($1::text[])");
+        }
+        if (!schemaInfo || schemaInfo.columnsMap.has('reference_code')) {
+          whereClauses.push("TRIM(COALESCE(reference_code::text, '')) = ANY($1::text[])");
+        }
+
+        const jsonCols = ['payload', 'raw_payload', 'order_data', 'data'];
+        for (const jcol of jsonCols) {
+          const colMeta = schemaInfo?.columnsMap?.get(jcol);
+          if (colMeta && (colMeta.dataType === 'jsonb' || colMeta.dataType === 'json')) {
+            whereClauses.push(`TRIM(COALESCE(${jcol}->>'id', '')) = ANY($1::text[])`);
+            whereClauses.push(`TRIM(COALESCE(${jcol}->>'orderId', '')) = ANY($1::text[])`);
+            whereClauses.push(`TRIM(COALESCE(${jcol}->>'referenceCode', '')) = ANY($1::text[])`);
+            whereClauses.push(`TRIM(COALESCE(${jcol}->>'draftReferenceId', '')) = ANY($1::text[])`);
+          }
+        }
+
+        if (whereClauses.length === 0) {
+          lastError = { message: 'No matchable ID column in orders table.' };
+          continue;
+        }
+
+        const res = await poolBundle.pool.query(
+          `DELETE FROM public.orders WHERE ${whereClauses.join(' OR ')} RETURNING id;`,
+          [sanitized]
+        );
+        anySucceeded = true;
+        totalDeleted += res.rowCount || res.rows?.length || 0;
+      }
+    } catch (err) {
+      lastError = {
+        message: redactConnectionCredentials(err?.message || 'Neon PostgreSQL delete failed'),
+        code: err?.code || undefined
+      };
+    }
+  }
+
+  if (anySucceeded) {
+    return {
+      ok: true,
+      configured: true,
+      storage: 'Neon PostgreSQL',
+      deletedCount: totalDeleted
+    };
+  }
+
+  return {
+    ok: false,
+    configured: true,
+    deletedCount: 0,
+    error: lastError || { message: 'Neon PostgreSQL delete failed across configured hosts.' }
+  };
 }
+

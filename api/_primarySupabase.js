@@ -363,14 +363,15 @@ function sanitizePostgrestInValues(ids) {
   const cleaned = [];
   for (const raw of ids) {
     const s = String(raw || '').trim();
-    if (!s || s.length > 160) continue;
+    if (!s || s.length > 200) continue;
     cleaned.push(`"${s.replace(/["\\]/g, '')}"`);
   }
-  return Array.from(new Set(cleaned)).slice(0, 200);
+  return Array.from(new Set(cleaned)).slice(0, 400);
 }
 
 /**
  * Permanently deletes stored rows from Primary Supabase `orders` table WITHOUT dropping or modifying the table.
+ * Also checks JSONB ID fields and verifies whether rows actually disappeared (detects RLS silent blocks).
  * mode: 'all' | 'selected'
  */
 export async function deleteOrdersFromPrimarySupabase({ mode, ids = [] }) {
@@ -385,12 +386,15 @@ export async function deleteOrdersFromPrimarySupabase({ mode, ids = [] }) {
   }
 
   let lastFailure = null;
+  let totalDeletedAcrossHosts = 0;
+  let anyHostSucceeded = false;
 
   for (const { cleanUrl, key } of candidates) {
     if (mode === 'all') {
-      const filters = ['id=not.is.null', 'created_at=not.is.null'];
+      const filters = ['id=not.is.null', 'created_at=not.is.null', 'created_at=gte.1900-01-01T00:00:00Z'];
       let deletedCount = 0;
       let succeeded = false;
+      let permissionDenied = false;
 
       for (const filter of filters) {
         const resWrap = await safeSupabaseFetch(
@@ -403,7 +407,7 @@ export async function deleteOrdersFromPrimarySupabase({ mode, ids = [] }) {
               Prefer: 'return=representation'
             }
           },
-          5000
+          6000
         );
 
         if (!resWrap.ok) {
@@ -415,6 +419,33 @@ export async function deleteOrdersFromPrimarySupabase({ mode, ids = [] }) {
         if (resp.ok) {
           const rows = await resp.json().catch(() => []);
           deletedCount = Array.isArray(rows) ? rows.length : 0;
+
+          // Verify no rows were silently preserved by Supabase RLS
+          const checkWrap = await safeSupabaseFetch(
+            `${cleanUrl}/rest/v1/orders?select=id&limit=1`,
+            {
+              method: 'GET',
+              headers: { apikey: key, Authorization: `Bearer ${key}` }
+            },
+            4000
+          );
+          if (checkWrap.ok && checkWrap.response.ok) {
+            const remainingRows = await checkWrap.response.json().catch(() => []);
+            if (Array.isArray(remainingRows) && remainingRows.length > 0) {
+              lastFailure = {
+                ok: false,
+                configured: true,
+                host: cleanUrl,
+                error: {
+                  message:
+                    'Supabase RLS policy prevented permanent DELETE (rows still exist). Enable DELETE policy or configure SUPABASE_SERVICE_ROLE_KEY.'
+                }
+              };
+              permissionDenied = true;
+              break;
+            }
+          }
+
           succeeded = true;
           break;
         }
@@ -424,15 +455,18 @@ export async function deleteOrdersFromPrimarySupabase({ mode, ids = [] }) {
         try { parsedErr = JSON.parse(errText); } catch { parsedErr = { message: errText, status: resp.status }; }
         lastFailure = { ok: false, configured: true, networkError: false, host: cleanUrl, error: parsedErr };
         if (parsedErr?.code === '42501' || resp.status === 401 || resp.status === 403) {
+          permissionDenied = true;
           break;
         }
       }
 
       if (succeeded) {
-        return { ok: true, configured: true, host: cleanUrl, deletedCount };
+        anyHostSucceeded = true;
+        totalDeletedAcrossHosts += deletedCount;
+        continue;
       }
-      if (lastFailure?.networkError) continue;
-      return lastFailure;
+      if (permissionDenied) return lastFailure;
+      continue;
     }
 
     if (mode === 'selected') {
@@ -441,7 +475,19 @@ export async function deleteOrdersFromPrimarySupabase({ mode, ids = [] }) {
         return { ok: false, configured: true, deletedCount: 0, error: { message: 'No valid record IDs provided for deletion.' } };
       }
       const inList = `(${quoted.join(',')})`;
-      const columnsToTry = ['id', 'docket_id', 'reference_code'];
+      const columnsToTry = [
+        'id',
+        'docket_id',
+        'reference_code',
+        'payload->>id',
+        'payload->>orderId',
+        'payload->>referenceCode',
+        'raw_payload->>id',
+        'raw_payload->>orderId',
+        'order_data->>id',
+        'order_data->>orderId',
+        'data->>id'
+      ];
       let totalDeleted = 0;
       let anySucceeded = false;
       let hostNetworkFailed = false;
@@ -457,7 +503,7 @@ export async function deleteOrdersFromPrimarySupabase({ mode, ids = [] }) {
               Prefer: 'return=representation'
             }
           },
-          5000
+          6000
         );
 
         if (!resWrap.ok) {
@@ -475,19 +521,30 @@ export async function deleteOrdersFromPrimarySupabase({ mode, ids = [] }) {
           const errText = await resp.text().catch(() => '');
           let parsedErr;
           try { parsedErr = JSON.parse(errText); } catch { parsedErr = { message: errText, status: resp.status }; }
-          lastFailure = { ok: false, configured: true, networkError: false, host: cleanUrl, error: parsedErr };
           if (parsedErr?.code === '42501' || resp.status === 401 || resp.status === 403) {
-            return lastFailure;
+            return { ok: false, configured: true, networkError: false, host: cleanUrl, error: parsedErr };
+          }
+          const isHarmlessTypeOrColErr =
+            resp.status === 400 &&
+            /invalid input syntax|does not exist|PGRST204|42703|22P02/i.test(
+              `${parsedErr?.code || ''} ${parsedErr?.message || ''} ${errText}`
+            );
+          if (!isHarmlessTypeOrColErr) {
+            lastFailure = { ok: false, configured: true, networkError: false, host: cleanUrl, error: parsedErr };
           }
         }
       }
 
       if (hostNetworkFailed) continue;
       if (anySucceeded) {
-        return { ok: true, configured: true, host: cleanUrl, deletedCount: totalDeleted };
+        anyHostSucceeded = true;
+        totalDeletedAcrossHosts += totalDeleted;
       }
-      return lastFailure || { ok: false, configured: true, deletedCount: 0, error: { message: 'Failed to delete selected orders.' } };
     }
+  }
+
+  if (anyHostSucceeded) {
+    return { ok: true, configured: true, deletedCount: totalDeletedAcrossHosts };
   }
 
   return (
@@ -499,4 +556,5 @@ export async function deleteOrdersFromPrimarySupabase({ mode, ids = [] }) {
     }
   );
 }
+
 

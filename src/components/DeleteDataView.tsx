@@ -13,6 +13,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Order } from '../types';
 import { formatDateStandard } from '../utils/dateTime';
+import { deleteOrdersFromSupabase } from '../utils/supabase';
 import {
   ArrowLeft,
   Trash2,
@@ -40,6 +41,39 @@ interface DeleteResultBanner {
   type: 'success' | 'warning' | 'error';
   title: string;
   detail: string;
+}
+
+function collectOrderMatchIds(order: Order): string[] {
+  const raw = (order.rawPayload || {}) as Record<string, any>;
+  const orig = (raw.originalReceivedPayload || {}) as Record<string, any>;
+  const cp = (raw.consentProof || orig.consentProof || {}) as Record<string, any>;
+  const rawCandidates = [
+    order.id,
+    order.referenceCode,
+    raw.id,
+    raw.orderId,
+    raw.referenceCode,
+    raw.draftReferenceId,
+    raw.documentId,
+    raw.consentId,
+    orig.id,
+    orig.orderId,
+    orig.draftReferenceId,
+    orig.documentId,
+    orig.consentId,
+    cp.id,
+    cp.consentId,
+    cp.draftReferenceId,
+    cp.documentId,
+    cp.orderId
+  ];
+  return Array.from(
+    new Set(
+      rawCandidates
+        .map((v) => String(v || '').trim())
+        .filter((s) => s.length > 0 && s.length <= 200)
+    )
+  );
 }
 
 export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
@@ -70,14 +104,18 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
       if (res.ok) {
         const data = await res.json();
         if (data?.success && Array.isArray(data.orders)) {
-          const map = new Map<string, Order>();
-          for (const o of data.orders as Order[]) {
-            if (o?.id) map.set(o.id, o);
+          if (data.configured) {
+            setRemoteOrders(data.orders as Order[]);
+          } else {
+            const map = new Map<string, Order>();
+            for (const o of data.orders as Order[]) {
+              if (o?.id) map.set(o.id, o);
+            }
+            for (const o of orders) {
+              if (o?.id && !map.has(o.id)) map.set(o.id, o);
+            }
+            setRemoteOrders(Array.from(map.values()));
           }
-          for (const o of orders) {
-            if (o?.id && !map.has(o.id)) map.set(o.id, o);
-          }
-          setRemoteOrders(Array.from(map.values()));
           setIsLoading(false);
           return;
         }
@@ -96,14 +134,13 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
   // Keep synced when prop orders change externally
   useEffect(() => {
     setRemoteOrders((prev) => {
-      if (prev.length === 0 && orders.length === 0) return prev;
-      const map = new Map<string, Order>();
-      for (const o of orders) map.set(o.id, o);
-      for (const o of prev) {
-        if (map.has(o.id)) continue;
-        // Keep remote-fetched rows unless already removed
+      if (orders.length === 0) return [];
+      const propMap = new Map<string, Order>(orders.map((o) => [o.id, o]));
+      const merged = prev.filter((o) => propMap.has(o.id)).map((o) => propMap.get(o.id)!);
+      for (const o of orders) {
+        if (!merged.some((m) => m.id === o.id)) merged.push(o);
       }
-      return prev.length > 0 ? prev : orders;
+      return merged;
     });
   }, [orders]);
 
@@ -162,21 +199,40 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
   const executePermanentDelete = async () => {
     if (!pendingMode) return;
     const idsToDelete = pendingMode === 'selected' ? Array.from(selectedIds) : [];
+    const matchIds =
+      pendingMode === 'selected'
+        ? Array.from(
+            new Set(
+              remoteOrders
+                .filter((o) => selectedIds.has(o.id))
+                .flatMap((o) => collectOrderMatchIds(o))
+                .concat(idsToDelete)
+            )
+          )
+        : [];
+
     setIsDeleting(true);
     setResultBanner(null);
 
     try {
-      const res = await fetch('/api/orders/delete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const [res, clientSupaRes] = await Promise.all([
+        fetch('/api/orders/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: pendingMode,
+            ids: idsToDelete,
+            matchIds,
+            confirmStep1: true,
+            confirmStep2: true,
+            deleteProofsAlso
+          })
+        }),
+        deleteOrdersFromSupabase({
           mode: pendingMode,
-          ids: idsToDelete,
-          confirmStep1: true,
-          confirmStep2: true,
-          deleteProofsAlso
+          ids: matchIds.length > 0 ? matchIds : idsToDelete
         })
-      });
+      ]);
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -189,9 +245,28 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
         return;
       }
 
-      const deletedOrdersCount = Number(data?.deletedOrdersCount || 0);
+      const deletedOrdersCount =
+        Number(data?.deletedOrdersCount || 0) + Number(clientSupaRes?.deletedCount || 0);
       const deletedProofsCount = Number(data?.deletedProofsCount || 0);
-      const warnings: string[] = Array.isArray(data?.warnings) ? data.warnings : [];
+      const warnings: string[] = Array.isArray(data?.warnings) ? [...data.warnings] : [];
+      if (clientSupaRes.configured && !clientSupaRes.ok && clientSupaRes.error) {
+        warnings.push(clientSupaRes.error);
+      }
+
+      const primaryDbFailed = Boolean(data?.primaryConfigured && !data?.primaryDeleted);
+      const clientSupaFailed = Boolean(clientSupaRes.configured && !clientSupaRes.ok);
+      const proofDbFailed = Boolean(deleteProofsAlso && data?.proofConfigured && !data?.proofDeleted);
+
+      if (primaryDbFailed || clientSupaFailed) {
+        await loadRemoteOrders();
+        setResultBanner({
+          type: 'error',
+          title: 'Database Deletion Incomplete',
+          detail: warnings.join(' | ') || 'Database rejected permanent deletion. Records remain in database.'
+        });
+        setIsDeleting(false);
+        return;
+      }
 
       if (pendingMode === 'all') {
         setRemoteOrders([]);
@@ -204,11 +279,11 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
         onDeletionComplete('selected', idsToDelete);
       }
 
-      if (warnings.length > 0 && !data?.primaryDeleted) {
+      if (proofDbFailed || warnings.length > 0) {
         setResultBanner({
           type: 'warning',
-          title: 'Local Data Cleared With Database Notice',
-          detail: `${warnings.join(' | ')}`
+          title: 'Orders Deleted — Proof DB Notice',
+          detail: warnings.join(' | ')
         });
       } else {
         setResultBanner({
@@ -217,9 +292,9 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
             pendingMode === 'all'
               ? 'All Stored Data Permanently Deleted'
               : `${idsToDelete.length} Selected Record(s) Permanently Deleted`,
-          detail: `Removed ${deletedOrdersCount} order record(s)${
+          detail: `Permanently erased ${deletedOrdersCount} order record(s)${
             deleteProofsAlso ? ` and ${deletedProofsCount} consent proof record(s)` : ''
-          } from Neon PostgreSQL. Tables and columns remain intact for incoming orders.`
+          } across database and app storage. Tables and columns remain intact for incoming orders.`
         });
       }
 

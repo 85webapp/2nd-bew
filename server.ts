@@ -41,6 +41,9 @@ import {
   getMainDocumentOrderByIdFromNeon,
   deleteMainDocumentOrdersFromNeon
 } from './api/_neonMainDoc.js';
+import {
+  deleteOrdersFromPrimarySupabase as deleteOrdersFromPrimarySupabaseRest
+} from './api/_primarySupabase.js';
 
 dotenv.config();
 
@@ -1241,108 +1244,55 @@ async function saveOrderToSupabase(orderRecord: any): Promise<{ saved: boolean; 
 async function deleteOrdersFromPrimarySupabaseServer(params: {
   mode: 'all' | 'selected';
   ids?: string[];
-}): Promise<{ ok: boolean; configured: boolean; deletedCount: number; error?: any }> {
-  if (isNeonMainDocConfigured()) {
-    return deleteMainDocumentOrdersFromNeon({ mode: params.mode, ids: params.ids });
-  }
+}): Promise<{ ok: boolean; configured: boolean; deletedCount: number; error?: any; warnings?: string[] }> {
+  const useNeon = isNeonMainDocConfigured();
+  const supaCandidates = resolvePrimarySupabaseCandidates();
+  const useSupa = supaCandidates.length > 0;
 
-  const candidates = resolvePrimarySupabaseCandidates();
-  if (candidates.length === 0) {
+  if (!useNeon && !useSupa) {
     return { ok: false, configured: false, deletedCount: 0, error: { message: 'Main database credentials not configured.' } };
   }
 
-  let lastFailure: any = null;
-  for (const { cleanUrl, key } of candidates) {
-    if (params.mode === 'all') {
-      let deletedCount = 0;
-      let succeeded = false;
-      for (const filter of ['id=not.is.null', 'created_at=not.is.null']) {
-        const resWrap = await safeSupabaseFetch(
-          `${cleanUrl}/rest/v1/orders?${filter}`,
-          {
-            method: 'DELETE',
-            headers: {
-              apikey: key,
-              Authorization: `Bearer ${key}`,
-              Prefer: 'return=representation'
-            }
-          },
-          5000
-        );
-        if (!resWrap.ok) {
-          lastFailure = { ok: false, configured: true, networkError: true, deletedCount: 0, error: resWrap.network };
-          break;
-        }
-        if (resWrap.response.ok) {
-          const rows = await resWrap.response.json().catch(() => []);
-          deletedCount = Array.isArray(rows) ? rows.length : 0;
-          succeeded = true;
-          break;
-        }
-        const errText = await resWrap.response.text().catch(() => '');
-        let parsedErr: any;
-        try { parsedErr = JSON.parse(errText); } catch { parsedErr = { message: errText, status: resWrap.response.status }; }
-        lastFailure = { ok: false, configured: true, deletedCount: 0, error: parsedErr };
-        if (parsedErr?.code === '42501' || resWrap.response.status === 401 || resWrap.response.status === 403) break;
-      }
-      if (succeeded) return { ok: true, configured: true, deletedCount };
-      if (lastFailure?.networkError) continue;
-      return lastFailure;
-    }
-
-    if (params.mode === 'selected') {
-      const cleaned = Array.from(
-        new Set(
-          (params.ids || [])
-            .map((v) => String(v || '').trim())
-            .filter((s) => s.length > 0 && s.length <= 160)
-            .map((s) => `"${s.replace(/["\\]/g, '')}"`)
-        )
-      ).slice(0, 200);
-      if (cleaned.length === 0) return { ok: false, configured: true, deletedCount: 0, error: { message: 'No valid record IDs provided.' } };
-      const inList = `(${cleaned.join(',')})`;
-      let totalDeleted = 0;
-      let anyOk = false;
-      let netErr = false;
-      for (const col of ['id', 'docket_id', 'reference_code']) {
-        const resWrap = await safeSupabaseFetch(
-          `${cleanUrl}/rest/v1/orders?${col}=in.${encodeURIComponent(inList)}`,
-          {
-            method: 'DELETE',
-            headers: {
-              apikey: key,
-              Authorization: `Bearer ${key}`,
-              Prefer: 'return=representation'
-            }
-          },
-          5000
-        );
-        if (!resWrap.ok) {
-          netErr = true;
-          lastFailure = { ok: false, configured: true, networkError: true, deletedCount: 0, error: resWrap.network };
-          break;
-        }
-        if (resWrap.response.ok) {
-          anyOk = true;
-          const rows = await resWrap.response.json().catch(() => []);
-          if (Array.isArray(rows)) totalDeleted += rows.length;
-        } else {
-          const errText = await resWrap.response.text().catch(() => '');
-          let parsedErr: any;
-          try { parsedErr = JSON.parse(errText); } catch { parsedErr = { message: errText, status: resWrap.response.status }; }
-          lastFailure = { ok: false, configured: true, deletedCount: totalDeleted, error: parsedErr };
-          if (parsedErr?.code === '42501' || resWrap.response.status === 401 || resWrap.response.status === 403) {
-            return lastFailure;
-          }
-        }
-      }
-      if (netErr) continue;
-      if (anyOk) return { ok: true, configured: true, deletedCount: totalDeleted };
-      return lastFailure || { ok: false, configured: true, deletedCount: 0, error: { message: 'Failed to delete selected orders.' } };
-    }
+  const tasks: Array<Promise<{ label: string; ok: boolean; configured: boolean; deletedCount: number; error?: any }>> = [];
+  if (useNeon) {
+    tasks.push(
+      deleteMainDocumentOrdersFromNeon({ mode: params.mode, ids: params.ids }).then((r: any) => ({
+        label: 'Neon PostgreSQL (DATABASE_URL)',
+        ok: Boolean(r?.ok),
+        configured: Boolean(r?.configured),
+        deletedCount: Number(r?.deletedCount || 0),
+        error: r?.error
+      }))
+    );
+  }
+  if (useSupa) {
+    tasks.push(
+      deleteOrdersFromPrimarySupabaseRest({ mode: params.mode, ids: (params.ids || []) as any }).then((r: any) => ({
+        label: 'Primary Supabase',
+        ok: Boolean(r?.ok),
+        configured: Boolean(r?.configured),
+        deletedCount: Number(r?.deletedCount || 0),
+        error: r?.error
+      }))
+    );
   }
 
-  return lastFailure || { ok: false, configured: true, deletedCount: 0, error: { message: 'Primary Supabase delete failed.' } };
+  const settled = await Promise.allSettled(tasks);
+  const results = settled.map((s) =>
+    s.status === 'fulfilled'
+      ? s.value
+      : { label: 'Main DB', ok: false, configured: true, deletedCount: 0, error: { message: s.reason?.message || 'Delete failed' } }
+  );
+
+  const configured = results.some((r) => r.configured);
+  const ok = configured ? results.every((r) => !r.configured || r.ok) : true;
+  const deletedCount = results.reduce((sum, r) => sum + Number(r.deletedCount || 0), 0);
+  const firstError = results.find((r) => r.configured && !r.ok)?.error;
+  const warnings = results
+    .filter((r) => r.configured && !r.ok && r.error?.message)
+    .map((r) => `${r.label}: ${r.error.message}`);
+
+  return { ok, configured, deletedCount, error: firstError, warnings };
 }
 
 function extractMainDocumentBlockHints(data: any): Record<string, any> {
@@ -2243,6 +2193,7 @@ app.post('/api/orders/delete', async (req: Request, res: Response) => {
     const {
       mode,
       ids,
+      matchIds,
       confirmStep1,
       confirmStep2,
       deleteProofsAlso = true
@@ -2255,83 +2206,127 @@ app.post('/api/orders/delete', async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'Two-step confirmation is required.' });
     }
 
-    const sanitizedIds: string[] = Array.isArray(ids)
-      ? Array.from(new Set(ids.map((v: any) => String(v || '').trim()).filter((s) => s.length > 0 && s.length <= 160)))
-      : [];
+    const cleanIdList = (arr: any): string[] =>
+      Array.isArray(arr)
+        ? Array.from(new Set(arr.map((v: any) => String(v || '').trim()).filter((s) => s.length > 0 && s.length <= 200))).slice(0, 400)
+        : [];
 
-    if (mode === 'selected' && sanitizedIds.length === 0) {
+    const sanitizedIds = cleanIdList(ids);
+    const sanitizedMatchIds = Array.from(new Set([...sanitizedIds, ...cleanIdList(matchIds)])).slice(0, 400);
+
+    if (mode === 'selected' && sanitizedMatchIds.length === 0) {
       return res.status(400).json({ success: false, error: 'At least one record ID is required for selected deletion.' });
     }
 
-    // Clear in-memory server stores so /api/orders reflects deletion immediately
+    // Clear in-memory server stores and local generated uploads immediately
+    let localMemoryRemoved = 0;
     if (mode === 'all') {
+      localMemoryRemoved = activeOrdersStore.length;
       activeOrdersStore.length = 0;
+      notificationsLog.length = 0;
+      systemAuditTrail.length = 0;
       if (deleteProofsAlso !== false) {
         consentProofsStore.length = 0;
       }
+      for (const dir of [localDocPath, localMediaPath]) {
+        try {
+          if (fs.existsSync(dir)) {
+            for (const entry of fs.readdirSync(dir)) {
+              try {
+                fs.unlinkSync(path.join(dir, entry));
+              } catch {}
+            }
+          }
+        } catch {}
+      }
     } else {
-      const idSet = new Set(sanitizedIds);
+      const idSet = new Set(sanitizedMatchIds);
       for (let i = activeOrdersStore.length - 1; i >= 0; i--) {
         const o = activeOrdersStore[i];
-        if (idSet.has(String(o.id)) || idSet.has(String(o.referenceCode || ''))) {
+        const candidates = [
+          o?.id,
+          o?.referenceCode,
+          o?.rawPayload?.id,
+          o?.rawPayload?.orderId,
+          o?.rawPayload?.draftReferenceId
+        ]
+          .map((x) => String(x || '').trim())
+          .filter(Boolean);
+        if (candidates.some((c) => idSet.has(c))) {
           activeOrdersStore.splice(i, 1);
+          localMemoryRemoved++;
         }
       }
       if (deleteProofsAlso !== false) {
         for (let i = consentProofsStore.length - 1; i >= 0; i--) {
           const p = consentProofsStore[i];
-          if (
-            idSet.has(String(p.orderId || '')) ||
-            idSet.has(String(p.documentId || '')) ||
-            idSet.has(String(p.draftReferenceId || '')) ||
-            idSet.has(String(p.consentId || '')) ||
-            idSet.has(String(p.id || ''))
-          ) {
+          const pCandidates = [p?.orderId, p?.documentId, p?.draftReferenceId, p?.consentId, p?.id]
+            .map((x) => String(x || '').trim())
+            .filter(Boolean);
+          if (pCandidates.some((c) => idSet.has(c))) {
             consentProofsStore.splice(i, 1);
           }
         }
       }
+      for (const dir of [localDocPath, localMediaPath]) {
+        try {
+          if (fs.existsSync(dir)) {
+            for (const entry of fs.readdirSync(dir)) {
+              if (sanitizedMatchIds.some((mid) => mid.length >= 4 && entry.includes(mid))) {
+                try {
+                  fs.unlinkSync(path.join(dir, entry));
+                } catch {}
+              }
+            }
+          }
+        } catch {}
+      }
     }
 
     const [primarySettled, proofSettled] = await Promise.allSettled([
-      deleteOrdersFromPrimarySupabaseServer({ mode, ids: sanitizedIds }),
+      deleteOrdersFromPrimarySupabaseServer({ mode, ids: sanitizedMatchIds }),
       deleteProofsAlso !== false
-        ? deleteProofsFromSecondSupabase({ mode, ids: sanitizedIds })
+        ? deleteProofsFromSecondSupabase({ mode, ids: sanitizedMatchIds })
         : Promise.resolve({ ok: true, configured: false, deletedCount: 0, tableName: 'consent_proof_logs' })
     ]);
 
-    const primaryRes: { ok: boolean; configured: boolean; deletedCount: number; error?: any } =
+    const primaryRes: { ok: boolean; configured: boolean; deletedCount: number; error?: any; warnings?: string[] } =
       primarySettled.status === 'fulfilled'
         ? primarySettled.value
-        : { ok: false, configured: true, deletedCount: 0, error: { message: primarySettled.reason?.message || 'Primary delete failed' } };
+        : { ok: false, configured: true, deletedCount: 0, error: { message: primarySettled.reason?.message || 'Main DB delete failed' } };
 
     const proofRes: { ok: boolean; configured: boolean; deletedCount: number; tableName?: string; error?: any } =
       proofSettled.status === 'fulfilled'
         ? proofSettled.value
         : { ok: false, configured: true, deletedCount: 0, error: { message: proofSettled.reason?.message || 'Proof delete failed' } };
 
-    const warnings: string[] = [];
-    if (primaryRes.configured && !primaryRes.ok && primaryRes.error?.message) {
+    const warnings: string[] = Array.isArray(primaryRes.warnings) ? [...primaryRes.warnings] : [];
+    if (warnings.length === 0 && primaryRes.configured && !primaryRes.ok && primaryRes.error?.message) {
       warnings.push(`Main DB: ${primaryRes.error.message}`);
     }
     if (proofRes.configured && !proofRes.ok && proofRes.error?.message) {
       warnings.push(`Proof DB (PROOF_DATABASE_URL): ${proofRes.error.message}`);
     }
 
+    const totalDeletedOrders = Number(primaryRes.deletedCount || 0) || (primaryRes.configured ? 0 : localMemoryRemoved);
+
     systemAuditTrail.unshift({
       id: `log-${Date.now()}`,
       timestamp: new Date().toISOString(),
       type: 'database_data_deleted',
       message: mode === 'all'
-        ? `Permanent deletion executed across stored records (orders=${primaryRes.deletedCount}, proofs=${proofRes.deletedCount}). Tables preserved.`
-        : `Permanent deletion executed for ${sanitizedIds.length} selected record(s) (orders=${primaryRes.deletedCount}, proofs=${proofRes.deletedCount}).`,
-      status: 'success'
+        ? `Permanent deletion executed across stored records (orders=${totalDeletedOrders}, proofs=${proofRes.deletedCount}). Tables preserved.`
+        : `Permanent deletion executed for ${sanitizedIds.length} selected record(s) (orders=${totalDeletedOrders}, proofs=${proofRes.deletedCount}).`,
+      status: warnings.length === 0 ? 'success' : 'warning'
     });
 
+    const primaryOk = !primaryRes.configured || Boolean(primaryRes.ok);
+    const proofOk = !proofRes.configured || deleteProofsAlso === false || Boolean(proofRes.ok);
+
     return res.json({
-      success: !primaryRes.configured || Boolean(primaryRes.ok),
+      success: primaryOk && proofOk,
       mode,
-      deletedOrdersCount: primaryRes.deletedCount || 0,
+      deletedOrdersCount: totalDeletedOrders,
       deletedProofsCount: proofRes.deletedCount || 0,
       primaryDeleted: Boolean(primaryRes.ok),
       primaryConfigured: Boolean(primaryRes.configured),

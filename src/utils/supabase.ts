@@ -245,3 +245,87 @@ export async function fetchOrdersFromSupabase(customConfig?: SupabaseConfig): Pr
     return [];
   }
 }
+
+/**
+ * Permanently deletes stored rows from browser-configured Supabase (ctc_supabase_config_v1 / VITE_SUPABASE_*).
+ */
+export async function deleteOrdersFromSupabase(
+  params: { mode: 'all' | 'selected'; ids?: string[] },
+  customConfig?: SupabaseConfig
+): Promise<{ configured: boolean; ok: boolean; deletedCount: number; error?: string }> {
+  const config = customConfig || getStoredSupabaseConfig();
+  if (!config.url || !config.anonKey) {
+    return { configured: false, ok: true, deletedCount: 0 };
+  }
+
+  const cleanUrl = config.url.replace(/\/+$/, '');
+  const headers: Record<string, string> = {
+    apikey: config.anonKey,
+    Authorization: `Bearer ${config.anonKey}`,
+    Prefer: 'return=representation'
+  };
+
+  try {
+    if (params.mode === 'all') {
+      for (const filter of ['id=not.is.null', 'created_at=not.is.null', 'created_at=gte.1900-01-01T00:00:00Z']) {
+        const res = await fetch(`${cleanUrl}/rest/v1/orders?${filter}`, { method: 'DELETE', headers });
+        if (res.ok) {
+          const rows = await res.json().catch(() => []);
+          const check = await fetch(`${cleanUrl}/rest/v1/orders?select=id&limit=1`, {
+            headers: { apikey: config.anonKey, Authorization: `Bearer ${config.anonKey}` }
+          });
+          if (check.ok) {
+            const rem = await check.json().catch(() => []);
+            if (Array.isArray(rem) && rem.length > 0) {
+              return {
+                configured: true,
+                ok: false,
+                deletedCount: Array.isArray(rows) ? rows.length : 0,
+                error: 'Client Supabase RLS policy blocked row deletion.'
+              };
+            }
+          }
+          return { configured: true, ok: true, deletedCount: Array.isArray(rows) ? rows.length : 0 };
+        }
+        if (res.status === 401 || res.status === 403) {
+          return { configured: true, ok: false, deletedCount: 0, error: `Supabase HTTP ${res.status} permission denied.` };
+        }
+      }
+      return { configured: true, ok: false, deletedCount: 0, error: 'Client Supabase delete all failed.' };
+    }
+
+    const sanitized = Array.from(
+      new Set((params.ids || []).map((v) => String(v || '').trim()).filter((s) => s.length > 0 && s.length <= 200))
+    ).slice(0, 400);
+    if (sanitized.length === 0) return { configured: true, ok: true, deletedCount: 0 };
+
+    const inList = `(${sanitized.map((s) => `"${s.replace(/["\\]/g, '')}"`).join(',')})`;
+    const cols = ['id', 'docket_id', 'reference_code', 'payload->>id', 'raw_payload->>id', 'order_data->>id'];
+    let total = 0;
+    let anyOk = false;
+
+    for (const col of cols) {
+      const res = await fetch(`${cleanUrl}/rest/v1/orders?${col}=in.${encodeURIComponent(inList)}`, {
+        method: 'DELETE',
+        headers
+      });
+      if (res.ok) {
+        anyOk = true;
+        const rows = await res.json().catch(() => []);
+        if (Array.isArray(rows)) total += rows.length;
+      } else if (res.status === 401 || res.status === 403) {
+        return { configured: true, ok: false, deletedCount: total, error: `Supabase HTTP ${res.status} permission denied.` };
+      }
+    }
+
+    return {
+      configured: true,
+      ok: anyOk,
+      deletedCount: total,
+      error: anyOk ? undefined : 'Client Supabase selected delete failed.'
+    };
+  } catch (err: any) {
+    return { configured: true, ok: false, deletedCount: 0, error: err?.message || 'Client Supabase delete error.' };
+  }
+}
+

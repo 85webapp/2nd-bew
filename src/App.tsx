@@ -7,7 +7,7 @@
  * Production-Ready without Mock Data
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Order, AuditLog, TelegramNotification } from './types';
 import { INITIAL_ORDERS, INITIAL_AUDIT_LOGS, INITIAL_NOTIFICATIONS } from './utils/mockData';
 import { DEFAULT_MASTER_KEY, autoDecryptFromUrl, decryptPayload } from './utils/crypto';
@@ -107,6 +107,27 @@ export default function App() {
   const [autoDecryptNotice, setAutoDecryptNotice] = useState<string | null>(null);
   const [ordersSyncWarning, setOrdersSyncWarning] = useState<string | null>(null);
   const [isSyncingOrders, setIsSyncingOrders] = useState(false);
+
+  const deletedTrackerRef = useRef<{ allClearedAt: number; ids: Map<string, number> }>({
+    allClearedAt: 0,
+    ids: new Map()
+  });
+
+  const filterOutRecentlyDeleted = (list: Order[], fetchStartedAt: number): Order[] => {
+    const tracker = deletedTrackerRef.current;
+    if (tracker.allClearedAt > fetchStartedAt) {
+      return [];
+    }
+    const now = Date.now();
+    return list.filter((o) => {
+      if (!o?.id) return false;
+      const deletedAt = tracker.ids.get(o.id);
+      if (deletedAt && (deletedAt > fetchStartedAt || now - deletedAt < 60_000)) {
+        return false;
+      }
+      return true;
+    });
+  };
 
   // Helper to generate next sequential CTC-2026-XXXX ID
   const getNextSequentialId = (currentOrders: Order[]) => {
@@ -293,11 +314,56 @@ export default function App() {
     );
   };
 
+  // Helper to replace orders when backend DB is authoritative (still preserves brand-new unsent local orders <15s old)
+  const syncAuthoritativeRemoteOrders = (prev: Order[], incoming: Order[], fetchStartedAt: number): Order[] => {
+    const filteredIncoming = filterOutRecentlyDeleted(incoming, fetchStartedAt);
+    const prevMap = new Map<string, Order>(prev.map((o) => [o.id, o]));
+    const orderMap = new Map<string, Order>();
+
+    for (const srv of filteredIncoming) {
+      const loc = prevMap.get(srv.id);
+      if (loc) {
+        const locTime = Date.parse(loc.updatedAt || loc.createdAt || '0') || 0;
+        const srvTime = Date.parse(srv.updatedAt || srv.createdAt || '0') || 0;
+        const keepLocal =
+          locTime > srvTime ||
+          (Boolean(loc.stampData?.verified) && !srv.stampData?.verified);
+        orderMap.set(srv.id, keepLocal ? loc : srv);
+      } else {
+        orderMap.set(srv.id, srv);
+      }
+    }
+
+    const now = Date.now();
+    for (const loc of prev) {
+      if (!orderMap.has(loc.id)) {
+        const deletedAt = deletedTrackerRef.current.ids.get(loc.id);
+        const wasClearedAll = deletedTrackerRef.current.allClearedAt > 0;
+        const createdMs = Date.parse(loc.createdAt || '0') || 0;
+        if (!deletedAt && !wasClearedAll && now - createdMs < 15_000) {
+          orderMap.set(loc.id, loc);
+        }
+      }
+    }
+
+    const nextList = Array.from(orderMap.values()).sort(
+      (a, b) => (Date.parse(b.createdAt || '0') || 0) - (Date.parse(a.createdAt || '0') || 0)
+    );
+    if (
+      nextList.length === prev.length &&
+      nextList.every((item, idx) => item === prev[idx])
+    ) {
+      return prev;
+    }
+    return nextList;
+  };
+
   const refreshOrders = useCallback(async (force = false) => {
     if (!force && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
       return;
     }
     if (force) setIsSyncingOrders(true);
+    const fetchStartedAt = Date.now();
     try {
       const serverRes = await fetch('/api/orders', {
         cache: 'no-store',
@@ -311,8 +377,13 @@ export default function App() {
           setOrdersSyncWarning(null);
         }
         if (serverData.success && Array.isArray(serverData.orders)) {
-          if (serverData.orders.length > 0) {
-            setOrders((prev) => mergeRemoteOrders(prev, serverData.orders));
+          if (serverData.configured) {
+            setOrders((prev) => syncAuthoritativeRemoteOrders(prev, serverData.orders, fetchStartedAt));
+            return;
+          }
+          const filtered = filterOutRecentlyDeleted(serverData.orders, fetchStartedAt);
+          if (filtered.length > 0) {
+            setOrders((prev) => mergeRemoteOrders(prev, filtered));
           }
           return;
         }
@@ -325,7 +396,7 @@ export default function App() {
       if (force) setIsSyncingOrders(false);
     }
 
-    const remoteOrders = await fetchOrdersFromSupabase();
+    const remoteOrders = filterOutRecentlyDeleted(await fetchOrdersFromSupabase(), fetchStartedAt);
     if (remoteOrders.length > 0) {
       setOrders((prev) => mergeRemoteOrders(prev, remoteOrders));
     }
@@ -616,17 +687,21 @@ export default function App() {
 
   // Clear all data for fresh production reset
   const handleClearAllData = () => {
+    deletedTrackerRef.current.allClearedAt = Date.now();
+    deletedTrackerRef.current.ids.clear();
     setOrders([]);
     setAuditLogs([]);
     setNotifications([]);
     setSelectedOrder(null);
     setViewingOrder(null);
-    localStorage.removeItem(STORAGE_ORDERS_KEY);
-    localStorage.removeItem(STORAGE_LOGS_KEY);
-    localStorage.removeItem(STORAGE_TG_KEY);
+    try {
+      localStorage.setItem(STORAGE_ORDERS_KEY, '[]');
+      localStorage.removeItem(STORAGE_LOGS_KEY);
+      localStorage.removeItem(STORAGE_TG_KEY);
+    } catch {}
     addAuditLog({
       type: 'system_event',
-      message: 'System cache cleared for clean production state.',
+      message: 'All database and local storage records permanently erased.',
       status: 'success'
     });
   };
@@ -636,6 +711,10 @@ export default function App() {
     if (mode === 'all') {
       handleClearAllData();
       return;
+    }
+    const now = Date.now();
+    for (const id of deletedIds) {
+      if (id) deletedTrackerRef.current.ids.set(id, now);
     }
     const idSet = new Set(deletedIds);
     setOrders((prev) => {
@@ -653,7 +732,7 @@ export default function App() {
     }
     addAuditLog({
       type: 'system_event',
-      message: `Permanently deleted ${deletedIds.length} record(s) from Supabase.`,
+      message: `Permanently deleted ${deletedIds.length} record(s) across database and local cache.`,
       status: 'success'
     });
   };

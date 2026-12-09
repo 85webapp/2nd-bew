@@ -498,6 +498,16 @@ export async function deleteProofsFromNeon({ mode, ids = [] }) {
   try {
     if (mode === 'all') {
       const res = await poolBundle.pool.query('DELETE FROM public.consent_proof_logs RETURNING id;');
+      const verifyRes = await poolBundle.pool.query('SELECT COUNT(*)::int AS remaining FROM public.consent_proof_logs;');
+      const remaining = Number(verifyRes.rows?.[0]?.remaining || 0);
+      if (remaining > 0) {
+        return {
+          ok: false,
+          configured: true,
+          deletedCount: res.rowCount || res.rows?.length || 0,
+          error: { message: `Proof DB delete left ${remaining} remaining row(s).` }
+        };
+      }
       return {
         ok: true,
         configured: true,
@@ -511,9 +521,9 @@ export async function deleteProofsFromNeon({ mode, ids = [] }) {
         new Set(
           (ids || [])
             .map((v) => String(v || '').trim())
-            .filter((s) => s.length > 0 && s.length <= 160)
+            .filter((s) => s.length > 0 && s.length <= 200)
         )
-      ).slice(0, 200);
+      ).slice(0, 400);
 
       if (sanitized.length === 0) {
         return {
@@ -526,11 +536,16 @@ export async function deleteProofsFromNeon({ mode, ids = [] }) {
 
       const res = await poolBundle.pool.query(
         `DELETE FROM public.consent_proof_logs
-         WHERE id = ANY($1::text[])
-            OR consent_id = ANY($1::text[])
-            OR draft_reference_id = ANY($1::text[])
-            OR document_id = ANY($1::text[])
-            OR order_id = ANY($1::text[])
+         WHERE TRIM(COALESCE(id::text, '')) = ANY($1::text[])
+            OR TRIM(COALESCE(consent_id::text, '')) = ANY($1::text[])
+            OR TRIM(COALESCE(draft_reference_id::text, '')) = ANY($1::text[])
+            OR TRIM(COALESCE(document_id::text, '')) = ANY($1::text[])
+            OR TRIM(COALESCE(order_id::text, '')) = ANY($1::text[])
+            OR TRIM(COALESCE(raw_proof->>'id', '')) = ANY($1::text[])
+            OR TRIM(COALESCE(raw_proof->>'consentId', '')) = ANY($1::text[])
+            OR TRIM(COALESCE(raw_proof->>'draftReferenceId', '')) = ANY($1::text[])
+            OR TRIM(COALESCE(raw_proof->>'documentId', '')) = ANY($1::text[])
+            OR TRIM(COALESCE(raw_proof->>'orderId', '')) = ANY($1::text[])
          RETURNING id;`,
         [sanitized]
       );

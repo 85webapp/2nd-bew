@@ -834,18 +834,100 @@ export async function generateConsentProofPdf(proof: ConsentProofRecord): Promis
   });
 }
 
+async function deleteProofsFromLegacySupabaseRest(params: {
+  mode: 'all' | 'selected';
+  ids?: string[];
+}): Promise<{ configured: boolean; ok: boolean; deletedCount: number; error?: any }> {
+  const rawUrl =
+    process.env.SECOND_SUPABASE_URL ||
+    process.env.PROOF_SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SECOND_SUPABASE_URL ||
+    '';
+  const cleanUrl = String(rawUrl || '').trim().replace(/\/+$/, '');
+  const key =
+    [
+      process.env.SECOND_SUPABASE_SERVICE_ROLE_KEY,
+      process.env.PROOF_SUPABASE_SERVICE_ROLE_KEY,
+      process.env.SECOND_SUPABASE_ANON_KEY,
+      process.env.PROOF_SUPABASE_ANON_KEY
+    ]
+      .map((k) => String(k || '').trim())
+      .find((k) => k.length > 0 && /^https?:\/\//i.test(cleanUrl)) || '';
+
+  if (!cleanUrl || !key) {
+    return { configured: false, ok: true, deletedCount: 0 };
+  }
+
+  const tableName = String(process.env.SECOND_SUPABASE_PROOF_TABLE || 'consent_proof_logs').trim();
+  const headers: Record<string, string> = {
+    apikey: key,
+    Authorization: `Bearer ${key}`,
+    Prefer: 'return=representation'
+  };
+
+  try {
+    if (params.mode === 'all') {
+      for (const filter of ['id=not.is.null', 'created_at=not.is.null']) {
+        const resp = await fetch(`${cleanUrl}/rest/v1/${tableName}?${filter}`, {
+          method: 'DELETE',
+          headers
+        });
+        if (resp.ok) {
+          const rows = await resp.json().catch(() => []);
+          return { configured: true, ok: true, deletedCount: Array.isArray(rows) ? rows.length : 0 };
+        }
+      }
+      return { configured: true, ok: false, deletedCount: 0, error: { message: 'Second Supabase DELETE failed' } };
+    }
+
+    const sanitized = Array.from(
+      new Set((params.ids || []).map((v) => String(v || '').trim()).filter((s) => s.length > 0 && s.length <= 200))
+    ).slice(0, 400);
+    if (sanitized.length === 0) return { configured: true, ok: true, deletedCount: 0 };
+
+    const inList = `(${sanitized.map((s) => `"${s.replace(/["\\]/g, '')}"`).join(',')})`;
+    let total = 0;
+    let anyOk = false;
+    for (const col of ['id', 'consent_id', 'draft_reference_id', 'document_id', 'order_id']) {
+      const resp = await fetch(`${cleanUrl}/rest/v1/${tableName}?${col}=in.${encodeURIComponent(inList)}`, {
+        method: 'DELETE',
+        headers
+      });
+      if (resp.ok) {
+        anyOk = true;
+        const rows = await resp.json().catch(() => []);
+        if (Array.isArray(rows)) total += rows.length;
+      }
+    }
+    return { configured: true, ok: anyOk, deletedCount: total };
+  } catch (err: any) {
+    return { configured: true, ok: false, deletedCount: 0, error: { message: err?.message || 'Second Supabase error' } };
+  }
+}
+
 export async function deleteProofsFromSecondSupabase(params: {
   mode: 'all' | 'selected';
   ids?: string[];
 }): Promise<{ ok: boolean; configured: boolean; deletedCount: number; tableName: string; error?: any }> {
-  const res = await deleteProofsFromNeon(params);
+  const [neonRes, restRes] = await Promise.all([
+    deleteProofsFromNeon(params),
+    deleteProofsFromLegacySupabaseRest(params)
+  ]);
+
+  const anyConfigured = Boolean(neonRes.configured || restRes.configured);
+  const totalDeleted = Number(neonRes.deletedCount || 0) + Number(restRes.deletedCount || 0);
+  const ok =
+    (!neonRes.configured || Boolean(neonRes.ok)) &&
+    (!restRes.configured || Boolean(restRes.ok));
+
   return {
-    ok: Boolean(res.ok),
-    configured: Boolean(res.configured),
-    deletedCount: Number(res.deletedCount || 0),
+    ok,
+    configured: anyConfigured,
+    deletedCount: totalDeleted,
     tableName: 'consent_proof_logs',
-    error: res.ok ? undefined : res.error
+    error: ok ? undefined : (neonRes.error || restRes.error)
   };
 }
+
 
 
