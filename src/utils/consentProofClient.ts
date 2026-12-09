@@ -195,6 +195,15 @@ export function separateConsentProofFromDecryptedPayload(rawData: any): {
     orderSource.registrationData?.applicantName ||
     'Client';
 
+  const fallbackIso =
+    rawData.submittedTimestampIso ||
+    rawData.submittedTimestampISO ||
+    rawData.submissionOverview?.submittedTimestampIso ||
+    rawData.submissionOverview?.submittedTimestampISO ||
+    rawData.createdAt ||
+    '';
+  const resolvedUtc = cpObj.serverTimestampUTC || rawData.serverTimestampUTC || fallbackIso || '';
+
   const extractedConsentPayload: Record<string, any> = {
     ...cpObj,
     customerName,
@@ -205,7 +214,7 @@ export function separateConsentProofFromDecryptedPayload(rawData: any): {
     noticeVersion: cpObj.noticeVersion || rawData.noticeVersion || 'v1.0',
     actionEvent: cpObj.actionEvent || rawData.actionEvent || 'I Agree & Submit',
     clientTimestamp: cpObj.clientTimestamp || rawData.clientTimestamp || '',
-    serverTimestampUTC: cpObj.serverTimestampUTC || rawData.serverTimestampUTC || '',
+    serverTimestampUTC: resolvedUtc,
     serverTimestampIST: cpObj.serverTimestampIST || rawData.serverTimestampIST || '',
     userAgent: cpObj.userAgent || rawData.userAgent || (typeof navigator !== 'undefined' ? navigator.userAgent : ''),
     ipAddress: cpObj.ipAddress || rawData.ipAddress || '',

@@ -432,11 +432,23 @@ export function extractAndSeparateConsentProof(decryptedData, context = {}) {
       `CP-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`
   ).trim();
 
+  const submissionOverviewSec = findDocumentSection(rawSections, ['submissionoverview']);
+  const overviewFlat = submissionOverviewSec ? flattenBlockFields(submissionOverviewSec) : {};
+  const fallbackIso =
+    decryptedData.submittedTimestampIso ||
+    decryptedData.submittedTimestampISO ||
+    decryptedData.submissionOverview?.submittedTimestampIso ||
+    decryptedData.submissionOverview?.submittedTimestampISO ||
+    overviewFlat.submittedtimestampiso ||
+    decryptedData.createdAt ||
+    '';
+
   const serverTimestampUTC = String(
     cpObj.serverTimestampUTC ||
       cpObj.server_timestamp_utc ||
       decryptedData.serverTimestampUTC ||
       decryptedData.server_timestamp_utc ||
+      fallbackIso ||
       nowUtc
   ).trim();
 

@@ -14,6 +14,7 @@ export function formatTime12Hour(isoString: string): string {
     const d = new Date(isoString);
     if (isNaN(d.getTime())) return '12:00 PM';
     return d.toLocaleTimeString('en-US', {
+      timeZone: 'Asia/Kolkata',
       hour: '2-digit',
       minute: '2-digit',
       hour12: true
@@ -24,17 +25,42 @@ export function formatTime12Hour(isoString: string): string {
 }
 
 /**
- * Formats ISO timestamp to standard date (e.g. "01 Nov 2026")
+ * Formats ISO timestamp to standard date in IST (e.g. "01 Nov 2026")
  */
 export function formatDateStandard(isoString: string): string {
   try {
     const d = new Date(isoString);
     if (isNaN(d.getTime())) return '';
     return d.toLocaleDateString('en-IN', {
+      timeZone: 'Asia/Kolkata',
       day: '2-digit',
       month: 'short',
       year: 'numeric'
     });
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Formats ISO timestamp to full IST timestamp matching Proof DB (e.g. "07 Dec 2026, 12:30:00 pm IST")
+ */
+export function formatTimestampIST(isoString: string): string {
+  try {
+    const d = new Date(isoString);
+    if (isNaN(d.getTime())) return '';
+    return (
+      d.toLocaleString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: 'short',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: true
+      }) + ' IST'
+    );
   } catch {
     return '';
   }

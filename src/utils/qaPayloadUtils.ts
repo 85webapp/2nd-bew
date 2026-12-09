@@ -13,6 +13,11 @@
  */
 
 import { Order } from '../types';
+import {
+  formatDateStandard,
+  formatTime12Hour,
+  formatTimestampIST
+} from './dateTime';
 
 export interface QaItem {
   id: string;
@@ -519,7 +524,7 @@ function pickFieldQuestionAndAnswer(entry: Record<string, any>): {
   };
 }
 
-const CURRENT_QA_EXTRACTOR_VERSION = 3;
+const CURRENT_QA_EXTRACTOR_VERSION = 4;
 
 const ACRONYM_MAP: Record<string, string> = {
   id: 'ID',
@@ -605,7 +610,13 @@ const SPECIAL_LABEL_OVERRIDES: Record<string, string> = {
   pannumber: 'PAN Number',
   aadhaarnumber: 'Aadhaar Number',
   fatherorhusbandname: 'Father / Husband Name',
-  fatherhusbandname: 'Father / Husband Name'
+  fatherhusbandname: 'Father / Husband Name',
+  submittedtimestampiso: 'Submitted Timestamp ISO',
+  submittedtimestampist: 'Submitted Timestamp IST',
+  submitteddate: 'Submitted Date',
+  submittedtime: 'Submitted Time',
+  totalprice: 'Total Price',
+  sectionname: 'Section Name'
 };
 
 const CONTAINER_WRAPPER_KEYS = new Set([
@@ -687,9 +698,157 @@ export function formatHumanQuestionLabel(rawLabel: string): string {
     .join(' ');
 }
 
+const ORDER_DETAILS_SKIP_KEYS = new Set([
+  'state',
+  'source',
+  'category',
+  'maincategory',
+  'subcategory',
+  'legalgroup',
+  'requesttype',
+  'docketid',
+  'sectionnumber',
+  'sectionnumber1',
+  'sectionnumber2',
+  'sectionno',
+  'sectionnum',
+  'secnumber',
+  'partnumber',
+  'pagenumber',
+  'stepnumber',
+  'timestamp',
+  'createdat',
+  'updatedat',
+  'receivedat',
+  'submittedat',
+  'submittedtimestampiso',
+  'submittedtimestampist',
+  'clienttimestamp',
+  'servertimestamputc',
+  'servertimestampist',
+  'receivedtimestamputc',
+  'receivedtimestampist',
+  'clientname',
+  'customername',
+  'clientemail',
+  'customeremail',
+  'clientphone',
+  'customerphone',
+  'documenttitle',
+  'servicetitle',
+  'referencecode',
+  'refcode',
+  'stampdutyamount',
+  'stampdutyvalue',
+  'stampduty',
+  ...PROOF_SCALAR_KEYS
+]);
+
+function shouldSkipOrderDetailsField(rawKey?: string, humanQuestion?: string): boolean {
+  const kNorm = normKey(rawKey || '');
+  const qNorm = normKey(humanQuestion || '');
+  if (ORDER_DETAILS_SKIP_KEYS.has(kNorm) || ORDER_DETAILS_SKIP_KEYS.has(qNorm)) return true;
+  if (/^sectionnumber\d*$/.test(kNorm) || /^sectionnumber\d*$/.test(qNorm)) return true;
+  return false;
+}
+
+function isProofSectionHeading(rawHeading: string): boolean {
+  const nk = normKey(rawHeading);
+  if (!nk) return false;
+  if (nk === 'part2') return false;
+  return (
+    PROOF_CONTAINER_KEYS.has(nk) ||
+    nk.includes('proofofdocument') ||
+    nk === 'proofdocument' ||
+    nk === 'proofofdocuments' ||
+    nk.includes('consentproof') ||
+    nk === 'consentdata' ||
+    nk === 'consentlog' ||
+    nk === 'consentmetadata' ||
+    nk === 'consentcheckboxes' ||
+    nk === 'proofdata' ||
+    nk === 'proofsummary'
+  );
+}
+
+function isSubmissionOverviewHeading(rawHeading: string): boolean {
+  const nk = normKey(rawHeading);
+  return nk === 'submissionoverview' || nk.includes('submissionoverview');
+}
+
+function isOrderDetailsHeading(rawHeading: string): boolean {
+  const nk = normKey(rawHeading);
+  return nk === 'orderandformdetails' || nk === 'orderformdetails' || nk === 'orderdetails';
+}
+
+function isValidIsoOrDate(val: any): string {
+  if (typeof val !== 'string' || !val.trim()) return '';
+  const d = new Date(val.trim());
+  if (Number.isNaN(d.getTime())) return '';
+  return val.trim();
+}
+
+function resolveCanonicalSubmissionTimestamps(
+  order: Order,
+  directSource: Record<string, any> | null,
+  lines: DirectDataLine[]
+): { iso: string; ist: string; dateStr: string; timeStr: string } {
+  const cp =
+    (directSource?.consentProof && typeof directSource.consentProof === 'object'
+      ? directSource.consentProof
+      : null) ||
+    (directSource?.proof && typeof directSource.proof === 'object' ? directSource.proof : null) ||
+    (directSource?.proofOfDocument && typeof directSource.proofOfDocument === 'object'
+      ? directSource.proofOfDocument
+      : null) ||
+    {};
+
+  let lineOverviewIso = '';
+  let lineOverviewIst = '';
+  for (const ln of lines) {
+    if (ln.type !== 'pair') continue;
+    const lk = normKey(ln.label || '');
+    if (!lineOverviewIso && (lk === 'submittedtimestampiso' || lk === 'servertimestamputc')) {
+      lineOverviewIso = isValidIsoOrDate(ln.text);
+    }
+    if (!lineOverviewIst && (lk === 'submittedtimestampist' || lk === 'servertimestampist')) {
+      if (ln.text && ln.text.trim()) lineOverviewIst = ln.text.trim();
+    }
+  }
+
+  const candidateIso =
+    isValidIsoOrDate(cp.serverTimestampUTC) ||
+    isValidIsoOrDate(cp.server_timestamp_utc) ||
+    isValidIsoOrDate(directSource?.serverTimestampUTC) ||
+    isValidIsoOrDate(directSource?.server_timestamp_utc) ||
+    isValidIsoOrDate(directSource?.submittedTimestampIso) ||
+    isValidIsoOrDate(directSource?.submittedTimestampISO) ||
+    isValidIsoOrDate(directSource?.submissionOverview?.submittedTimestampIso) ||
+    isValidIsoOrDate(directSource?.submissionOverview?.submittedTimestampISO) ||
+    lineOverviewIso ||
+    isValidIsoOrDate(cp.clientTimestamp) ||
+    isValidIsoOrDate(directSource?.clientTimestamp) ||
+    isValidIsoOrDate(directSource?.timestamp) ||
+    isValidIsoOrDate(directSource?.submittedAt) ||
+    isValidIsoOrDate(directSource?.createdAt) ||
+    isValidIsoOrDate(order.createdAt);
+
+  const ist =
+    (cp.serverTimestampIST && String(cp.serverTimestampIST).trim()) ||
+    (directSource?.serverTimestampIST && String(directSource.serverTimestampIST).trim()) ||
+    lineOverviewIst ||
+    (candidateIso ? formatTimestampIST(candidateIso) : '');
+
+  const dateStr = candidateIso ? formatDateStandard(candidateIso) : '';
+  const timeStr = candidateIso ? formatTime12Hour(candidateIso) : '';
+
+  return { iso: candidateIso, ist, dateStr, timeStr };
+}
+
 function buildQaDocumentFromDirectData(order: Order): QaDocument {
   const directSource = getDirectDataSource(order);
   const lines = buildDirectDataLines(directSource);
+  const canonicalTs = resolveCanonicalSubmissionTimestamps(order, directSource, lines);
 
   const resolvedTitle = String(
     directSource?.formName ||
@@ -705,7 +864,9 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
   const overviewItems: QaItem[] = [];
   const overviewSeen = new Set<string>();
   const sections: QaSection[] = [];
+  const sectionsByNormTitle = new Map<string, QaSection>();
   const sectionItemSeen = new Map<string, Set<string>>();
+  let seenSubmissionOverview = false;
 
   const addQaItemToList = (
     list: QaItem[],
@@ -733,14 +894,18 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
     rawTitle: string;
     label: string;
     isWrapper: boolean;
+    isSkippedSubtree?: boolean;
+    isOverviewSection?: boolean;
     section: QaSection | null;
   };
 
   const stack: StackEntry[] = [];
 
+  const isInsideSkippedSubtree = (): boolean => stack.some((e) => Boolean(e.isSkippedSubtree));
+
   const getActiveSectionEntry = (): StackEntry | null => {
     for (let j = stack.length - 1; j >= 0; j--) {
-      if (!stack[j].isWrapper && stack[j].section) {
+      if (!stack[j].isWrapper && (stack[j].section || stack[j].isOverviewSection)) {
         return stack[j];
       }
     }
@@ -751,7 +916,7 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
     const parts: string[] = [];
     for (const entry of stack) {
       if (entry.depth <= sectionDepth) continue;
-      if (entry.isWrapper) continue;
+      if (entry.isWrapper || entry.isSkippedSubtree || entry.isOverviewSection) continue;
       if (INNER_LIST_WRAPPER_KEYS.has(normKey(entry.rawTitle))) continue;
       parts.push(entry.label);
     }
@@ -767,7 +932,78 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
       stack.pop();
     }
 
+    // Skip anything inside an ignored Proof of Document / duplicate Submission Overview subtree
+    if (isInsideSkippedSubtree()) {
+      continue;
+    }
+
     if (line.type === 'heading') {
+      const rawHeading = line.text;
+      const nkHeading = normKey(rawHeading);
+      const humanHeading = formatHumanQuestionLabel(rawHeading) || rawHeading;
+
+      // 1. Completely exclude Proof of Document / Consent Proof from View & Edit Q&A
+      if (isProofSectionHeading(rawHeading) || isProofSectionHeading(humanHeading)) {
+        stack.push({
+          depth: lineDepth,
+          rawTitle: rawHeading,
+          label: humanHeading,
+          isWrapper: false,
+          isSkippedSubtree: true,
+          section: null
+        });
+        continue;
+      }
+
+      // 2. Submission Overview: render ONCE with only Submitted Timestamp ISO & Submitted Timestamp IST
+      if (isSubmissionOverviewHeading(rawHeading) || isSubmissionOverviewHeading(humanHeading)) {
+        if (!seenSubmissionOverview) {
+          seenSubmissionOverview = true;
+          const secKey = normKey('Submission Overview');
+          const secId = `section_${sections.length + 1}`;
+          const overviewSec: QaSection = {
+            id: secId,
+            title: 'Submission Overview',
+            items: []
+          };
+          sections.push(overviewSec);
+          sectionsByNormTitle.set(secKey, overviewSec);
+          const secSeen = new Set<string>();
+          sectionItemSeen.set(secId, secSeen);
+
+          if (canonicalTs.iso) {
+            addQaItemToList(
+              overviewSec.items,
+              secSeen,
+              secId,
+              'submittedTimestampIso',
+              'Submitted Timestamp ISO',
+              canonicalTs.iso
+            );
+          }
+          if (canonicalTs.ist) {
+            addQaItemToList(
+              overviewSec.items,
+              secSeen,
+              secId,
+              'submittedTimestampIst',
+              'Submitted Timestamp IST',
+              canonicalTs.ist
+            );
+          }
+        }
+        // Skip raw items inside Submission Overview (and any duplicate Submission Overview blocks below)
+        stack.push({
+          depth: lineDepth,
+          rawTitle: rawHeading,
+          label: humanHeading,
+          isWrapper: false,
+          isSkippedSubtree: true,
+          section: null
+        });
+        continue;
+      }
+
       const next = lines[i + 1];
       const afterNext = lines[i + 2];
       const nextDepth = next?.depth ?? -1;
@@ -782,8 +1018,10 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
       ) {
         const qLabel = formatHumanQuestionLabel(line.text);
         const activeSecEntry = lineDepth === 0 ? null : getActiveSectionEntry();
-        if (!activeSecEntry || !activeSecEntry.section) {
-          addQaItemToList(overviewItems, overviewSeen, 'overview', line.text, qLabel, next.text);
+        if (!activeSecEntry || activeSecEntry.isOverviewSection || !activeSecEntry.section) {
+          if (!shouldSkipOrderDetailsField(line.text, qLabel)) {
+            addQaItemToList(overviewItems, overviewSeen, 'overview', line.text, qLabel, next.text);
+          }
         } else {
           const subParts = getSubPrefixParts(activeSecEntry.depth);
           const fullQ = subParts.length > 0 ? `${subParts.join(' — ')} — ${qLabel}` : qLabel;
@@ -797,10 +1035,6 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
         i += 1;
         continue;
       }
-
-      const rawHeading = line.text;
-      const nkHeading = normKey(rawHeading);
-      const humanHeading = formatHumanQuestionLabel(rawHeading) || rawHeading;
 
       // Check if this heading is a pure wrapper container (followed immediately by deeper headings, or an inner list wrapper like 'fields')
       const nextIsDeeperHeading = Boolean(next && next.type === 'heading' && nextDepth > lineDepth);
@@ -819,23 +1053,41 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
         continue;
       }
 
-      const existingSectionEntry = getActiveSectionEntry();
-      if (!existingSectionEntry) {
-        // Start a brand new top-level Section card!
-        const secId = `section_${sections.length + 1}`;
-        const newSection: QaSection = {
-          id: secId,
-          title: humanHeading,
-          items: []
-        };
-        sections.push(newSection);
-        sectionItemSeen.set(secId, new Set<string>());
+      // Route explicit Order & Form Details blocks into overviewItems with the exact field filter
+      if (isOrderDetailsHeading(rawHeading) || isOrderDetailsHeading(humanHeading)) {
         stack.push({
           depth: lineDepth,
           rawTitle: rawHeading,
           label: humanHeading,
           isWrapper: false,
-          section: newSection
+          isOverviewSection: true,
+          section: null
+        });
+        continue;
+      }
+
+      const existingSectionEntry = getActiveSectionEntry();
+      if (!existingSectionEntry) {
+        // Reuse existing top-level section with the same normalized title so copied/duplicated blocks never create duplicate cards
+        const secNorm = normKey(humanHeading);
+        let targetSection = sectionsByNormTitle.get(secNorm);
+        if (!targetSection) {
+          const secId = `section_${sections.length + 1}`;
+          targetSection = {
+            id: secId,
+            title: humanHeading,
+            items: []
+          };
+          sections.push(targetSection);
+          sectionsByNormTitle.set(secNorm, targetSection);
+          sectionItemSeen.set(secId, new Set<string>());
+        }
+        stack.push({
+          depth: lineDepth,
+          rawTitle: rawHeading,
+          label: humanHeading,
+          isWrapper: false,
+          section: targetSection
         });
       } else {
         // Nested sub-heading inside the active section (e.g. Boundaries inside Property Details, Address inside First Party Details)
@@ -855,8 +1107,17 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
       const qLabel = formatHumanQuestionLabel(rawKey) || rawKey;
       const activeSecEntry = lineDepth === 0 ? null : getActiveSectionEntry();
 
-      if (!activeSecEntry || !activeSecEntry.section) {
-        addQaItemToList(overviewItems, overviewSeen, 'overview', rawKey, qLabel, line.text);
+      if (!activeSecEntry || activeSecEntry.isOverviewSection || !activeSecEntry.section) {
+        if (!shouldSkipOrderDetailsField(rawKey, qLabel)) {
+          let valToUse = line.text;
+          const qNorm = normKey(qLabel);
+          if (qNorm === 'submitteddate' && canonicalTs.dateStr) {
+            valToUse = canonicalTs.dateStr;
+          } else if (qNorm === 'submittedtime' && canonicalTs.timeStr) {
+            valToUse = canonicalTs.timeStr;
+          }
+          addQaItemToList(overviewItems, overviewSeen, 'overview', rawKey, qLabel, valToUse);
+        }
       } else {
         const subParts = getSubPrefixParts(activeSecEntry.depth);
         const fullQ = subParts.length > 0 ? `${subParts.join(' — ')} — ${qLabel}` : qLabel;
@@ -872,7 +1133,7 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
 
     if (line.type === 'paragraph') {
       const activeSecEntry = lineDepth === 0 ? null : getActiveSectionEntry();
-      if (!activeSecEntry || !activeSecEntry.section) {
+      if (!activeSecEntry || activeSecEntry.isOverviewSection || !activeSecEntry.section) {
         const qLabel = `Detail ${overviewItems.length + 1}`;
         addQaItemToList(overviewItems, overviewSeen, 'overview', undefined, qLabel, line.text);
       } else {
@@ -889,7 +1150,7 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
     }
   }
 
-  // Ensure key top-level order overview fields (ID, State, Source, Category, Form Name) are present if omitted from rawPayload
+  // Ensure kept Order & Form Details fields (Order ID, Form Name, Submitted Date, Submitted Time) are present if omitted
   const ensureOverviewField = (rawKey: string, question: string, value: any) => {
     if (value === undefined || value === null || String(value).trim() === '') return;
     const nk = normKey(rawKey);
@@ -903,12 +1164,9 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
   };
 
   ensureOverviewField('id', 'Order ID', order.id);
-  ensureOverviewField('state', 'State', order.state);
-  ensureOverviewField('source', 'Source', order.source);
-  ensureOverviewField('category', 'Category', order.category);
-  if (order.legalGroup) ensureOverviewField('legalGroup', 'Legal Group', order.legalGroup);
-  if (order.subCategory) ensureOverviewField('subCategory', 'Sub Category', order.subCategory);
   ensureOverviewField('formName', 'Form Name', order.formName);
+  if (canonicalTs.dateStr) ensureOverviewField('submittedDate', 'Submitted Date', canonicalTs.dateStr);
+  if (canonicalTs.timeStr) ensureOverviewField('submittedTime', 'Submitted Time', canonicalTs.timeStr);
 
   const nonEmptySections = sections.filter((s) => s.items.length > 0);
   const finalSections: QaSection[] = [];
@@ -941,7 +1199,7 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
 }
 
 /**
- * Extracts clean, deduplicated Form Questions & Answers matching 100% of Direct Data,
+ * Extracts clean, deduplicated Form Questions & Answers matching Direct Data,
  * formatted cleanly into Question -> Answer sections for View and Edit.
  */
 export function extractOrderQaDocument(order: Order): QaDocument {
@@ -954,7 +1212,7 @@ export function extractOrderQaDocument(order: Order): QaDocument {
       ? stripEncryptedGarbageClient(order.rawPayload as Record<string, any>)
       : {};
 
-  // Honor saved admin edits created with the current v3 Direct-Data-parity extractor
+  // Honor saved admin edits created with the current v4 extractor
   if (raw.qaDocument && Array.isArray(raw.qaDocument.sections)) {
     const savedVersion = Number(raw.qaDocument.extractorVersion || 0);
     if (savedVersion >= CURRENT_QA_EXTRACTOR_VERSION) {
