@@ -35,6 +35,7 @@ interface DocumentRendererProps {
   onUploadStampRequest?: () => void;
   hideRibbon?: boolean;
   showEStampOverlay?: boolean;
+  useSampleEStamp?: boolean;
 }
 
 const A4_WIDTH_PX = 794;
@@ -191,7 +192,8 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
   onEditRequest,
   onUploadStampRequest,
   hideRibbon = false,
-  showEStampOverlay = false
+  showEStampOverlay = false,
+  useSampleEStamp = false
 }) => {
   const stampData = useMemo(() => {
     const sd = safeObj(order?.stampData);
@@ -608,13 +610,29 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
   const safeOrderId = safeStr(order?.id, 'CTC-ORDER');
   const safeStampDutyVal = Number(nestedCtx.stampDutyValue ?? order?.stampDutyValue ?? legalData.stampDutyAmount ?? 0) || 0;
 
-  // 4-sided Overlay Coordinates when overlaying on uploaded e-Stamp sheet
-  const blankStartPercent = Math.max(10, Math.min(85, Number(stampData?.blankStartPercent) || 54));
-  const blankEndPercent = Math.max(blankStartPercent + 8, Math.min(98, Number(stampData?.blankEndPercent) || 94));
-  const leftPaddingPercent = Math.max(0, Math.min(35, Number.isFinite(Number(stampData?.leftPaddingPercent)) ? Number(stampData?.leftPaddingPercent) : 7));
-  const rightPaddingPercent = Math.max(0, Math.min(70 - leftPaddingPercent, Math.min(35, Number.isFinite(Number(stampData?.rightPaddingPercent)) ? Number(stampData?.rightPaddingPercent) : 7)));
+  const isSampleEStamp = Boolean(showEStampOverlay && !hasUploadedStamp && useSampleEStamp);
+  const sampleStateName = safeStr(stampData?.state || legalData.state, 'Delhi');
+  const sampleStateCode = (sampleStateName.replace(/[^A-Za-z]/g, '').slice(0, 2) || 'DL').toUpperCase();
+  const sampleIdTail = safeOrderId.replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase() || '202601';
+  const sampleCertNo = `IN-${sampleStateCode}TEST${sampleIdTail}`;
 
-  const isOverlayActive = Boolean(showEStampOverlay && hasUploadedStamp);
+  // 4-sided Overlay Coordinates when overlaying on uploaded e-Stamp sheet or Complete St. Paper preview
+  const blankStartPercent = hasUploadedStamp
+    ? Math.max(10, Math.min(85, Number(stampData?.blankStartPercent) || 54))
+    : isSampleEStamp
+    ? 49
+    : 54;
+  const blankEndPercent = hasUploadedStamp
+    ? Math.max(blankStartPercent + 8, Math.min(98, Number(stampData?.blankEndPercent) || 94))
+    : 94;
+  const leftPaddingPercent = hasUploadedStamp
+    ? Math.max(0, Math.min(35, Number.isFinite(Number(stampData?.leftPaddingPercent)) ? Number(stampData?.leftPaddingPercent) : 7))
+    : 7;
+  const rightPaddingPercent = hasUploadedStamp
+    ? Math.max(0, Math.min(70 - leftPaddingPercent, Math.min(35, Number.isFinite(Number(stampData?.rightPaddingPercent)) ? Number(stampData?.rightPaddingPercent) : 7)))
+    : 7;
+
+  const isOverlayActive = Boolean(showEStampOverlay && (hasUploadedStamp || useSampleEStamp));
   const page1TopPx = isOverlayActive ? Math.round((blankStartPercent / 100) * A4_HEIGHT_PX) : 50;
   const page1BottomPx = isOverlayActive ? Math.round((blankEndPercent / 100) * A4_HEIGHT_PX) : A4_HEIGHT_PX - 56;
   const page1LeftPx = isOverlayActive ? Math.round((leftPaddingPercent / 100) * A4_WIDTH_PX) : A4_SIDE_PADDING_PX;
@@ -644,7 +662,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       if (raf && typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(raf);
       if (ro) ro.disconnect();
     };
-  }, [hasUploadedStamp, showEStampOverlay, safeOrderId]);
+  }, [hasUploadedStamp, showEStampOverlay, useSampleEStamp, safeOrderId]);
 
   // Build pure, category-aware Indian legal document blocks
   const blocks = useMemo(() => {
@@ -1227,7 +1245,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
   const isStampPdf = uploadedStampImage.toLowerCase().includes('application/pdf') || uploadedStampImage.toLowerCase().endsWith('.pdf');
 
-  if (showEStampOverlay && !hasUploadedStamp) {
+  if (showEStampOverlay && !hasUploadedStamp && !useSampleEStamp) {
     return (
       <div className="bg-white rounded-2xl border border-dashed border-amber-300 p-10 text-center max-w-2xl mx-auto space-y-3">
         <Stamp className="w-10 h-10 text-amber-500 mx-auto" />
@@ -1319,7 +1337,8 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         </div>
         {isOverlayActive ? (
           <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded">
-            e-Stamp Paper Overlaid • {safePages.length > 1 ? `Pages 2–${safePages.length}: Continuation A4` : 'Fits on Page 1'}
+            {hasUploadedStamp ? 'e-Stamp Paper Overlaid' : 'Complete St. Paper (Testing Preview)'} •{' '}
+            {safePages.length > 1 ? `Pages 2–${safePages.length}: Continuation A4` : 'Fits on Page 1'}
           </span>
         ) : (
           <span className="text-[11px] font-semibold text-slate-500">
@@ -1404,7 +1423,101 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                 {/* Page 1 e-Stamp Background Layer (strictly at z-0 below overlay text) */}
                 {isOverlaidPage1 && (
                   <>
-                    {isStampPdf ? (
+                    {!hasUploadedStamp && isSampleEStamp ? (
+                      <div
+                        className="absolute top-0 left-0 right-0 z-0 bg-gradient-to-b from-emerald-50/35 via-white to-white px-[52px] pt-7 pb-3 flex flex-col justify-between pointer-events-none select-none font-sans"
+                        style={{ height: `${Math.max(240, page1TopPx - 10)}px` }}
+                      >
+                        <div className="border-2 border-slate-800 bg-white/95 p-4 space-y-3 shadow-2xs">
+                          {/* Official-style Testing Certificate Header */}
+                          <div className="flex items-start justify-between border-b-2 border-slate-800 pb-2.5">
+                            <div className="space-y-0.5">
+                              <div className="text-[10px] font-bold tracking-[0.22em] text-emerald-800 uppercase">
+                                e-Stamp Certificate • Testing Sample
+                              </div>
+                              <div className="text-[19px] font-black tracking-wide text-slate-950 uppercase leading-tight">
+                                INDIA NON JUDICIAL
+                              </div>
+                              <div className="text-[12px] font-bold text-slate-800">
+                                Government of {sampleStateName}
+                              </div>
+                            </div>
+                            <div className="text-right space-y-1">
+                              <span className="inline-block px-2 py-0.5 border border-emerald-700 bg-emerald-50 text-emerald-800 text-[10px] font-black uppercase tracking-wider">
+                                Testing Stamp Paper
+                              </span>
+                              <div className="flex items-center justify-end gap-[2px] h-6 pt-0.5" aria-hidden="true">
+                                {[2, 1, 3, 1, 2, 1, 1, 3, 2, 1, 2, 3, 1, 1, 2, 1, 3, 2, 1, 2, 1].map((w, i) => (
+                                  <span
+                                    key={i}
+                                    className="inline-block bg-slate-900 h-full"
+                                    style={{ width: `${w}px` }}
+                                  />
+                                ))}
+                              </div>
+                              <div className="text-[9px] font-mono text-slate-600">{sampleCertNo}</div>
+                            </div>
+                          </div>
+
+                          {/* Certificate Details Table */}
+                          <table className="w-full text-[11px] border-collapse">
+                            <tbody>
+                              <tr className="border-b border-slate-300">
+                                <td className="py-1 pr-3 font-bold text-slate-700 w-44">Certificate No.</td>
+                                <td className="py-1 font-mono font-bold text-slate-950">: {sampleCertNo}</td>
+                              </tr>
+                              <tr className="border-b border-slate-300">
+                                <td className="py-1 pr-3 font-bold text-slate-700">Certificate Issued Date</td>
+                                <td className="py-1 text-slate-900 font-semibold">
+                                  : {safeStr(legalData.executionDate, new Date().toISOString().split('T')[0])}
+                                </td>
+                              </tr>
+                              <tr className="border-b border-slate-300">
+                                <td className="py-1 pr-3 font-bold text-slate-700">Unique Doc. Reference</td>
+                                <td className="py-1 font-mono text-slate-800">: SUBIN-{sampleStateCode}TEST{sampleIdTail}</td>
+                              </tr>
+                              <tr className="border-b border-slate-300">
+                                <td className="py-1 pr-3 font-bold text-slate-700">Purchased by</td>
+                                <td className="py-1 text-slate-950 font-bold uppercase">: {party1.fullName}</td>
+                              </tr>
+                              <tr className="border-b border-slate-300">
+                                <td className="py-1 pr-3 font-bold text-slate-700">Description of Document</td>
+                                <td className="py-1 text-slate-900 font-semibold uppercase">
+                                  : {rawDisplayTitle}{legalData.statutoryArticle ? ` (${legalData.statutoryArticle})` : ''}
+                                </td>
+                              </tr>
+                              <tr className="border-b border-slate-300">
+                                <td className="py-1 pr-3 font-bold text-slate-700">First Party</td>
+                                <td className="py-1 text-slate-900 font-semibold uppercase">: {party1.fullName}</td>
+                              </tr>
+                              <tr className="border-b border-slate-300">
+                                <td className="py-1 pr-3 font-bold text-slate-700">Second Party</td>
+                                <td className="py-1 text-slate-900 font-semibold uppercase">
+                                  : {party2?.fullName || nocRecipientName || 'NOT APPLICABLE'}
+                                </td>
+                              </tr>
+                              <tr className="border-b border-slate-300">
+                                <td className="py-1 pr-3 font-bold text-slate-700">Stamp Duty Paid By</td>
+                                <td className="py-1 text-slate-900 font-semibold uppercase">
+                                  : {stampDutyPaidBy || party1.fullName}
+                                </td>
+                              </tr>
+                              <tr>
+                                <td className="py-1 pr-3 font-bold text-slate-700">Stamp Duty Amount (Rs.)</td>
+                                <td className="py-1 text-slate-950 font-black">
+                                  : ₹ {safeStampDutyVal > 0 ? safeStampDutyVal : 100} /-{' '}
+                                  <span className="font-normal text-slate-600">(Sample Testing Stamp Duty)</span>
+                                </td>
+                              </tr>
+                            </tbody>
+                          </table>
+                        </div>
+
+                        <div className="border-t border-dashed border-slate-400 pt-1 text-center text-[9.5px] font-bold uppercase tracking-[0.2em] text-slate-500">
+                          Please write or type below this line
+                        </div>
+                      </div>
+                    ) : isStampPdf ? (
                       <div
                         className="absolute top-0 left-0 right-0 z-0 bg-white overflow-hidden"
                         style={{ height: `${page1TopPx}px` }}
@@ -1457,8 +1570,8 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                 {!isFirstPage && (
                   <div className="absolute top-4 left-[52px] right-[52px] z-20 flex items-center justify-between text-[10px] font-sans text-slate-500 border-b border-slate-200 pb-1">
                     <span>
-                      {isOverlayActive && stampData?.uin
-                        ? `Continuation Sheet to e-Stamp UIN: ${safeStr(stampData.uin)}`
+                      {isOverlayActive && (stampData?.uin || isSampleEStamp)
+                        ? `Continuation Sheet to e-Stamp ${stampData?.uin ? `UIN: ${safeStr(stampData.uin)}` : `(Sample: ${sampleCertNo})`}`
                         : `${safeFormName} — Continuation Sheet`}
                     </span>
                     <span className="font-semibold uppercase tracking-wide">{docCategory}</span>

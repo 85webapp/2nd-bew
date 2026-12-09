@@ -15,7 +15,7 @@ import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { Order } from '../types';
 import { DocumentRenderer, DocumentErrorBoundary } from './DocumentRenderer';
 import { RegistrationChecklistView } from './RegistrationChecklistView';
-import { SubmittedFormDetailsView } from './SubmittedFormDetailsView';
+import { SubmittedFormDetailsView, buildViewQaDocument } from './SubmittedFormDetailsView';
 import { extractNestedOrderContext } from '../utils/formFieldExtractor';
 import { 
   ArrowLeft, 
@@ -24,8 +24,8 @@ import {
   CheckCircle2, 
   Clock, 
   ShieldCheck,
-  Sparkles,
-  Loader2
+  ChevronDown,
+  Check
 } from 'lucide-react';
 
 interface ViewDocumentScreenProps {
@@ -41,9 +41,43 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
   onUpdateOrder,
   onSendNotification
 }) => {
-  const [viewSection, setViewSection] = useState<'all' | 'form' | 'document'>('all');
+  const [viewSection, setViewSection] = useState<'all' | 'document' | 'stamp_paper' | 'selected'>('all');
+  const viewQaDoc = useMemo(() => buildViewQaDocument(order), [order]);
+  const [selectedSectionId, setSelectedSectionId] = useState<string | null>(
+    () => buildViewQaDocument(order).sections[0]?.id ?? null
+  );
+  const [isSelectedMenuOpen, setIsSelectedMenuOpen] = useState(false);
+  const selectedDropdownRef = useRef<HTMLDivElement | null>(null);
   const nestedCtx = useMemo(() => extractNestedOrderContext(order), [order]);
   const isLegal = order.category === 'legal';
+
+  useEffect(() => {
+    setSelectedSectionId(viewQaDoc.sections[0]?.id ?? null);
+    setIsSelectedMenuOpen(false);
+  }, [order.id]);
+
+  useEffect(() => {
+    if (!isSelectedMenuOpen) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (selectedDropdownRef.current && !selectedDropdownRef.current.contains(event.target as Node)) {
+        setIsSelectedMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, [isSelectedMenuOpen]);
+
+  const activeSelectedSectionId = useMemo(() => {
+    if (selectedSectionId && viewQaDoc.sections.some((s) => s.id === selectedSectionId)) {
+      return selectedSectionId;
+    }
+    return viewQaDoc.sections[0]?.id ?? null;
+  }, [selectedSectionId, viewQaDoc.sections]);
+
+  const activeSelectedSection = useMemo(
+    () => viewQaDoc.sections.find((s) => s.id === activeSelectedSectionId) || null,
+    [viewQaDoc.sections, activeSelectedSectionId]
+  );
   const hasStamp = Boolean(order.stampData?.verified);
   const stateName = nestedCtx.state || order.state || order.legalData?.state || order.rawPayload?.state || '';
   const stampDuty = nestedCtx.stampDutyValue || order.stampDutyValue || 0;
@@ -83,7 +117,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
 
   const handleDownloadPdf = () => {
     if (isLegal && order.id) {
-      const overlayParam = activeOverlay ? '&overlay=true' : '';
+      const overlayParam = activeOverlay || viewSection === 'stamp_paper' ? '&overlay=true' : '';
       window.open(`/api/documents/render-pdf?orderId=${encodeURIComponent(order.id)}${overlayParam}`, '_blank');
     } else if (order.stampData?.pdfUrl) {
       window.open(order.stampData.pdfUrl, '_blank');
@@ -95,8 +129,6 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
   const hasUploadedStamp = Boolean(order.stampData?.verified && (order.stampData?.scanUrl || order.stampData?.eStampPaperUrl));
   const [preferOverlay, setPreferOverlay] = useState<boolean>(true);
   const activeOverlay = hasUploadedStamp && preferOverlay;
-  const [isAiFormatting, setIsAiFormatting] = useState(false);
-  const [aiFormatStatus, setAiFormatStatus] = useState<string | null>(null);
   const autoFormattedIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
@@ -107,7 +139,6 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
     let cancelled = false;
     (async () => {
       try {
-        setIsAiFormatting(true);
         const res = await fetch('/api/ai/draft-legal', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -126,8 +157,6 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
         });
       } catch {
         // Silent fallback to structured template rendering
-      } finally {
-        if (!cancelled) setIsAiFormatting(false);
       }
     })();
 
@@ -135,36 +164,6 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
       cancelled = true;
     };
   }, [order.id, isLegal, order.legalData?.aiFormatted]);
-
-  const handleRunAiLegalFormat = async () => {
-    if (!onUpdateOrder) return;
-    setIsAiFormatting(true);
-    setAiFormatStatus(null);
-    try {
-      const res = await fetch('/api/ai/draft-legal', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ order, forceRegenerate: true })
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'AI formatting unavailable');
-      }
-      onUpdateOrder({
-        ...order,
-        legalData: {
-          ...(order.legalData || ({} as any)),
-          ...data.legalData
-        },
-        updatedAt: new Date().toISOString()
-      });
-      setAiFormatStatus(`AI Legal Format applied (${data.draftMeta?.clausesCount || 0} clauses • ${data.draftMeta?.statutoryArticle || 'Indian Legal Standard'})`);
-    } catch (err: any) {
-      setAiFormatStatus(err?.message || 'Unable to apply AI legal format.');
-    } finally {
-      setIsAiFormatting(false);
-    }
-  };
 
   return (
     <div className="space-y-6 pb-24 max-w-5xl mx-auto">
@@ -215,19 +214,6 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
               <span>{order.stampData?.pdfUrl ? 'Open / Download PDF' : 'Download PDF'}</span>
             </button>
 
-            {isLegal && onUpdateOrder && (
-              <button
-                type="button"
-                disabled={isAiFormatting}
-                onClick={handleRunAiLegalFormat}
-                className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 shadow-sm transition-all disabled:opacity-60 cursor-pointer"
-                title="Inspect order data with Gemini AI & verify legal draft format"
-              >
-                {isAiFormatting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                <span>{isAiFormatting ? 'Formatting...' : 'AI Legal Format'}</span>
-              </button>
-            )}
-
             <button
               onClick={handlePrint}
               className="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white shadow-sm transition-all active:scale-95 cursor-pointer"
@@ -238,12 +224,6 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
           </div>
 
         </div>
-
-        {aiFormatStatus && (
-          <div className="rounded-lg bg-indigo-50 border border-indigo-200 px-3 py-2 text-xs text-indigo-900 font-medium">
-            {aiFormatStatus}
-          </div>
-        )}
 
         {/* Top: Form Name + Green Tick Attached / Pending */}
         <div className="border-t border-gray-100 pt-3">
@@ -380,7 +360,10 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
         <div className="border-t border-gray-100 pt-3 flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => setViewSection('all')}
+            onClick={() => {
+              setViewSection('all');
+              setIsSelectedMenuOpen(false);
+            }}
             className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
               viewSection === 'all'
                 ? 'bg-slate-900 text-white'
@@ -391,18 +374,10 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setViewSection('form')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-              viewSection === 'form'
-                ? 'bg-slate-900 text-white'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-            }`}
-          >
-            Submitted Form Details Only
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewSection('document')}
+            onClick={() => {
+              setViewSection('document');
+              setIsSelectedMenuOpen(false);
+            }}
             className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
               viewSection === 'document'
                 ? 'bg-slate-900 text-white'
@@ -411,12 +386,101 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
           >
             {isLegal ? 'A4 Legal Draft Only' : 'Compliance Checklist Only'}
           </button>
+          {isLegal && (
+            <button
+              type="button"
+              onClick={() => {
+                setViewSection('stamp_paper');
+                setIsSelectedMenuOpen(false);
+              }}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                viewSection === 'stamp_paper'
+                  ? 'bg-slate-900 text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              Complete St. Paper
+            </button>
+          )}
+
+          {/* Selected Part Dropdown */}
+          <div ref={selectedDropdownRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                if (viewSection !== 'selected') {
+                  setViewSection('selected');
+                  if (!activeSelectedSectionId && viewQaDoc.sections.length > 0) {
+                    setSelectedSectionId(viewQaDoc.sections[0].id);
+                  }
+                  setIsSelectedMenuOpen(true);
+                } else {
+                  setIsSelectedMenuOpen((prev) => !prev);
+                }
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                viewSection === 'selected'
+                  ? 'bg-slate-900 text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              <span>
+                {viewSection === 'selected' && activeSelectedSection
+                  ? `Selected: ${activeSelectedSection.title}`
+                  : 'Selected'}
+              </span>
+              <ChevronDown className={`w-3.5 h-3.5 transition-transform ${isSelectedMenuOpen ? 'rotate-180' : ''}`} />
+            </button>
+
+            {isSelectedMenuOpen && (
+              <div className="absolute left-0 top-full mt-1.5 z-40 w-72 sm:w-80 bg-white rounded-xl border border-slate-200 shadow-lg py-1.5 max-h-80 overflow-y-auto">
+                <div className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400 border-b border-slate-100">
+                  Select Part to View ({viewQaDoc.sections.length})
+                </div>
+                {viewQaDoc.sections.length === 0 ? (
+                  <div className="px-3 py-3 text-xs text-slate-500">No form parts available</div>
+                ) : (
+                  viewQaDoc.sections.map((sec) => {
+                    const isActiveItem = activeSelectedSectionId === sec.id && viewSection === 'selected';
+                    return (
+                      <button
+                        key={sec.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedSectionId(sec.id);
+                          setViewSection('selected');
+                          setIsSelectedMenuOpen(false);
+                        }}
+                        className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                          isActiveItem
+                            ? 'bg-emerald-50 text-emerald-800 font-bold'
+                            : 'text-slate-700 hover:bg-slate-50 font-semibold'
+                        }`}
+                      >
+                        <span className="truncate">{sec.title}</span>
+                        <span className="flex items-center gap-1.5 shrink-0">
+                          <span className="text-[10px] text-slate-400 font-medium">
+                            {sec.items.length}
+                          </span>
+                          {isActiveItem && <Check className="w-3.5 h-3.5 text-emerald-600" />}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
       {/* ================= COMPLETE SUBMITTED FORM DETAILS & CHECKBOXES ================= */}
-      {(viewSection === 'all' || viewSection === 'form') && (
+      {viewSection === 'all' && (
         <SubmittedFormDetailsView order={order} />
+      )}
+
+      {viewSection === 'selected' && (
+        <SubmittedFormDetailsView order={order} selectedSectionId={activeSelectedSectionId} />
       )}
 
       {/* ================= DOCUMENT RENDERING CONTENT ================= */}
@@ -432,6 +496,17 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
             onSendNotification={onSendNotification || (() => {})}
           />
         )
+      )}
+
+      {viewSection === 'stamp_paper' && isLegal && (
+        <DocumentErrorBoundary onBack={onBack} backLabel="Back to Orders">
+          <DocumentRenderer
+            order={order}
+            hideRibbon={true}
+            showEStampOverlay={true}
+            useSampleEStamp={true}
+          />
+        </DocumentErrorBoundary>
       )}
 
     </div>
