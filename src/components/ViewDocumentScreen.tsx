@@ -435,7 +435,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
             {isSelectedMenuOpen && (
               <div className="absolute left-0 top-full mt-1.5 z-40 w-72 sm:w-80 bg-white rounded-xl border border-slate-200 shadow-lg py-1.5 max-h-80 overflow-y-auto">
                 <div className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400 border-b border-slate-100">
-                  Select Part to View ({viewQaDoc.sections.length})
+                  Select Page to View ({viewQaDoc.sections.length})
                 </div>
                 {viewQaDoc.sections.length === 0 ? (
                   <div className="px-3 py-3 text-xs text-slate-500">No form parts available</div>

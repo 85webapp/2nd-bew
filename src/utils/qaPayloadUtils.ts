@@ -223,6 +223,8 @@ const SYSTEM_TRANSPORT_KEYS = new Set([
   'uploadedfiles',
   'stampdata',
   'aiformatted',
+  'aimodel',
+  'aiformattedat',
   'statutoryarticle',
   'availableoptions',
   'optiondefinitions',
@@ -292,6 +294,12 @@ const NESTED_CONTAINER_ARRAY_OR_MAP_KEYS = new Set([
   'termsanddeclarations',
   'declarations',
   'checkboxes',
+  'pages',
+  'formpages',
+  'wizardpages',
+  'pagegroups',
+  'steps',
+  'formsteps',
   'blocks',
   'sections',
   'subsections'
@@ -364,6 +372,21 @@ export function getRawAsIsSource(order: Order): Record<string, any> {
       : null;
 
   if (orig) {
+    const origHasStructuredForm = Boolean(
+      orig.pages ||
+        orig.formPages ||
+        orig.wizardPages ||
+        orig.pageGroups ||
+        orig.steps ||
+        orig.formSteps ||
+        orig.blocks ||
+        orig.structuredBlocks ||
+        orig.documentSections ||
+        orig.sections ||
+        orig.party1 ||
+        orig.legalData ||
+        orig.registrationData
+    );
     const merged: Record<string, any> = { ...orig };
     if (raw) {
       for (const [k, v] of Object.entries(raw)) {
@@ -377,7 +400,8 @@ export function getRawAsIsSource(order: Order): Record<string, any> {
             NESTED_CONTAINER_ARRAY_OR_MAP_KEYS.has(nk) ||
             PROOF_CONTAINER_KEYS.has(nk) ||
             PROOF_SCALAR_KEYS.has(nk) ||
-            ['documentsections', 'structuredblocks', 'formdata', 'answers', 'extrafields', 'customfields', 'submittedinputs', 'legaldata', 'registrationdata'].includes(nk);
+            ['documentsections', 'structuredblocks', 'pages', 'steps', 'formpages', 'formdata', 'answers', 'extrafields', 'customfields', 'submittedinputs'].includes(nk) ||
+            (!origHasStructuredForm && (nk === 'legaldata' || nk === 'registrationdata'));
           if (!(k in merged) && (isContainerOrProof || typeof v !== 'object')) {
             merged[k] = v;
           }
@@ -524,7 +548,7 @@ function pickFieldQuestionAndAnswer(entry: Record<string, any>): {
   };
 }
 
-const CURRENT_QA_EXTRACTOR_VERSION = 4;
+const CURRENT_QA_EXTRACTOR_VERSION = 5;
 
 const ACRONYM_MAP: Record<string, string> = {
   id: 'ID',
@@ -622,8 +646,13 @@ const SPECIAL_LABEL_OVERRIDES: Record<string, string> = {
 const CONTAINER_WRAPPER_KEYS = new Set([
   'documentsections',
   'maindocument',
+  'pages',
+  'formpages',
+  'wizardpages',
+  'pagegroups',
   'sections',
   'steps',
+  'formsteps',
   'blocks',
   'structuredblocks',
   'formdata',
@@ -1010,7 +1039,17 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
       const afterNextDepth = afterNext?.depth ?? -1;
 
       // Single long field emitted as heading + single paragraph at depth + 1
+      const isSectionLikeHeading =
+        nkHeading === 'clauses' ||
+        nkHeading === 'mainterms' ||
+        nkHeading === 'terms' ||
+        nkHeading === 'termsandconditions' ||
+        nkHeading === 'declarations' ||
+        nkHeading === 'checkboxes' ||
+        nkHeading === 'witnesses' ||
+        nkHeading === 'witnessdetails';
       if (
+        !(isSectionLikeHeading && !getActiveSectionEntry()) &&
         next &&
         next.type === 'paragraph' &&
         nextDepth === lineDepth + 1 &&
@@ -1036,11 +1075,44 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
         continue;
       }
 
-      // Check if this heading is a pure wrapper container (followed immediately by deeper headings, or an inner list wrapper like 'fields')
+      // Detect explicit page prefix on raw section headings (Page 1, step_2, block3_..., First Page, etc.)
+      let sectionHeadingText = humanHeading;
+      const blockHeadingMatch = rawHeading.trim().match(/^block[_\-\s]*(\d+)(?:[_\-\s:—]+(.*))?$/i);
+      const pageHeadingMatch = rawHeading.trim().match(/^page[_\-\s]*(\d+)(?:[_\-\s:—]+(.*))?$/i);
+      const stepHeadingMatch = rawHeading.trim().match(/^step[_\-\s]*(\d+)(?:[_\-\s:—]+(.*))?$/i);
+      if (pageHeadingMatch) {
+        const pSub = pageHeadingMatch[2] ? formatHumanQuestionLabel(pageHeadingMatch[2]) : '';
+        sectionHeadingText = pSub ? `Page ${pageHeadingMatch[1]} — ${pSub}` : `Page ${pageHeadingMatch[1]}`;
+      } else if (stepHeadingMatch) {
+        const sSub = stepHeadingMatch[2] ? formatHumanQuestionLabel(stepHeadingMatch[2]) : '';
+        sectionHeadingText = sSub ? `Page ${stepHeadingMatch[1]} — ${sSub}` : `Page ${stepHeadingMatch[1]}`;
+      } else if (blockHeadingMatch) {
+        const bSub = blockHeadingMatch[2] ? formatHumanQuestionLabel(blockHeadingMatch[2]) : '';
+        sectionHeadingText = bSub ? `Page ${blockHeadingMatch[1]} — ${bSub}` : `Page ${blockHeadingMatch[1]}`;
+      }
+
+      // Check if this heading is a pure wrapper container (followed immediately by deeper headings, contains nested headings, or an inner list wrapper like 'fields')
+      const existingBeforeContainer = getActiveSectionEntry();
       const nextIsDeeperHeading = Boolean(next && next.type === 'heading' && nextDepth > lineDepth);
+      let hasDescendantHeading = nextIsDeeperHeading;
+      if (!hasDescendantHeading && CONTAINER_WRAPPER_KEYS.has(nkHeading)) {
+        for (let k = i + 1; k < lines.length; k++) {
+          const kd = lines[k].depth ?? 0;
+          if (kd <= lineDepth) break;
+          if (lines[k].type === 'heading' && kd > lineDepth) {
+            hasDescendantHeading = true;
+            break;
+          }
+        }
+      }
+      const isNestedSectionsWrapper =
+        Boolean(existingBeforeContainer) &&
+        (nkHeading === 'sections' || nkHeading === 'subsections' || nkHeading === 'blocks' || nkHeading === 'pages') &&
+        nextIsDeeperHeading;
       const isContainerWrapper =
         INNER_LIST_WRAPPER_KEYS.has(nkHeading) ||
-        (CONTAINER_WRAPPER_KEYS.has(nkHeading) && nextIsDeeperHeading);
+        isNestedSectionsWrapper ||
+        (CONTAINER_WRAPPER_KEYS.has(nkHeading) && hasDescendantHeading);
 
       if (isContainerWrapper) {
         stack.push({
@@ -1066,16 +1138,16 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
         continue;
       }
 
-      const existingSectionEntry = getActiveSectionEntry();
+      const existingSectionEntry = existingBeforeContainer;
       if (!existingSectionEntry) {
         // Reuse existing top-level section with the same normalized title so copied/duplicated blocks never create duplicate cards
-        const secNorm = normKey(humanHeading);
+        const secNorm = normKey(sectionHeadingText);
         let targetSection = sectionsByNormTitle.get(secNorm);
         if (!targetSection) {
           const secId = `section_${sections.length + 1}`;
           targetSection = {
             id: secId,
-            title: humanHeading,
+            title: sectionHeadingText,
             items: []
           };
           sections.push(targetSection);
@@ -1085,7 +1157,7 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
         stack.push({
           depth: lineDepth,
           rawTitle: rawHeading,
-          label: humanHeading,
+          label: sectionHeadingText,
           isWrapper: false,
           section: targetSection
         });
@@ -1198,11 +1270,794 @@ function buildQaDocumentFromDirectData(order: Order): QaDocument {
   };
 }
 
+const QA_ORDER_DETAILS_VIEW_REMOVE_KEYS = new Set([
+  'orderid',
+  'id',
+  'docketid',
+  'formname',
+  'formtype',
+  'documenttitle',
+  'documenttype',
+  'doctype',
+  'servicetitle',
+  'servicename',
+  'sectionname',
+  'sectiontitle',
+  'sectionnumber',
+  'partname',
+  'referencecode',
+  'refcode',
+  'legalgroup',
+  'subcategory',
+  'maincategory',
+  'source',
+  'requesttype'
+]);
+
+const QA_RAW_FLAG_KEYS = new Set([
+  'tickstatus',
+  'checkboxstatus',
+  'acceptstatus',
+  'agreestatus',
+  'isticked',
+  'ticked',
+  'ischecked',
+  'checked',
+  'isaccepted',
+  'isagreed',
+  'isconfirmed',
+  'stepcompleted',
+  'iscompleted',
+  'completed',
+  'isvalid',
+  'valid',
+  'touched',
+  'dirty',
+  'filled',
+  'isfilled',
+  'rawlabel',
+  'fieldid',
+  'fieldkey',
+  'fieldtype',
+  'inputtype',
+  'isrequired',
+  'isoptional',
+  'isempty',
+  'placeholder',
+  'hint',
+  'helptext',
+  'validation',
+  'sourcepath',
+  'fullwidth',
+  'availableoptions',
+  'optiondefinitions',
+  'optionscatalog',
+  'optionsmetadata',
+  'fieldschema',
+  'fieldsmetadata',
+  'uischema',
+  'formschema',
+  'optionalfields',
+  'requiredfields',
+  'mandatoryfields',
+  'completedsteps',
+  'currentstep',
+  'stepstatus',
+  'status',
+  'orderindex',
+  'stepindex',
+  'pagenumber',
+  'stepnumber',
+  'sectionnumber',
+  'actionevent',
+  'noticeversion',
+  'draftreferenceid',
+  'consentid',
+  'ipaddress',
+  'useragent',
+  'allaccepted',
+  'signatureverified',
+  'hmacverified',
+  'hmac',
+  'hmacsignature',
+  'isdecrypted',
+  'aiformatted',
+  'aimodel',
+  'aiformattedat',
+  'statutoryarticle'
+]);
+
+const QA_EXTRA_CLUTTER_TIME_KEYS = new Set([
+  'createdat',
+  'updatedat',
+  'receivedat',
+  'submittedat',
+  'timestamp',
+  'clienttimestamp',
+  'servertimestamputc',
+  'servertimestampist',
+  'receivedtimestamputc',
+  'receivedtimestampist',
+  'ordertime',
+  'orderdate',
+  'submittedon',
+  'submissiondate',
+  'submissiontime',
+  'datetime',
+  'dateandtime',
+  'time',
+  'generatedat',
+  'formattedat',
+  'createddate',
+  'createdtime',
+  'modifiedat',
+  'verifiedat',
+  'decryptiontime',
+  'processingtime',
+  'executiontimestamp',
+  'consenttimestamp',
+  'submitteddateandtime',
+  'submitteddatetime'
+]);
+
+const QA_SINGLETON_ALIAS_MAP: Record<string, string> = {
+  totalprice: 'total_price',
+  totalamount: 'total_price',
+  payableamount: 'total_price',
+  ordertotal: 'total_price',
+  grandtotal: 'total_price',
+  finalamount: 'total_price',
+  amountpaid: 'total_price',
+  date: 'exec_date',
+  executiondate: 'exec_date',
+  submitteddate: 'submitted_date',
+  submittedtime: 'submitted_time',
+  documentcategory: 'doc_category',
+  category: 'doc_category',
+  categoryname: 'doc_category',
+  rentcategory: 'doc_category',
+  leasecategory: 'doc_category',
+  affidavitcategory: 'doc_category',
+  noccategory: 'doc_category',
+  agreementcategory: 'doc_category',
+  state: 'state_ut',
+  stateut: 'state_ut',
+  stateunionterritory: 'state_ut',
+  stateorut: 'state_ut',
+  stateorunionterritory: 'state_ut',
+  statename: 'state_ut',
+  jurisdictionstate: 'state_ut',
+  stampstate: 'state_ut',
+  stamppapervalue: 'stamp_value',
+  stampdutyvalue: 'stamp_value',
+  stampdutyamount: 'stamp_value',
+  stampvalue: 'stamp_value',
+  stampamount: 'stamp_value',
+  estampvalue: 'stamp_value',
+  stampduty: 'stamp_value',
+  stampdutypaidby: 'stamp_paid_by',
+  whopaysstampduty: 'stamp_paid_by',
+  stamppaidby: 'stamp_paid_by',
+  stampdutybearer: 'stamp_paid_by',
+  dutypaidby: 'stamp_paid_by',
+  stampdutywhichwaspaid: 'stamp_paid_by',
+  paidby: 'stamp_paid_by',
+  submittedtimestampiso: 'submitted_ts_iso',
+  submittedtimestampist: 'submitted_ts_ist'
+};
+
+function parsePageTitleParts(rawTitle: string): { pageNum: number | null; subtitle: string } {
+  const clean = String(rawTitle || '').trim();
+  const wordNumMap: Record<string, number> = {
+    first: 1, one: 1,
+    second: 2, two: 2,
+    third: 3, three: 3,
+    fourth: 4, four: 4,
+    fifth: 5, five: 5,
+    sixth: 6, six: 6,
+    seventh: 7, seven: 7,
+    eighth: 8, eight: 8,
+    ninth: 9, nine: 9,
+    tenth: 10, ten: 10
+  };
+
+  let m = clean.match(/^(?:page|step|part)\s*(\d+)\b(?:\s*[—:\-]\s*(.*))?$/i);
+  if (m) {
+    return { pageNum: Number(m[1]), subtitle: String(m[2] || '').trim() };
+  }
+  m = clean.match(/^(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s*page\b(?:\s*[—:\-]\s*(.*))?$/i);
+  if (m) {
+    return { pageNum: wordNumMap[m[1].toLowerCase()] || null, subtitle: String(m[2] || '').trim() };
+  }
+  return { pageNum: null, subtitle: clean };
+}
+
+function normalizePageSubtitle(rawSubtitle: string): string {
+  const clean = String(rawSubtitle || '').trim();
+  const nk = normKey(clean);
+  if (!nk) return '';
+  if (
+    nk === 'orderformdetails' ||
+    nk === 'orderandformdetails' ||
+    nk === 'orderdetails'
+  ) {
+    return 'Order & Form Details';
+  }
+  if (
+    nk === 'documentcategorystateandstampsection' ||
+    nk === 'documentcategorystatestampsection' ||
+    nk === 'documentcategoryandstampsection' ||
+    nk === 'documentcategorystampsection' ||
+    nk === 'documentcategory' ||
+    nk === 'stampandstatedetails' ||
+    nk === 'stamppaperdetails' ||
+    (nk.startsWith('documentcategory') && (nk.includes('stamp') || nk.includes('state')))
+  ) {
+    return 'Document Category';
+  }
+  if (nk === 'party1' || nk === 'firstparty' || nk === 'firstpartydetails' || nk === 'legaldataparty1') {
+    return 'First Party Details';
+  }
+  if (nk === 'party2' || nk === 'secondparty' || nk === 'secondpartydetails' || nk === 'legaldataparty2') {
+    return 'Second Party Details';
+  }
+  if (nk === 'witnesses' || nk === 'witnessdetails' || nk === 'witnessexecutionmode' || nk === 'witnessandexecutionmode') {
+    return 'Witness & Execution Mode';
+  }
+  if (
+    nk !== 'submissionoverview' &&
+    (nk === 'termsandconditions' ||
+      nk === 'termsconditions' ||
+      nk === 'termsinputs' ||
+      nk === 'termsandinputs' ||
+      nk === 'documenttermsandconditions' ||
+      nk === 'generaltermsandconditions' ||
+      nk === 'leaseterms' ||
+      nk === 'leasetermsandconditions' ||
+      nk === 'commercialleaseterms' ||
+      nk === 'commercialterms' ||
+      nk === 'commercialtermsandconditions' ||
+      nk === 'rentalterms' ||
+      nk === 'rentaltermsandconditions' ||
+      (nk.includes('terms') && !nk.includes('paymentterms') && !nk.includes('overview')))
+  ) {
+    return 'Lease Terms & Conditions';
+  }
+  if (nk === 'submissionoverview' || nk.includes('submissionoverview')) {
+    return 'Submission Overview';
+  }
+  return clean;
+}
+
+function isQaRawFlagQuestion(rawKey: string, question: string): boolean {
+  const kNorm = normKey(rawKey);
+  const qNorm = normKey(question);
+  if (QA_RAW_FLAG_KEYS.has(kNorm) || QA_RAW_FLAG_KEYS.has(qNorm)) return true;
+  if (/^checkbox\d+$/.test(kNorm) || /^checkbox\d+$/.test(qNorm)) return true;
+  if (/^tickstatus\d*$/.test(kNorm) || /^tickstatus\d*$/.test(qNorm)) return true;
+  if (/^sectionname\d*$/.test(kNorm) || /^sectionname\d*$/.test(qNorm)) return true;
+
+  const parenMatch = question.match(/\(([^)]+)\)\s*$/);
+  if (parenMatch) {
+    const insideNorm = normKey(parenMatch[1]);
+    if (
+      QA_RAW_FLAG_KEYS.has(insideNorm) ||
+      insideNorm === 'accepted' ||
+      insideNorm === 'agreed' ||
+      insideNorm === 'confirmed'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function cleanQaQuestionLabel(rawQ: string): string {
+  return String(rawQ || '')
+    .trim()
+    .replace(/^(?:legal\s*data|form\s*data|registration\s*data|raw\s*payload|direct\s*data)\s*[—\-:]\s*/i, '')
+    .trim() || String(rawQ || '').trim();
+}
+
+function cleanQaAnswerValue(rawAnswer: string, isTermsSection: boolean): string {
+  const trimmed = String(rawAnswer ?? '').trim();
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === 'ticked (checked)' ||
+    lower === 'ticked' ||
+    lower === 'checked' ||
+    lower === 'checkbox checked' ||
+    lower === '[x]' ||
+    lower === 'true'
+  ) {
+    return isTermsSection ? 'Confirmed' : 'Yes';
+  }
+  if (lower === 'unticked (unchecked)' || lower === 'unchecked' || lower === 'unticked' || lower === 'false') {
+    return isTermsSection ? 'Not Confirmed' : 'No';
+  }
+  return trimmed
+    .replace(/\s*\(?(?:ticked\s*\(checked\)|tick\s*status\s*:\s*checked)\)?/gi, '')
+    .trim();
+}
+
+function normValSig(val: string): string {
+  return String(val || '')
+    .toLowerCase()
+    .replace(/[₹,\s]+/g, ' ')
+    .trim();
+}
+
+function getLeafQuestionNorm(question: string): string {
+  const parts = String(question || '')
+    .split(/\s*[—\-:]\s*/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const last = parts.length > 0 ? parts[parts.length - 1] : question;
+  return normKey(last);
+}
+
+export function normalizeQaDocumentSystematic(
+  baseDoc: QaDocument,
+  order: Order,
+  mode: 'view' | 'edit' = 'edit'
+): QaDocument {
+  const directSource = getDirectDataSource(order);
+  const canonicalTs = resolveCanonicalSubmissionTimestamps(
+    order,
+    directSource,
+    buildDirectDataLines(directSource)
+  );
+  const raw = directSource || {};
+
+  const usedSingletons = new Map<string, string>();
+  const globalSeenClauseTexts = new Set<string>();
+  const explicitLeafPairs = new Set<string>();
+  const bucketSeenPairs = new Map<string, Set<string>>();
+
+  type BucketEntry = {
+    bucketKey: string;
+    pageNum: number | null;
+    subtitle: string;
+    items: QaItem[];
+  };
+  const bucketMap = new Map<string, BucketEntry>();
+  const bucketOrder: string[] = [];
+
+  const getOrCreateBucket = (bucketKey: string, pageNum: number | null, subtitle: string): BucketEntry => {
+    let b = bucketMap.get(bucketKey);
+    if (!b) {
+      b = { bucketKey, pageNum, subtitle, items: [] };
+      bucketMap.set(bucketKey, b);
+      bucketOrder.push(bucketKey);
+    } else if (pageNum !== null && b.pageNum === null) {
+      b.pageNum = pageNum;
+    }
+    return b;
+  };
+
+  const getBucketSeenSet = (bucketKey: string): Set<string> => {
+    let s = bucketSeenPairs.get(bucketKey);
+    if (!s) {
+      s = new Set<string>();
+      bucketSeenPairs.set(bucketKey, s);
+    }
+    return s;
+  };
+
+  const orderDetailsBucket = getOrCreateBucket('__order_details__', null, 'Order & Form Details');
+
+  const hasExplicitPages = baseDoc.sections.some((sec) => {
+    const { pageNum, subtitle } = parsePageTitleParts(sec.title);
+    const nk = normKey(normalizePageSubtitle(subtitle));
+    return pageNum !== null && nk !== 'orderformdetails' && nk !== 'submissionoverview';
+  });
+
+  // Identify existing Document Category page (if Direct Data already placed it on e.g. Page 1)
+  let existingDocCatBucketKey: string | null = null;
+  let existingDocCatPageNum: number | null = null;
+  let existingDocCatSub: string = 'Document Category';
+  for (const sec of baseDoc.sections) {
+    const { pageNum, subtitle } = parsePageTitleParts(sec.title);
+    const normSub = normalizePageSubtitle(subtitle);
+    const hasDocCatField = sec.items.some((it) => {
+      const sId = QA_SINGLETON_ALIAS_MAP[normKey(it.key || '')] || QA_SINGLETON_ALIAS_MAP[normKey(it.question || '')];
+      return sId === 'doc_category' || sId === 'state_ut' || sId === 'stamp_value' || sId === 'stamp_paid_by';
+    });
+    if (normKey(normSub) === 'documentcategory' || (pageNum !== null && hasDocCatField)) {
+      existingDocCatPageNum = pageNum;
+      existingDocCatSub = normSub || 'Document Category';
+      existingDocCatBucketKey = pageNum !== null ? `page_${pageNum}_${normKey(existingDocCatSub)}` : 'sub_documentcategory';
+      break;
+    }
+  }
+  const getDocCategoryBucket = (): BucketEntry => {
+    if (existingDocCatBucketKey) {
+      const matchExisting = bucketOrder.find((bk) => {
+        const b = bucketMap.get(bk);
+        return b && ((existingDocCatPageNum !== null && b.pageNum === existingDocCatPageNum) || bk === existingDocCatBucketKey);
+      });
+      if (matchExisting) return bucketMap.get(matchExisting)!;
+    }
+    return getOrCreateBucket(existingDocCatBucketKey || 'sub_documentcategory', existingDocCatPageNum, existingDocCatSub);
+  };
+
+  const trySetSingleton = (
+    singletonId: string,
+    targetBucket: BucketEntry,
+    rawKey: string,
+    canonicalQuestion: string,
+    answer: string
+  ): boolean => {
+    const cleanA = String(answer ?? '').trim();
+    if (!cleanA) return false;
+    if (usedSingletons.has(singletonId)) return false;
+    usedSingletons.set(singletonId, cleanA);
+    const valSig = normValSig(cleanA);
+    getBucketSeenSet(targetBucket.bucketKey).add(`${normKey(canonicalQuestion)}::${valSig}`);
+    explicitLeafPairs.add(`${normKey(canonicalQuestion)}::${valSig}`);
+    targetBucket.items.push({
+      id: `item_${targetBucket.items.length + 1}`,
+      key: rawKey,
+      question: canonicalQuestion,
+      answer: cleanA
+    });
+    return true;
+  };
+
+  // Process Order & Form Details and explicit numbered pages FIRST, then unnumbered/mirror sections SECOND
+  const orderedInputSections = [...baseDoc.sections].sort((a, b) => {
+    const pa = parsePageTitleParts(a.title);
+    const pb = parsePageTitleParts(b.title);
+    const aOv = pa.pageNum === null && normKey(normalizePageSubtitle(pa.subtitle)) === 'orderformdetails';
+    const bOv = pb.pageNum === null && normKey(normalizePageSubtitle(pb.subtitle)) === 'orderformdetails';
+    if (aOv && !bOv) return -1;
+    if (!aOv && bOv) return 1;
+    if (pa.pageNum !== null && pb.pageNum === null) return -1;
+    if (pa.pageNum === null && pb.pageNum !== null) return 1;
+    if (pa.pageNum !== null && pb.pageNum !== null) return pa.pageNum - pb.pageNum;
+    return 0;
+  });
+
+  const MIRROR_WRAPPER_SUB_KEYS = new Set(['legaldata', 'registrationdata', 'formdata', 'clauses']);
+
+  for (const sec of orderedInputSections) {
+    const { pageNum, subtitle: rawSub } = parsePageTitleParts(sec.title);
+    const normSub = normalizePageSubtitle(rawSub);
+    const subNormKey = normKey(normSub);
+    const isOrderDetails = pageNum === null && subNormKey === 'orderformdetails';
+    const isSubmissionOverview = pageNum === null && subNormKey === 'submissionoverview';
+    const isTermsSection = subNormKey === 'leasetermsconditions';
+    const isSyntheticMirrorSec = hasExplicitPages && pageNum === null && MIRROR_WRAPPER_SUB_KEYS.has(subNormKey);
+
+    let effectiveBucketKey = '__order_details__';
+    let effectivePageNum: number | null = pageNum;
+    let effectiveSubtitle = normSub || sec.title;
+
+    if (isOrderDetails) {
+      effectiveBucketKey = '__order_details__';
+    } else if (isSubmissionOverview) {
+      effectiveBucketKey = '__submission_overview__';
+    } else if (pageNum !== null) {
+      const existingSamePage = bucketOrder.find((bk) => bucketMap.get(bk)?.pageNum === pageNum);
+      effectiveBucketKey = existingSamePage || `page_${pageNum}_${subNormKey || 'page'}`;
+    } else if (hasExplicitPages && (isSyntheticMirrorSec || subNormKey === 'documentcategory')) {
+      if (subNormKey === 'documentcategory') {
+        const docB = getDocCategoryBucket();
+        effectiveBucketKey = docB.bucketKey;
+        effectivePageNum = docB.pageNum;
+        effectiveSubtitle = docB.subtitle;
+      } else {
+        effectiveBucketKey = '__order_details__';
+      }
+    } else {
+      // If an unnumbered section matches an explicit numbered page's subtitle, merge into that Page N
+      const matchingNumbered = hasExplicitPages
+        ? bucketOrder.find((bk) => {
+            const b = bucketMap.get(bk);
+            return b && b.pageNum !== null && subNormKey && normKey(b.subtitle) === subNormKey;
+          })
+        : undefined;
+      if (matchingNumbered) {
+        const mb = bucketMap.get(matchingNumbered)!;
+        effectiveBucketKey = mb.bucketKey;
+        effectivePageNum = mb.pageNum;
+        effectiveSubtitle = mb.subtitle;
+      } else {
+        effectiveBucketKey = `sub_${subNormKey || sec.id}`;
+        if (subNormKey === 'legaldata' || subNormKey === 'registrationdata' || subNormKey === 'formdata') {
+          effectiveSubtitle = 'Document Details';
+        }
+      }
+    }
+
+    for (const item of sec.items) {
+      const rawKey = item.key || '';
+      const cleanedQ = cleanQaQuestionLabel(item.question || '');
+      const kNorm = normKey(rawKey);
+      const qNorm = normKey(cleanedQ);
+      if (!cleanedQ) continue;
+
+      if (isQaRawFlagQuestion(rawKey, cleanedQ)) continue;
+
+      if ((isOrderDetails || isSyntheticMirrorSec) && mode === 'view') {
+        if (QA_ORDER_DETAILS_VIEW_REMOVE_KEYS.has(kNorm) || QA_ORDER_DETAILS_VIEW_REMOVE_KEYS.has(qNorm)) {
+          continue;
+        }
+      } else if ((isOrderDetails || isSyntheticMirrorSec) && mode === 'edit') {
+        if (kNorm === 'sectionname' || qNorm === 'sectionname' || /^sectionname\d*$/.test(kNorm)) {
+          continue;
+        }
+      }
+
+      const singletonId = QA_SINGLETON_ALIAS_MAP[kNorm] || QA_SINGLETON_ALIAS_MAP[qNorm];
+      if (singletonId) {
+        const cleanedA = cleanQaAnswerValue(item.answer, false);
+        if (singletonId === 'total_price') {
+          trySetSingleton('total_price', orderDetailsBucket, 'totalPrice', 'Total Price', cleanedA);
+        } else if (singletonId === 'exec_date') {
+          trySetSingleton('exec_date', orderDetailsBucket, 'date', 'Date', cleanedA);
+        } else if (singletonId === 'submitted_date') {
+          trySetSingleton('submitted_date', orderDetailsBucket, 'submittedDate', 'Submitted Date', canonicalTs.dateStr || cleanedA);
+        } else if (singletonId === 'submitted_time') {
+          trySetSingleton('submitted_time', orderDetailsBucket, 'submittedTime', 'Submitted Time', canonicalTs.timeStr || cleanedA);
+        } else if (singletonId === 'doc_category') {
+          const docCatBucket = effectiveBucketKey.startsWith('page_')
+            ? getOrCreateBucket(effectiveBucketKey, effectivePageNum, effectiveSubtitle || 'Document Category')
+            : getDocCategoryBucket();
+          if (effectiveBucketKey.startsWith('page_')) existingDocCatBucketKey = effectiveBucketKey;
+          trySetSingleton('doc_category', docCatBucket, 'documentCategory', 'Document Category', cleanedA);
+        } else if (singletonId === 'state_ut') {
+          const docCatBucket = effectiveBucketKey.startsWith('page_')
+            ? getOrCreateBucket(effectiveBucketKey, effectivePageNum, effectiveSubtitle || 'Document Category')
+            : getDocCategoryBucket();
+          if (effectiveBucketKey.startsWith('page_')) existingDocCatBucketKey = effectiveBucketKey;
+          trySetSingleton('state_ut', docCatBucket, 'state', 'State / Union Territory', cleanedA);
+        } else if (singletonId === 'stamp_value') {
+          const docCatBucket = effectiveBucketKey.startsWith('page_')
+            ? getOrCreateBucket(effectiveBucketKey, effectivePageNum, effectiveSubtitle || 'Document Category')
+            : getDocCategoryBucket();
+          if (effectiveBucketKey.startsWith('page_')) existingDocCatBucketKey = effectiveBucketKey;
+          trySetSingleton('stamp_value', docCatBucket, 'stampPaperValue', 'Stamp Paper Value', cleanedA);
+        } else if (singletonId === 'stamp_paid_by') {
+          const docCatBucket = effectiveBucketKey.startsWith('page_')
+            ? getOrCreateBucket(effectiveBucketKey, effectivePageNum, effectiveSubtitle || 'Document Category')
+            : getDocCategoryBucket();
+          if (effectiveBucketKey.startsWith('page_')) existingDocCatBucketKey = effectiveBucketKey;
+          trySetSingleton('stamp_paid_by', docCatBucket, 'stampDutyPaidBy', 'Stamp Duty Paid By', cleanedA);
+        } else if (singletonId === 'submitted_ts_iso') {
+          const ovBucket = getOrCreateBucket('__submission_overview__', null, 'Submission Overview');
+          trySetSingleton('submitted_ts_iso', ovBucket, 'submittedTimestampIso', 'Submitted Timestamp ISO', canonicalTs.iso || cleanedA);
+        } else if (singletonId === 'submitted_ts_ist') {
+          const ovBucket = getOrCreateBucket('__submission_overview__', null, 'Submission Overview');
+          trySetSingleton('submitted_ts_ist', ovBucket, 'submittedTimestampIst', 'Submitted Timestamp IST', canonicalTs.ist || cleanedA);
+        }
+        continue;
+      }
+
+      if (QA_EXTRA_CLUTTER_TIME_KEYS.has(kNorm) || QA_EXTRA_CLUTTER_TIME_KEYS.has(qNorm)) {
+        continue;
+      }
+      if (isSubmissionOverview) {
+        continue;
+      }
+
+      const cleanedA = cleanQaAnswerValue(item.answer, isTermsSection || subNormKey === 'clauses');
+
+      if (
+        qNorm === 'tickstatus' ||
+        qNorm === 'checkboxstatus' ||
+        qNorm === 'acceptstatus' ||
+        (qNorm.startsWith('detail') && (cleanedA === 'Yes' || cleanedA === 'Confirmed'))
+      ) {
+        continue;
+      }
+
+      const valSig = normValSig(cleanedA);
+      const leafQNorm = getLeafQuestionNorm(cleanedQ);
+      const pairSig = `${qNorm}::${valSig}`;
+      const leafPairSig = `${leafQNorm}::${valSig}`;
+
+      if (isTermsSection || subNormKey === 'clauses') {
+        const clauseSig = normValSig(cleanedQ.length > cleanedA.length ? cleanedQ : cleanedA);
+        if (clauseSig.length > 24 && (cleanedA === 'Confirmed' || cleanedA === 'Yes' || subNormKey === 'clauses')) {
+          if (globalSeenClauseTexts.has(clauseSig)) continue;
+          globalSeenClauseTexts.add(clauseSig);
+        } else if (valSig.length > 24) {
+          if (hasExplicitPages && pageNum === null && globalSeenClauseTexts.has(valSig)) continue;
+          globalSeenClauseTexts.add(valSig);
+        }
+        // When explicit pages exist and a synthetic legalData.clauses section has clauses after Page 1..N already included terms/clauses, skip synthetic clauses
+        if (isSyntheticMirrorSec && subNormKey === 'clauses') {
+          continue;
+        }
+      }
+
+      // If explicit numbered pages exist, suppress any unnumbered mirror duplicates already captured on Page 1..N
+      if (hasExplicitPages && pageNum === null && !isOrderDetails && cleanedA) {
+        if (explicitLeafPairs.has(pairSig) || explicitLeafPairs.has(leafPairSig)) {
+          continue;
+        }
+      }
+
+      const targetBucket = getOrCreateBucket(effectiveBucketKey, effectivePageNum, effectiveSubtitle);
+      const bSeen = getBucketSeenSet(effectiveBucketKey);
+      if (cleanedA && bSeen.has(pairSig)) {
+        continue;
+      }
+      if (cleanedA && targetBucket.items.some((ex) => `${getLeafQuestionNorm(ex.question)}::${normValSig(ex.answer)}` === leafPairSig)) {
+        continue;
+      }
+      if (!cleanedA && targetBucket.items.some((ex) => normKey(ex.question) === qNorm)) {
+        continue;
+      }
+
+      if (cleanedA) {
+        bSeen.add(pairSig);
+        if (pageNum !== null) {
+          explicitLeafPairs.add(pairSig);
+          explicitLeafPairs.add(leafPairSig);
+        }
+      }
+
+      targetBucket.items.push({
+        ...item,
+        question: cleanedQ,
+        answer: cleanedA
+      });
+    }
+  }
+
+  // Guarantee core fields across every form type once only
+  const ordAny = order as Record<string, any>;
+  if (mode === 'edit') {
+    if (!orderDetailsBucket.items.some((i) => normKey(i.question) === 'orderid') && order.id) {
+      orderDetailsBucket.items.unshift({ id: 'oid', key: 'id', question: 'Order ID', answer: String(order.id) });
+    }
+    if (!orderDetailsBucket.items.some((i) => normKey(i.question) === 'formname') && order.formName) {
+      orderDetailsBucket.items.splice(1, 0, { id: 'fname', key: 'formName', question: 'Form Name', answer: String(order.formName) });
+    }
+  }
+
+  const rawTotal = ordAny.totalAmount ?? raw.totalAmount ?? raw.totalPrice ?? raw.payableAmount;
+  if (!usedSingletons.has('total_price') && rawTotal !== undefined && rawTotal !== null && String(rawTotal).trim() !== '') {
+    const numTotal = Number(rawTotal);
+    const totalDisplay = Number.isFinite(numTotal) && numTotal > 0 ? `₹${numTotal}` : String(rawTotal).trim();
+    trySetSingleton('total_price', orderDetailsBucket, 'totalPrice', 'Total Price', totalDisplay);
+  }
+
+  const rawExecDate = order.legalData?.executionDate || raw.executionDate || raw.date;
+  if (!usedSingletons.has('exec_date') && rawExecDate && String(rawExecDate).trim()) {
+    trySetSingleton('exec_date', orderDetailsBucket, 'date', 'Date', String(rawExecDate).trim());
+  }
+  if (!usedSingletons.has('submitted_date') && canonicalTs.dateStr) {
+    trySetSingleton('submitted_date', orderDetailsBucket, 'submittedDate', 'Submitted Date', canonicalTs.dateStr);
+  }
+  if (!usedSingletons.has('submitted_time') && canonicalTs.timeStr) {
+    trySetSingleton('submitted_time', orderDetailsBucket, 'submittedTime', 'Submitted Time', canonicalTs.timeStr);
+  }
+
+  const rawDocCategory = order.legalData?.documentCategory || raw.documentCategory || order.category;
+  if (!usedSingletons.has('doc_category') && rawDocCategory && String(rawDocCategory).trim()) {
+    const catStr = String(rawDocCategory).trim();
+    const displayCat = catStr === 'legal' ? 'Legal Document' : catStr === 'registration' ? 'Registration & Filing' : catStr;
+    trySetSingleton('doc_category', getDocCategoryBucket(), 'documentCategory', 'Document Category', displayCat);
+  }
+
+  const rawState = order.state || order.legalData?.state || raw.state;
+  if (!usedSingletons.has('state_ut') && rawState && String(rawState).trim()) {
+    trySetSingleton('state_ut', getDocCategoryBucket(), 'state', 'State / Union Territory', String(rawState).trim());
+  }
+
+  const rawStampVal = order.stampDutyValue ?? order.legalData?.stampDutyAmount ?? raw.stampDutyValue ?? raw.stampPaperValue;
+  if (!usedSingletons.has('stamp_value') && rawStampVal !== undefined && rawStampVal !== null && String(rawStampVal).trim() !== '') {
+    const numStamp = Number(rawStampVal);
+    if (Number.isFinite(numStamp) ? numStamp > 0 : Boolean(String(rawStampVal).trim())) {
+      const stampDisplay = Number.isFinite(numStamp) && numStamp > 0 ? `₹${numStamp}` : String(rawStampVal).trim();
+      trySetSingleton('stamp_value', getDocCategoryBucket(), 'stampPaperValue', 'Stamp Paper Value', stampDisplay);
+    }
+  }
+
+  const rawStampPaidBy = order.stampDutyPaidBy || order.stampData?.stampDutyPaidBy || raw.stampDutyPaidBy;
+  if (!usedSingletons.has('stamp_paid_by') && rawStampPaidBy && String(rawStampPaidBy).trim()) {
+    trySetSingleton('stamp_paid_by', getDocCategoryBucket(), 'stampDutyPaidBy', 'Stamp Duty Paid By', String(rawStampPaidBy).trim());
+  }
+
+  if (canonicalTs.iso || canonicalTs.ist) {
+    const ovBucket = getOrCreateBucket('__submission_overview__', null, 'Submission Overview');
+    if (canonicalTs.iso) {
+      trySetSingleton('submitted_ts_iso', ovBucket, 'submittedTimestampIso', 'Submitted Timestamp ISO', canonicalTs.iso);
+    }
+    if (canonicalTs.ist) {
+      trySetSingleton('submitted_ts_ist', ovBucket, 'submittedTimestampIst', 'Submitted Timestamp IST', canonicalTs.ist);
+    }
+  }
+
+  // Separate Order & Form Details, Submission Overview, and Form Content Pages
+  const contentEntries: BucketEntry[] = [];
+  for (const bk of bucketOrder) {
+    if (bk === '__order_details__' || bk === '__submission_overview__') continue;
+    const b = bucketMap.get(bk);
+    if (b && b.items.length > 0) {
+      contentEntries.push(b);
+    }
+  }
+
+  // Systematic Page 1, Page 2, Page 3, ... numbering across all content pages
+  const usedPageNums = new Set<number>();
+  for (const entry of contentEntries) {
+    if (entry.pageNum !== null && entry.pageNum > 0) {
+      usedPageNums.add(entry.pageNum);
+    }
+  }
+  const hasAnyExplicitPages = usedPageNums.size > 0;
+
+  let nextAutoPage = 1;
+  const assignNextPage = () => {
+    while (usedPageNums.has(nextAutoPage)) nextAutoPage += 1;
+    usedPageNums.add(nextAutoPage);
+    return nextAutoPage;
+  };
+
+  for (const entry of contentEntries) {
+    if (entry.pageNum === null) {
+      if (!hasAnyExplicitPages) {
+        entry.pageNum = assignNextPage();
+      } else if (normKey(entry.subtitle) !== 'documentcategory') {
+        entry.pageNum = assignNextPage();
+      }
+    }
+  }
+
+  // Order content entries: unnumbered Document Category (if explicit pages existed without it on Page 1), then Page 1, Page 2, Page 3...
+  const docCatUnnumbered = contentEntries.filter((e) => e.pageNum === null);
+  const numberedPages = contentEntries
+    .filter((e) => e.pageNum !== null)
+    .sort((a, b) => (a.pageNum || 0) - (b.pageNum || 0));
+
+  const finalSections: QaSection[] = [];
+  const pushSec = (title: string, items: QaItem[]) => {
+    if (items.length === 0) return;
+    const newId = `section_${finalSections.length + 1}`;
+    finalSections.push({
+      id: newId,
+      title,
+      items: items.map((it, idx) => ({
+        ...it,
+        id: `${newId}_item_${idx + 1}`
+      }))
+    });
+  };
+
+  pushSec('Order & Form Details', orderDetailsBucket.items);
+  for (const entry of docCatUnnumbered) {
+    pushSec(entry.subtitle || 'Document Category', entry.items);
+  }
+  for (const entry of numberedPages) {
+    const cleanSub = entry.subtitle && !/^page\s*\d+$/i.test(entry.subtitle) ? entry.subtitle : '';
+    const title = cleanSub ? `Page ${entry.pageNum} — ${cleanSub}` : `Page ${entry.pageNum}`;
+    pushSec(title, entry.items);
+  }
+  const ovEntry = bucketMap.get('__submission_overview__');
+  if (ovEntry) {
+    pushSec('Submission Overview', ovEntry.items);
+  }
+
+  return {
+    ...baseDoc,
+    extractorVersion: CURRENT_QA_EXTRACTOR_VERSION,
+    sections: finalSections
+  };
+}
+
 /**
  * Extracts clean, deduplicated Form Questions & Answers matching Direct Data,
- * formatted cleanly into Question -> Answer sections for View and Edit.
+ * systematically organized into Page 1, Page 2, Page 3... for View and Edit.
  */
-export function extractOrderQaDocument(order: Order): QaDocument {
+export function extractOrderQaDocument(
+  order: Order,
+  mode: 'view' | 'edit' = 'edit'
+): QaDocument {
   if (!order) {
     return { title: '', sections: [] };
   }
@@ -1212,11 +2067,11 @@ export function extractOrderQaDocument(order: Order): QaDocument {
       ? stripEncryptedGarbageClient(order.rawPayload as Record<string, any>)
       : {};
 
-  // Honor saved admin edits created with the current v4 extractor
+  // Honor admin-edited saved qaDocument while still applying View-only summary filters when in 'view' mode
   if (raw.qaDocument && Array.isArray(raw.qaDocument.sections)) {
     const savedVersion = Number(raw.qaDocument.extractorVersion || 0);
     if (savedVersion >= CURRENT_QA_EXTRACTOR_VERSION) {
-      return {
+      const savedDoc: QaDocument = {
         title: String(raw.qaDocument.title ?? order.formName ?? ''),
         extractorVersion: savedVersion,
         sections: raw.qaDocument.sections.map((sec: any, sIdx: number) => ({
@@ -1235,10 +2090,33 @@ export function extractOrderQaDocument(order: Order): QaDocument {
             : []
         }))
       };
+      if (mode === 'view') {
+        return {
+          ...savedDoc,
+          sections: savedDoc.sections
+            .map((sec) => {
+              const nk = normKey(sec.title);
+              if (nk === 'orderformdetails' || nk === 'orderandformdetails' || nk === 'orderdetails') {
+                return {
+                  ...sec,
+                  items: sec.items.filter((it) => {
+                    const kn = normKey(it.key || '');
+                    const qn = normKey(it.question || '');
+                    return !QA_ORDER_DETAILS_VIEW_REMOVE_KEYS.has(kn) && !QA_ORDER_DETAILS_VIEW_REMOVE_KEYS.has(qn);
+                  })
+                };
+              }
+              return sec;
+            })
+            .filter((sec) => sec.items.length > 0)
+        };
+      }
+      return savedDoc;
     }
   }
 
-  return buildQaDocumentFromDirectData(order);
+  const rawBuilt = buildQaDocumentFromDirectData(order);
+  return normalizeQaDocumentSystematic(rawBuilt, order, mode);
 }
 
 /**
@@ -1338,8 +2216,11 @@ export function buildDirectDataLines(source: any): DirectDataLine[] {
     }
 
     if (Array.isArray(parsedNode)) {
+      const hasOuterLabel = Boolean(labelHint);
+      const arrayHeadingDepth = hasOuterLabel && depth > 0 ? depth - 1 : depth;
+      const itemDepth = hasOuterLabel && depth > 0 ? depth : depth + (hasOuterLabel ? 1 : 0);
       if (labelHint) {
-        lines.push({ type: 'heading', text: labelHint, depth });
+        lines.push({ type: 'heading', text: labelHint, depth: arrayHeadingDepth });
       }
       if (parsedNode.length === 0) return;
 
@@ -1351,17 +2232,21 @@ export function buildDirectDataLines(source: any): DirectDataLine[] {
             const effQ = question || `Item ${idx + 1}`;
             const parsedAns = tryParseJson(answerVal);
             if (parsedAns === null || typeof parsedAns !== 'object') {
-              emitPairOrParagraph(effQ, parsedAns, depth + (labelHint ? 1 : 0));
+              emitPairOrParagraph(effQ, parsedAns, itemDepth);
             } else {
-              walk(parsedAns, depth + (labelHint ? 1 : 0), effQ);
+              walk(parsedAns, itemDepth + 1, effQ);
             }
             for (const ek of extraMeaningfulKeys) {
-              walk(item[ek], depth + (labelHint ? 1 : 0), `${effQ} (${ek})`);
+              walk(item[ek], itemDepth + 1, `${effQ} (${ek})`);
             }
             return;
           }
 
-          const itemHeading =
+          const rawPageNum =
+            item.pageNumber ?? item.pageNo ?? item.page ?? item.stepNumber ?? item.stepNo ?? item.partNumber;
+          const rawItemTitle =
+            item.pageTitle ??
+            item.pageName ??
             item.sectionTitle ??
             item.title ??
             item.heading ??
@@ -1369,22 +2254,35 @@ export function buildDirectDataLines(source: any): DirectDataLine[] {
             item.stepName ??
             item.name ??
             '';
+          const numMatch =
+            rawPageNum !== undefined && rawPageNum !== null ? String(rawPageNum).match(/\d+/) : null;
+          let itemHeading = String(rawItemTitle || '').trim();
+          if (numMatch) {
+            const pNum = numMatch[0];
+            if (!/^page\s*\d+\b/i.test(itemHeading)) {
+              const cleanedSub = itemHeading.replace(/^(?:step|part|block)\s*\d+\s*[—:\-]?\s*/i, '').trim();
+              itemHeading = cleanedSub ? `Page ${pNum} — ${cleanedSub}` : `Page ${pNum}`;
+            }
+          }
           if (itemHeading) {
             lines.push({
               type: 'heading',
               text: String(itemHeading),
-              depth: depth + (labelHint ? 1 : 0)
+              depth: itemDepth
             });
+            walk(item, itemDepth + 1, undefined);
           } else if (!hasNestedContentContainer(item)) {
             lines.push({
               type: 'heading',
               text: `Item ${idx + 1}`,
-              depth: depth + (labelHint ? 1 : 0)
+              depth: itemDepth
             });
+            walk(item, itemDepth + 1, undefined);
+          } else {
+            walk(item, itemDepth, undefined);
           }
-          walk(item, depth + (labelHint ? 1 : 0), undefined);
         } else {
-          walk(item, depth + (labelHint ? 1 : 0));
+          walk(item, itemDepth);
         }
       });
       return;
@@ -1422,7 +2320,19 @@ export function buildDirectDataLines(source: any): DirectDataLine[] {
 
         const v = tryParseJson(rawV);
         if (v !== null && typeof v === 'object') {
-          walk(v, depth + 1, k);
+          let nextHint = k;
+          if (!Array.isArray(v) && !isFieldDescriptorObject(v) && !isPureFieldValueWrapper(v)) {
+            const vp = (v as Record<string, any>).pageNumber ?? (v as Record<string, any>).pageNo ?? (v as Record<string, any>).page ?? (v as Record<string, any>).stepNumber;
+            const vt = (v as Record<string, any>).pageTitle ?? (v as Record<string, any>).sectionTitle ?? (v as Record<string, any>).title ?? (v as Record<string, any>).heading;
+            const vpNum = vp !== undefined && vp !== null ? String(vp).match(/\d+/) : null;
+            if (vpNum && !/^page\s*\d+\b/i.test(k)) {
+              const subTxt = vt ? String(vt).trim() : k;
+              nextHint = /^page\s*\d+\b/i.test(subTxt) ? subTxt : `Page ${vpNum[0]} — ${subTxt}`;
+            } else if (vt && typeof vt === 'string' && /^page\s*\d+/i.test(vt.trim())) {
+              nextHint = vt.trim();
+            }
+          }
+          walk(v, depth + 1, nextHint);
         } else {
           // Only skip redundant section header tags if this object is an explicit section wrapper (`fields`/`items`/etc.)
           if (isSectionLikeObj && SECTION_HEADER_META_KEYS.has(nk)) continue;
