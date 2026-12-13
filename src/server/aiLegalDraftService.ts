@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Server-Side Gemini Legal Format & Drafting Intelligence Service
- * Uses @google/genai (gemini-4-hydrogen) strictly with process.env.GEMINI_API_KEY
+ * Uses @google/genai (gemini-4-hydrogen, fallback gemini-3.5-flash-lite) strictly with process.env.GEMINI_API_KEY
+ * - Extracts 100% of View Q&A pages (including admin qaDocument edits) + raw submitted payload
  * - Routes strictly by LegalDocumentCategory: 'agreement' | 'affidavit' | 'noc' | 'declaration'
- * - Strips UI metadata, broken covenant flags, raw order IDs, and platform indemnity disclaimers
- * - Deduplicates accepted covenants and weaves real Block 1..5 data into court-ready Indian legal prose
+ * - Strips UI metadata, broken covenant flags, raw order IDs, platform indemnity, and missing-field text
+ * - Generates instrument-specific, spotless, court-ready Indian legal prose with ZERO placeholders
  */
 
 import { GoogleGenAI, Type } from '@google/genai';
@@ -16,11 +17,14 @@ import {
   deduplicateAndCleanClauses,
   isBannedNoiseKey,
   isBannedNoiseText,
+  isMissingPlaceholderValue,
   isPlatformIndemnityText,
   LegalDocumentCategory
 } from '../utils/legalDocumentHelpers';
+import { extractOrderQaDocument } from '../utils/qaPayloadUtils';
 
-const DEFAULT_GEMINI_TIMEOUT_MS = 16000;
+const DEFAULT_GEMINI_TIMEOUT_MS = 28000;
+export const CURRENT_AI_DRAFT_VERSION = 2;
 
 let cachedAiClient: GoogleGenAI | null = null;
 let cachedKey = '';
@@ -47,20 +51,13 @@ function normKey(k: string): string {
 }
 
 function isEmptyVal(val: any): boolean {
-  if (val === undefined || val === null) return true;
-  if (typeof val === 'string') {
-    const t = val.trim();
-    return !t || /^(not provided|not filled|n\/a|na|null|undefined|-+|_+)$/i.test(t);
-  }
-  if (Array.isArray(val)) return val.length === 0 || val.every(isEmptyVal);
-  if (typeof val === 'object') return Object.values(val).length === 0 || Object.values(val).every(isEmptyVal);
-  return false;
+  return isMissingPlaceholderValue(val);
 }
 
 function isPlaceholderWitness(val: any): boolean {
   const s = String(val ?? '').trim();
-  if (!s) return true;
-  return /^(_+|-+|witness\s*\d*\s*:?\s*_+|address\s*:?\s*_+|none|no|na|n\/a|not provided|not applicable|nil|null|undefined)$/i.test(s);
+  if (!s || isMissingPlaceholderValue(s)) return true;
+  return /^(witness\s*\d*\s*:?\s*_+|address\s*:?\s*_+|no)$/i.test(s);
 }
 
 const AI_SKIP_KEYS = new Set([
@@ -73,24 +70,25 @@ const AI_SKIP_KEYS = new Set([
   'encryptedpayload', 'signature', 'hmac', 'hmacsignature', 'hmacverified', 'signatureverified',
   'pagenumber', 'sectiontitle', 'totalamountpayablepostdelivery', 'isabove18', 'above18',
   'filled', 'confirmed', 'answer', 'ticked', 'checked', 'selected', 'optionalfields',
-  'requiredfields', 'mandatoryfields', 'fieldschema', 'fieldsmetadata', 'uischema'
+  'requiredfields', 'mandatoryfields', 'fieldschema', 'fieldsmetadata', 'uischema',
+  'qadocument', 'originalreceivedpayload', 'uploadedfiles', 'mediaurls'
 ].map(normKey));
 
 const AI_ROOT_CONSENT_BOX_KEYS = new Set(['checkbox1', 'checkbox2', 'checkbox3', 'checkbox4', 'checkbox5']);
 
 function sanitizePayloadForAi(input: any, depth = 0, insideFormBlock = false): any {
   if (depth > 6) return undefined;
-  if (input === null || input === undefined) return input;
+  if (input === null || input === undefined) return undefined;
   if (typeof input === 'string') {
     if (input.startsWith('data:') && input.includes(';base64,')) return undefined;
-    if (isPlatformIndemnityText(input) || isBannedNoiseText(input)) return undefined;
+    if (isPlatformIndemnityText(input) || isBannedNoiseText(input) || isMissingPlaceholderValue(input)) return undefined;
     const cleaned = cleanLegalProseText(input);
-    if (!cleaned) return undefined;
-    return cleaned.length > 2000 ? `${cleaned.slice(0, 2000)}... [truncated]` : cleaned;
+    if (!cleaned || isMissingPlaceholderValue(cleaned)) return undefined;
+    return cleaned.length > 2500 ? `${cleaned.slice(0, 2500)}... [truncated]` : cleaned;
   }
   if (Array.isArray(input)) {
     const mapped = input
-      .slice(0, 50)
+      .slice(0, 60)
       .map((item) => sanitizePayloadForAi(item, depth + 1, insideFormBlock))
       .filter((v) => !isEmptyVal(v));
     return mapped.length > 0 ? mapped : undefined;
@@ -111,7 +109,10 @@ function sanitizePayloadForAi(input: any, depth = 0, insideFormBlock = false): a
             const topic = cleanLegalProseText(String(item.topic || item.title || item.label || ''));
             const ans = cleanLegalProseText(String(item.answer || item.value || item.response || ''));
             if (!topic || isPlatformIndemnityText(topic) || isPlatformIndemnityText(ans)) return null;
-            return ans && !isBannedNoiseText(ans) ? { topic, detail: ans } : { topic, accepted: true };
+            if (ans && !isBannedNoiseText(ans) && !isMissingPlaceholderValue(ans)) {
+              return { topic, detail: ans };
+            }
+            return { topic, accepted: true };
           })
           .filter(Boolean);
         if (cleanedTerms.length > 0) out.acceptedTerms = cleanedTerms;
@@ -121,6 +122,9 @@ function sanitizePayloadForAi(input: any, depth = 0, insideFormBlock = false): a
       const childInsideForm =
         insideFormBlock ||
         nk === 'blocks' ||
+        nk === 'pages' ||
+        nk === 'formpages' ||
+        nk === 'wizardpages' ||
         /^block\d+/.test(nk) ||
         nk === 'declarations' ||
         nk === 'clauses' ||
@@ -156,22 +160,84 @@ function sanitizePayloadForAi(input: any, depth = 0, insideFormBlock = false): a
   return input;
 }
 
+/**
+ * Builds the exact View Q&A page breakdown (`Page 1`, `Page 2`, ..., admin edits from `qaDocument`)
+ * so Gemini receives 100% of all non-empty details visible to the user in the View screen.
+ */
+function buildCompleteViewPagesForAi(orderData: Record<string, any>): Array<{ page: string; entries: Array<{ question: string; answer: string }> }> {
+  try {
+    const syntheticOrder: any = orderData.rawPayload
+      ? orderData
+      : {
+          id: orderData.id || orderData.orderId || 'ORDER',
+          formType: orderData.formType || orderData.legalData?.documentType || 'custom_document',
+          formName: orderData.formName || orderData.legalData?.documentTitle || orderData.documentTitle || 'Legal Document',
+          category: orderData.category || 'legal',
+          clientName: orderData.clientName || orderData.party1?.fullName || orderData.legalData?.party1?.fullName || '',
+          clientPhone: orderData.clientPhone || orderData.party1?.phone || orderData.legalData?.party1?.phone || '',
+          clientEmail: orderData.clientEmail || orderData.party1?.email || orderData.legalData?.party1?.email || '',
+          state: orderData.state || orderData.legalData?.state || '',
+          stampDutyValue: orderData.stampDutyValue ?? orderData.legalData?.stampDutyAmount ?? 0,
+          stampDutyPaidBy: orderData.stampDutyPaidBy || '',
+          legalData: orderData.legalData,
+          registrationData: orderData.registrationData,
+          rawPayload: orderData,
+        };
+
+    const qaDoc = extractOrderQaDocument(syntheticOrder, 'view');
+    const pages: Array<{ page: string; entries: Array<{ question: string; answer: string }> }> = [];
+
+    for (const sec of qaDoc.sections || []) {
+      const secTitle = String(sec.title || '').trim();
+      const secNorm = normKey(secTitle);
+      if (secNorm === 'submissionoverview') continue;
+
+      const entries: Array<{ question: string; answer: string }> = [];
+      for (const item of sec.items || []) {
+        const q = cleanLegalProseText(String(item.question || ''));
+        const aRaw = String(item.answer ?? '').trim();
+        if (!q || !aRaw) continue;
+        if (isMissingPlaceholderValue(aRaw) || isBannedNoiseKey(q) || isPlatformIndemnityText(q) || isPlatformIndemnityText(aRaw)) {
+          continue;
+        }
+        const aClean = cleanLegalProseText(aRaw) || aRaw;
+        if (!aClean || isMissingPlaceholderValue(aClean)) continue;
+        entries.push({ question: q, answer: aClean });
+      }
+
+      if (entries.length > 0) {
+        pages.push({ page: secTitle, entries });
+      }
+    }
+    return pages;
+  } catch {
+    return [];
+  }
+}
+
 function extractAiPresenceAndContext(orderData: Record<string, any>) {
   const confirmedDeclarations: string[] = [];
   const seenDecl = new Set<string>();
   const addDecl = (text: string) => {
     const t = cleanLegalProseText(text);
     if (!t || t.length < 6) return;
-    if (isPlatformIndemnityText(t) || isBannedNoiseText(t)) return;
+    if (isPlatformIndemnityText(t) || isBannedNoiseText(t) || isMissingPlaceholderValue(t)) return;
     const nk = normKey(t);
     if (seenDecl.has(nk)) return;
     seenDecl.add(nk);
     confirmedDeclarations.push(t);
   };
 
+  const raw = orderData.rawPayload && typeof orderData.rawPayload === 'object' ? orderData.rawPayload : orderData;
+  const orig = raw.originalReceivedPayload && typeof raw.originalReceivedPayload === 'object' ? raw.originalReceivedPayload : {};
+
   const blocksObj =
     orderData.Blocks ||
     orderData.blocks ||
+    raw.Blocks ||
+    raw.blocks ||
+    orig.Blocks ||
+    orig.blocks ||
     orderData.documentSections?.['Main Document']?.Blocks ||
     orderData.documentSections?.['Main Document']?.blocks ||
     {};
@@ -180,6 +246,7 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
   const witnessSources = [
     orderData.legalData?.witnesses,
     orderData.witnesses,
+    raw.witnesses,
     blocksObj?.block5_witness_verification_and_meta?.witnesses,
     blocksObj?.block5_witness_verification_and_meta?.witnessDetails,
   ].filter(Boolean);
@@ -213,8 +280,8 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
   const b5 = blocksObj?.block5_witness_verification_and_meta || {};
   if (witnesses.length === 0) {
     for (const idx of [1, 2, 3]) {
-      const wn = b5[`witness${idx}Name`] || orderData[`witness${idx}Name`];
-      const wa = b5[`witness${idx}Address`] || orderData[`witness${idx}Address`];
+      const wn = b5[`witness${idx}Name`] || raw[`witness${idx}Name`] || orderData[`witness${idx}Name`];
+      const wa = b5[`witness${idx}Address`] || raw[`witness${idx}Address`] || orderData[`witness${idx}Address`];
       if (!isPlaceholderWitness(wn) || !isPlaceholderWitness(wa)) {
         witnesses.push({
           name: isPlaceholderWitness(wn) ? `Witness ${idx}` : String(wn).trim(),
@@ -227,20 +294,21 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
   const p2Candidate =
     orderData.legalData?.party2 ||
     orderData.party2 ||
+    raw.party2 ||
     blocksObj?.block3_second_party_details ||
     null;
-  const p2Name = p2Candidate?.fullName || p2Candidate?.name || orderData.secondParty || orderData.tenantName || '';
+  const p2Name = p2Candidate?.fullName || p2Candidate?.name || raw.secondParty || raw.tenantName || orderData.secondParty || orderData.tenantName || '';
   const hasSubmittedSecondParty = Boolean(
-    (typeof p2Name === 'string' && p2Name.trim() && !/^(second party|none|na|n\/a|not provided)$/i.test(p2Name.trim())) ||
+    (typeof p2Name === 'string' && p2Name.trim() && !isMissingPlaceholderValue(p2Name) && !/^(second party)$/i.test(p2Name.trim())) ||
     (p2Candidate && typeof p2Candidate === 'object' && Object.values(p2Candidate).some((v) => !isEmptyVal(v)))
   );
 
-  const propCandidate = orderData.legalData?.propertyDetails || orderData.propertyDetails || null;
+  const propCandidate = orderData.legalData?.propertyDetails || orderData.propertyDetails || raw.propertyDetails || null;
   const hasSubmittedPropertyTerms = Boolean(
     (propCandidate && typeof propCandidate === 'object' && Object.values(propCandidate).some((v) => !isEmptyVal(v))) ||
-    !isEmptyVal(orderData.monthlyRent) ||
-    !isEmptyVal(orderData.securityDeposit) ||
-    !isEmptyVal(orderData.leaseCommencementDate)
+    !isEmptyVal(orderData.monthlyRent || raw.monthlyRent) ||
+    !isEmptyVal(orderData.securityDeposit || raw.securityDeposit) ||
+    !isEmptyVal(orderData.leaseCommencementDate || raw.leaseCommencementDate)
   );
 
   const scanConfirmedBoxes = (node: any, depth = 0) => {
@@ -256,7 +324,11 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
             if (typeof labelText === 'string' && labelText.trim()) addDecl(labelText);
           } else if (item.topic && !isPlatformIndemnityText(String(item.topic))) {
             const ans = String(item.answer || item.value || '').trim();
-            addDecl(ans && !isBannedNoiseText(ans) ? `${item.topic}: ${ans}` : String(item.topic));
+            if (ans && !isBannedNoiseText(ans) && !isMissingPlaceholderValue(ans)) {
+              addDecl(`${item.topic}: ${ans}`);
+            } else if (!isMissingPlaceholderValue(item.topic)) {
+              addDecl(String(item.topic));
+            }
           }
         }
       });
@@ -270,7 +342,7 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
       } else if (v === true && !['aiformatted', 'hmacverified', 'signatureverified', 'verified', 'isdecrypted', 'signedbypoa'].includes(nk)) {
         const readable = k.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ');
         if (readable.length >= 6) addDecl(readable);
-      } else if (v && typeof v === 'object' && !['stampdata', 'esignstatus', 'uploadedfiles'].includes(nk)) {
+      } else if (v && typeof v === 'object' && !['stampdata', 'esignstatus', 'uploadedfiles', 'qadocument'].includes(nk)) {
         scanConfirmedBoxes(v, depth + 1);
       }
     }
@@ -294,47 +366,60 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
 function buildCategoryBlueprintInstruction(category: LegalDocumentCategory): string {
   switch (category) {
     case 'affidavit':
-      return `MANDATORY TEMPLATE CATEGORY: AFFIDAVIT (Strictly Unilateral Sworn Statement — NEVER use a bilateral Agreement template)
-- documentTitle: Formal uppercase Affidavit title (e.g. "AFFIDAVIT FOR CHANGE OF NAME", "AFFIDAVIT").
-- preambleText: Authentic first-person Deponent introduction: "I, [Full Name], S/o | D/o | W/o [Father/Husband Name], aged [Age], residing at [Full Address], do hereby solemnly affirm and declare on oath as under:" (include PAN/phone/email cleanly only if provided).
-- recital: Concise 1-sentence purpose background if helpful, or empty string "".
+      return `MANDATORY INSTRUMENT CATEGORY: SWORN AFFIDAVIT (Strictly Unilateral — NEVER use Agreement / Bilateral formatting)
+- Select the exact Indian Affidavit style matching the submitted topic (e.g., Name Change Affidavit, Address Proof Affidavit, Educational Gap Affidavit, Lost Document Affidavit, Income/Residence Affidavit, Anti-Ragging Affidavit, Joint Ownership Affidavit, General Sworn Affidavit).
+- documentTitle: Formal uppercase Affidavit title reflecting the exact purpose (e.g., "AFFIDAVIT FOR CHANGE OF NAME", "AFFIDAVIT FOR EDUCATIONAL GAP").
+- statutoryArticle: Relevant Indian statute/reference if known (e.g., "Indian Oaths Act, 1969 • Art. 4 Indian Stamp Act").
+- preambleText: Authentic first-person Deponent opening seamlessly weaving ONLY non-empty submitted identifiers (never include missing fields!): "I, [Full Name], [S/o|D/o|W/o Father/Husband Name], [aged ...], [residing at ...], do hereby solemnly affirm and declare on oath at [Place], [State] on this [Date] as under:"
+- recital: Empty string "" (or brief 1-line background only if essential).
 - operativeHeading: "SOLEMN STATEMENTS ON OATH:"
-- clauses: Numbered first-person paragraphs ("1.", "2.", "3."...) starting with "That I ..." or direct sworn facts covering every submitted detail (old name, new name, DOB, correction, gap period, proof document, newspaper choice, reason, etc.).
+- clauses: Crisp numbered first-person paragraphs starting cleanly with "That I ..." / "That ..." incorporating 100% of every non-empty submitted detail across all View pages (names, dates, periods, certificate/document numbers, reasons, newspaper selection, institutions, addresses).
+- particularsTable: Clean rows ONLY if substantive facts (e.g. Former Name, Adopted Name, Gap Period, Document Details) benefit from a tabular summary; otherwise [].
 - verificationClause: MANDATORY — "VERIFICATION: Verified at [City/Place] on this [Date] that the contents of paragraphs 1 to [N] of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom."
-- closingStatement: "DEPONENT" execution confirmation at Place & Date.
+- closingStatement: "Solemnly affirmed and signed by the Deponent at [Place] on [Date]."
 - includeSecondParty MUST be false.`;
 
     case 'noc':
-      return `MANDATORY TEMPLATE CATEGORY: NO OBJECTION CERTIFICATE (NOC)
-- documentTitle: "NO OBJECTION CERTIFICATE" (or specific title like "LANDLORD NO OBJECTION CERTIFICATE FOR BUSINESS / GST").
-- preambleText: "TO WHOMSOEVER IT MAY CONCERN — I, [Owner / Issuer Name], [S/o|D/o|W/o ...], owner/lawful holder of the premises situated at [Address], do hereby state, certify, and confirm that I have no objection whatsoever to [Applicant / Business Name] using the said premises for [Purpose]..."
-- recital: Empty string "" or brief premises ownership context.
+      return `MANDATORY INSTRUMENT CATEGORY: NO OBJECTION CERTIFICATE (NOC)
+- Select the exact Indian NOC format (e.g., Landlord NOC for GST / Trade License / Commercial Business Registration, Owner NOC for Vehicle / Property / Passport / Utility Meter).
+- documentTitle: Specific uppercase NOC title (e.g., "LANDLORD NO OBJECTION CERTIFICATE FOR BUSINESS & GST REGISTRATION").
+- statutoryArticle: Concise statutory reference (e.g., "Under Applicable GST / Municipal & Transfer of Property Norms").
+- preambleText: Formal opening weaving ONLY submitted issuer/premises/applicant fields: "TO WHOMSOEVER IT MAY CONCERN — I, [Owner / Issuer Name], owner / lawful holder of the premises situated at [Address], do hereby state, certify, and declare that I have no objection to [Applicant / Business Name] utilizing the said premises for [Purpose]..."
+- recital: "" (or concise 1-sentence ownership context).
 - operativeHeading: "TERMS & CONDITIONS OF NO OBJECTION:"
-- clauses: 4 to 7 crisp numbered clauses covering permitted usage scope, utility/statutory tax compliance, no sub-letting/transfer of title, validity & revocation notice, and governing jurisdiction.
-- verificationClause: "" (empty string).
+- clauses: 5 to 8 spotless numbered legal clauses covering ownership/authority confirmation, exact scope of permitted usage, statutory/tax/municipal compliance by applicant, utility/maintenance responsibility, prohibition on unauthorized sub-letting/title transfer, revocation notice/validity, and jurisdiction.
+- verificationClause: "".
 - closingStatement: "Issued and signed voluntarily by the Owner / Issuer at [Place] on [Date]."
-- includeSecondParty MUST be false (signature is by Issuer / Landlord, plus Witnesses only if provided).`;
+- includeSecondParty MUST be false.`;
 
     case 'declaration':
-      return `MANDATORY TEMPLATE CATEGORY: DECLARATION / CONSENT / RELEASE FORM
-- documentTitle: Formal uppercase Declaration / Release title (e.g. "PROPRIETORSHIP DECLARATION DEED", "OLD VEHICLE SALES & PURCHASE DECLARATION", "VIDEO / AUDIO CONSENT RELEASE FORM").
-- preambleText: Formal Declarant opening identifying the Declarant (and Counterparty only if submitted for a bilateral release).
-- recital: Concise purpose statement.
+      return `MANDATORY INSTRUMENT CATEGORY: STATUTORY DECLARATION / CONSENT / RELEASE DEED
+- Tailor strictly to the exact instrument (e.g., Sole Proprietorship Declaration, Old Vehicle Sale & Purchase Declaration, Self-Declaration, Video / Audio / Media Consent & Release Form, Indemnity Undertaking).
+- documentTitle: Formal uppercase Declaration / Consent title.
+- preambleText: Authoritative formal Declarant opening weaving ONLY submitted non-empty identifiers (plus Counterparty/Recipient ONLY if submitted).
+- recital: Concise "WHEREAS" or background statement matching the transaction.
 - operativeHeading: "NOW THIS DECLARATION RECORDS AND CONFIRMS AS FOLLOWS:"
-- clauses: 5 to 8 clean, numbered operative paragraphs covering all submitted particulars, declarations, representations, liabilities, and jurisdiction.
-- verificationClause: Include Verification statement ONLY if it is a verified declaration; otherwise "".
-- closingStatement: Clean execution sentence.`;
+- clauses: 5 to 9 polished, numbered legal paragraphs capturing 100% of every non-empty submitted field, undertaking, representation, liability, and governing law.
+- verificationClause: Include clean Verification statement if it is a factual declaration; otherwise "".
+- closingStatement: Authoritative execution clause without referencing unsubmitted witnesses.`;
 
     case 'agreement':
     default:
-      return `MANDATORY TEMPLATE CATEGORY: BILATERAL / UNILATERAL LEGAL AGREEMENT
-- documentTitle: Formal uppercase Agreement title matching the exact transaction (e.g. "USED ELECTRONICS / GADGET SALES & PURCHASE AGREEMENT", "11-MONTH RESIDENTIAL RENT AGREEMENT", "NON-DISCLOSURE AGREEMENT (NDA)").
-- preambleText: Formal execution header naming Place, Date, Stamp Duty, Paid By, and identifying BETWEEN First Party (role-appropriate e.g. Seller / Landlord / Disclosing Party) AND Second Party (e.g. Buyer / Tenant / Receiving Party) with complete submitted details.
-- recital: Clear "WHEREAS" paragraphs explaining the transaction/background cleanly.
+      return `MANDATORY INSTRUMENT CATEGORY: FORMAL INDIAN LEGAL AGREEMENT / DEED
+- Match the exact Indian legal instrument format from the form title and submitted View pages:
+  • Residential Rent / Commercial Lease / Leave & License Agreement (Landlord/Lessor & Tenant/Lessee, Premises Schedule, Rent, Security Deposit, Tenure, Lock-in, Notice Period, Utilities, Maintenance, Permitted Use, Subletting, Inspection, Termination & Handover)
+  • Used Electronics / Gadget / Vehicle Sale & Purchase Agreement (Seller & Buyer, Asset Brand/Model/IMEI/Serial/Registration/Chassis, Consideration Price & Payment Mode, Physical Inspection, Non-Stolen Clear Title Warranty, Data Erasure / RC Transfer, Risk & Liability)
+  • Non-Disclosure Agreement (NDA) (Disclosing & Receiving Party, Confidential Information Scope, Purpose, Exclusions, Term & Survival, Injunctive Relief)
+  • Freelancer / Service / Vendor / Consultancy / Sponsorship Agreement (Client & Service Provider, Scope of Services/Deliverables, Fees/Milestones/TDS, IP Ownership, Confidentiality, Indemnity, Termination)
+  • Partnership Deed / MOU / Co-Founder Agreement (Capital Contribution, Profit/Loss Ratio, Management, Bank Authority, Dispute Resolution)
+- documentTitle: Formal uppercase Agreement title matching the exact transaction.
+- statutoryArticle: Appropriate Indian Act/Stamp reference (e.g., "Indian Contract Act, 1872 • Art. 5 Indian Stamp Act").
+- preambleText: Formal execution header naming Place, Date, Stamp Duty (only if > 0), and Stamp Paid By (only if submitted), introducing the Parties cleanly. Note: the UI also displays dedicated Party 1 and Party 2 blocks if applicable, OR keep preambleText clean without repeating verbatim JSON dumps.
+- recital: Cohesive "WHEREAS" recitals setting out transaction background using real submitted details.
 - operativeHeading: "NOW THEREFORE THIS AGREEMENT WITNESSETH AND IT IS HEREBY MUTUALLY AGREED AS UNDER:"
-- clauses: 6 to 9 substantive numbered legal clauses tailored to the exact agreement (e.g. "Subject Matter & Particulars", "Consideration & Payment Terms", "Condition, Inspection & Warranties", "Handover, Risk & Liability", "Termination / Default", "Governing Law & Jurisdiction") — NEVER repeat the same covenant twice.
-- particularsTable: Clean array of { label, value } pairs ONLY for tangible asset/gadget/vehicle/property/financial particulars (if present in payload). NEVER include raw metadata keys.
-- verificationClause: "" (empty string).
+- clauses: 6 to 11 crisp, exhaustive, non-repetitive numbered legal clauses incorporating EVERY substantive detail submitted across all View pages (financial terms, dates, property/asset/service terms, accepted covenants, default/remedies, force majeure where appropriate, governing law & city jurisdiction).
+- particularsTable: Clean { label, value } rows summarizing ALL substantive asset, property, vehicle, financial, or transaction particulars submitted in View — omit any field already missing/blank!
+- verificationClause: "".
 - closingStatement: "IN WITNESS WHEREOF, the parties hereto have set their respective hands hereunto at [Place] on [Date]..." (mention witnesses ONLY if submitted).`;
   }
 }
@@ -379,7 +464,10 @@ export async function structureLegalDraftWithGemini(
     return { aiFormatted: false, orderData };
   }
 
-  const alreadyAiFormatted = Boolean(orderData.legalData?.aiFormatted) && !options.forceRegenerate;
+  const alreadyAiFormatted =
+    Boolean(orderData.legalData?.aiFormatted) &&
+    Number(orderData.legalData?.aiDraftVersion || 0) >= CURRENT_AI_DRAFT_VERSION &&
+    !options.forceRegenerate;
   if (alreadyAiFormatted && Array.isArray(orderData.legalData?.clauses) && orderData.legalData.clauses.length >= 4) {
     return {
       aiFormatted: true,
@@ -389,44 +477,50 @@ export async function structureLegalDraftWithGemini(
   }
 
   const presence = extractAiPresenceAndContext(orderData);
+  const viewPages = buildCompleteViewPagesForAi(orderData);
   const sanitizedInput = sanitizePayloadForAi(orderData) || {};
   const categoryBlueprint = buildCategoryBlueprintInstruction(presence.docCategory);
 
-  const systemInstruction = `You are a Senior Advocate & Legal Draftsman in India preparing a crisp, court/notary-ready Indian legal instrument.
+  const systemInstruction = `You are a Senior Advocate & Conveyancing Counsel in India drafting an authentic, spotless, court/notary-ready Indian legal instrument.
 
 ${categoryBlueprint}
 
-STRICT NEGATIVE RULES (NEVER VIOLATE):
-1. ZERO RAW METADATA OR BROKEN COVENANTS:
-   - NEVER output "(Mandatory)", "(Optional)", "Ticked (Checked)", "Not Ticked (Unchecked)", "Terms Responses", "Covenant 37", "Is Above18", "Filled", "Confirmed", "Answer", "Page Number", "Section Title", "Total Amount Payable Post-Delivery", or "Order: cot_har_...".
-   - NEVER include internal platform clickwrap immunity text ("Cotrix Tax & Compliance Group Immunity", "Important Legal Notice & User Indemnity", IP address, User-Agent, Record Hash) inside the legal document.
-   - NEVER invent placeholders ("____", "N/A", "Not Provided", fictional names/addresses). Only use verified fields present in the payload.
-
-2. DEDUPLICATION & POLISHED LEGAL PROSE:
-   - Merge overlapping confirmations (e.g., Buyer Inspection, Non-Stolen Ownership Warranty, Data Privacy/Reset, Age 18+ Competency, Governing Law) into cohesive, non-repetitive numbered legal clauses. Each point appears ONCE in proper formal legal English.
-   - Transform \`confirmedDeclarations\` meanings into formal legal sentences — NEVER write "Checkbox X selected".
-
-3. STRICT OMISSION RULES:
-   - WITNESSES: \`hasSubmittedWitnesses\` is ${presence.hasSubmittedWitnesses ? 'TRUE (include submitted witnesses cleanly)' : 'FALSE — set includeWitnesses = false and DO NOT mention witnesses anywhere'}.
+MANDATORY DATA COMPLETENESS & LANGUAGE PERFECTION RULES:
+1. INCORPORATE 100% OF VIEW FORM DETAILS:
+   - You are given \`completeViewFormPages\` (every page shown in the user's View screen, including any admin edits), \`confirmedDeclarations\`, and \`submittedOrderPayload\`.
+   - Every single filled user detail (names, relations, ages, PAN, Aadhaar, contacts, addresses, dates, amounts in ₹, durations, asset/vehicle/property/service/affidavit/NOC specifics, conditions, jurisdiction) MUST be accurately woven into the document without omitting or altering facts.
+2. STRICT ZERO-MISSING-FIELD / ZERO-PLACEHOLDER RULE (HIGHEST PRIORITY):
+   - NEVER output "Not Provided", "Not Applicable", "Not Mentioned", "Not Specified", "Not Available", "N/A", "TBD", "Unknown", "None", "Nil", "____", "[Insert ...]", or empty labels like "PAN:" or "Father Name:".
+   - If a field is missing or omitted from \`completeViewFormPages\` / \`submittedOrderPayload\` (for example: no Father's Name, no PAN, no Aadhaar, no Email, no Security Deposit, no Witnesses, no Second Party), SEAMLESSLY OMIT that phrase from the sentence so the prose reads naturally and grammatically intact.
+3. SPOTLESS SPELLING, GRAMMAR & AUTHENTIC INDIAN LEGAL FORMAT:
+   - Write crisp, formal, authoritative Indian legal English with flawless spelling, punctuation, capitalization, and syntax.
+   - NEVER dump raw code keys (no \`camelCase\`, no \`snake_case\`, no \`topic: ... answer: ...\`), UI markers ("(Mandatory)", "(Optional)", "Ticked (Checked)", "Terms Responses", "Covenant 37", "Is Above18", "Filled", "Confirmed", "Page Number", "Section Title", "Total Amount Payable Post-Delivery"), or internal IDs ("cot_har_...").
+   - NEVER include platform clickwrap indemnity text ("Cotrix Tax & Compliance Group Immunity", "Important Legal Notice & User Indemnity", IP address, User-Agent, Record Hash).
+4. DEDUPLICATION:
+   - Merge overlapping confirmations cleanly so each covenant/fact appears ONCE in cohesive, authoritative prose.
+5. STRICT STRUCTURAL FLAGS:
+   - WITNESSES: \`hasSubmittedWitnesses\` is ${presence.hasSubmittedWitnesses ? 'TRUE (include submitted witnesses cleanly)' : 'FALSE — set includeWitnesses = false and NEVER mention witnesses anywhere'}.
    - SECOND PARTY: \`hasSubmittedSecondParty\` is ${presence.hasSubmittedSecondParty ? 'TRUE' : 'FALSE — set includeSecondParty = false and NEVER mention Second Party'}.
    - PROPERTY TERMS: \`hasSubmittedPropertyTerms\` is ${presence.hasSubmittedPropertyTerms ? 'TRUE' : 'FALSE — set includePropertySchedule = false and DO NOT invent lease/rent boilerplate'}.`;
 
   const promptPayload = {
     detectedDocumentCategory: presence.docCategory,
+    formTitleHint: cleanLegalProseText(String(orderData.legalData?.documentTitle || orderData.formName || orderData.documentTitle || '')),
     submittedFlags: {
       hasSubmittedSecondParty: presence.hasSubmittedSecondParty,
       hasSubmittedPropertyTerms: presence.hasSubmittedPropertyTerms,
       hasSubmittedWitnesses: presence.hasSubmittedWitnesses,
     },
+    ...(viewPages.length > 0 ? { completeViewFormPages: viewPages } : {}),
     ...(presence.hasSubmittedWitnesses ? { submittedWitnesses: presence.submittedWitnesses } : {}),
     ...(presence.confirmedDeclarations.length > 0 ? { confirmedDeclarations: presence.confirmedDeclarations } : {}),
     submittedOrderPayload: sanitizedInput,
   };
 
-  const prompt = `Draft the complete, court-ready Indian ${presence.docCategory.toUpperCase()} document in structured JSON strictly following the template category rules and using the clean submitted data below:\n\n${JSON.stringify(promptPayload, null, 2)}`;
+  const prompt = `Draft the complete, court-ready Indian ${presence.docCategory.toUpperCase()} legal instrument in structured JSON. Combine all verified details from \`completeViewFormPages\`, \`confirmedDeclarations\`, and \`submittedOrderPayload\`, strictly omitting any unsubmitted/missing fields with zero placeholders and flawless English grammar:\n\n${JSON.stringify(promptPayload, null, 2)}`;
 
   const timeoutMs = Math.max(2500, Number(options.timeoutMs) || DEFAULT_GEMINI_TIMEOUT_MS);
-  const modelsToTry = options.singleAttempt ? ['gemini-4-hydrogen'] : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+  const modelsToTry = options.singleAttempt ? ['gemini-4-hydrogen'] : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
   const overallDeadline = Date.now() + timeoutMs;
   let response: any = null;
   let usedModel = '';
@@ -462,7 +556,7 @@ STRICT NEGATIVE RULES (NEVER VIOLATE):
               operativeHeading: { type: Type.STRING },
               particularsTable: {
                 type: Type.ARRAY,
-                description: 'Clean label-value rows ONLY for substantive subject/asset/property/affidavit particulars (never metadata).',
+                description: 'Clean label-value rows for ALL substantive asset/property/vehicle/financial/affidavit/service particulars submitted (never metadata or missing/N/A rows).',
                 items: {
                   type: Type.OBJECT,
                   properties: {
@@ -535,13 +629,20 @@ STRICT NEGATIVE RULES (NEVER VIOLATE):
 
     const cleanedParticulars = Array.isArray(parsed.particularsTable)
       ? parsed.particularsTable
-          .filter((r: any) => r && r.label && r.value)
+          .filter((r: any) => r && r.label && r.value && !isMissingPlaceholderValue(r.value))
           .map((r: any) => ({
             label: cleanLegalProseText(String(r.label)),
             value: cleanLegalProseText(String(r.value)),
           }))
           .filter((r: { label: string; value: string }) =>
-            Boolean(r.label && r.value && !isBannedNoiseKey(r.label) && !isBannedNoiseText(r.value) && !isPlatformIndemnityText(r.value))
+            Boolean(
+              r.label &&
+              r.value &&
+              !isMissingPlaceholderValue(r.value) &&
+              !isBannedNoiseKey(r.label) &&
+              !isBannedNoiseText(r.value) &&
+              !isPlatformIndemnityText(r.value)
+            )
           )
       : [];
 
@@ -574,11 +675,11 @@ STRICT NEGATIVE RULES (NEVER VIOLATE):
       statutoryArticle: cleanLegalProseText(String(parsed.statutoryArticle || existingLegal.statutoryArticle || '')),
       documentCategory: presence.docCategory,
       instrumentStyle: presence.docCategory,
-      preambleText: cleanPreamble || existingLegal.preambleText,
+      preambleText: cleanPreamble || cleanLegalProseText(String(existingLegal.preambleText || '')),
       recital: cleanRecital,
-      operativeHeading: cleanOpHeading || existingLegal.operativeHeading,
+      operativeHeading: cleanOpHeading || cleanLegalProseText(String(existingLegal.operativeHeading || '')),
       verificationClause: cleanVerification,
-      closingStatement: closingText || existingLegal.closingStatement || '',
+      closingStatement: closingText || cleanLegalProseText(String(existingLegal.closingStatement || '')),
       particularsTable: cleanedParticulars,
       keyParticulars: [],
       omittedSections: Array.isArray(parsed.omittedSections) ? parsed.omittedSections : existingLegal.omittedSections,
@@ -589,6 +690,7 @@ STRICT NEGATIVE RULES (NEVER VIOLATE):
       ...(finalIncludeWitnesses ? { witnesses: presence.submittedWitnesses } : { witnesses: [] }),
       clauses: aiClauses.length > 0 ? aiClauses : deduplicateAndCleanClauses(existingLegal.clauses || []),
       aiFormatted: true,
+      aiDraftVersion: CURRENT_AI_DRAFT_VERSION,
       aiModel: usedModel,
       aiFormattedAt: new Date().toISOString(),
     };

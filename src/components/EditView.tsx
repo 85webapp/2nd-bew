@@ -125,6 +125,12 @@ export const EditView: React.FC<EditViewProps> = ({
   const handleSaveFullOrder = () => {
     if (!activeEditingOrder || !qaDraft) return;
     const updatedOrder = applyQaEditsToOrder(activeEditingOrder, qaDraft);
+    if (updatedOrder.legalData) {
+      updatedOrder.legalData = {
+        ...updatedOrder.legalData,
+        aiDraftVersion: 0,
+      };
+    }
     onSaveOrder(updatedOrder);
     setActiveEditingOrder(updatedOrder);
     setQaDraft(extractOrderQaDocument(updatedOrder));

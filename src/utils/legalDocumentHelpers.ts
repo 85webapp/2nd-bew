@@ -86,10 +86,31 @@ export function isBannedNoiseKey(key: string): boolean {
   return /^covenant\d*$/i.test(nk) || /^checkbox\d+$/i.test(nk);
 }
 
+export function isMissingPlaceholderValue(val: any): boolean {
+  if (val === undefined || val === null) return true;
+  if (typeof val === 'boolean') return false;
+  if (typeof val === 'number') return !Number.isFinite(val);
+  if (Array.isArray(val)) return val.length === 0 || val.every((item) => isMissingPlaceholderValue(item));
+  if (typeof val === 'object') {
+    const vals = Object.values(val);
+    return vals.length === 0 || vals.every((v) => isMissingPlaceholderValue(v));
+  }
+  const s = String(val).trim();
+  if (!s) return true;
+  if (/^[-–—_.•*]+$/.test(s)) return true;
+  if (/^\[(?:insert|enter|specify|provide|your|to\s*be\s*(?:filled|decided|provided)|date|name|address|signature|blank|none|n\/a|\.\.\.)[^\]]*\]$/i.test(s)) {
+    return true;
+  }
+  return /^(not\s*(?:provided|filled|available|mentioned|specified|applicable|entered|submitted|known|disclosed|given)|n\/?a|nil|none|null|undefined|tbd|to\s*be\s*(?:decided|filled|confirmed|provided)|unknown|empty|blank)$/i.test(
+    s
+  );
+}
+
 export function isBannedNoiseText(text: string): boolean {
   const s = String(text || '').trim();
   if (!s) return true;
   if (isPlatformIndemnityText(s)) return true;
+  if (isMissingPlaceholderValue(s)) return true;
 
   // Bare status/metadata tokens that have no legal substance
   if (
@@ -107,6 +128,53 @@ export function isBannedNoiseText(text: string): boolean {
     return true;
   }
   return false;
+}
+
+const MISSING_TOKEN_RE = '(?:Not\\s*(?:Provided|Filled|Available|Mentioned|Specified|Applicable|Submitted|Entered|Known|Disclosed)|N\\/A|To\\s*Be\\s*(?:Decided|Filled|Confirmed)|TBD|____+)';
+
+/**
+ * Removes inline fragments where missing/placeholder strings slipped into prose
+ * (e.g., ", PAN: Not Provided", "(Mob: N/A)", "residing at Not Provided", "[Insert Date]").
+ */
+export function stripInlineMissingFragments(text: string): string {
+  let s = String(text || '');
+  if (!s) return '';
+
+  // Remove bracketed placeholders like [Insert Father Name], [To be filled], [___]
+  s = s.replace(/\[(?:insert|enter|specify|provide|your|to\s*be\s*(?:filled|decided|provided)|blank|_+|\.\.\.)[^\]]*\]/gi, '');
+
+  // Remove parenthetical pairs whose value is a missing/placeholder token
+  s = s.replace(
+    new RegExp(`\\(\\s*(?:Mob(?:ile)?|Phone|Tel|Telephone|Email|E-mail|PAN|Aadhaar(?:\\s*No\\.?)?|PIN|GSTIN|Age|DOB|Witness(?:\\s*\\d+)?)\\s*[:.\\-]?\\s*${MISSING_TOKEN_RE}\\s*\\)`, 'gi'),
+    ''
+  );
+
+  // Remove inline labeled clauses with missing values
+  s = s.replace(
+    new RegExp(
+      `(?:,\\s*)?\\b(?:bearing|holding|having|with)?\\s*(?:PAN(?:\\s*(?:No\\.?|Number|Card))?|Aadhaar(?:\\s*(?:No\\.?|Number))?|Mob(?:ile)?(?:\\s*No\\.?)?|Phone(?:\\s*No\\.?)?|Telephone|Email(?:\\s*ID)?|PIN(?:\\s*Code)?|GSTIN|Father(?:'s)?(?:\\s*\\/\\s*Husband(?:'s)?)?\\s*Name|Husband(?:'s)?\\s*Name|S\\/o|D\\/o|W\\/o|Second\\s*Party|Witness(?:\\s*\\d+)?)\\s*[:.\\-]?\\s*${MISSING_TOKEN_RE}\\b`,
+      'gi'
+    ),
+    ''
+  );
+
+  // Remove missing residence/age phrases
+  s = s
+    .replace(new RegExp(`(?:,\\s*)?\\bresiding\\s+at\\s+${MISSING_TOKEN_RE}\\b`, 'gi'), '')
+    .replace(new RegExp(`(?:,\\s*)?\\baged\\s+(?:about\\s+)?${MISSING_TOKEN_RE}(?:\\s*years?)?\\b`, 'gi'), '')
+    .replace(new RegExp(`\\(\\s*${MISSING_TOKEN_RE}\\s*\\)`, 'gi'), '')
+    .replace(/\b_{3,}\b/g, '');
+
+  // Clean up punctuation & spacing artifacts left behind
+  s = s
+    .replace(/\(\s*[,;:\-]*\s*\)/g, '')
+    .replace(/,\s*,+/g, ',')
+    .replace(/\s*,\s*([.;:])/g, '$1')
+    .replace(/\b(S\/o|D\/o|W\/o)\s*(?=[,.;]|$)/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  return s;
 }
 
 /**
@@ -135,12 +203,16 @@ export function cleanLegalProseText(rawText: string): string {
     if (!a || /^(filled|confirmed|yes|true|checked|ticked|is\s*above\s*18)$/i.test(a)) {
       return t;
     }
+    if (isMissingPlaceholderValue(a)) return '';
     return `${t}: ${a}`;
   });
+
+  s = stripInlineMissingFragments(s);
 
   s = s
     .replace(/\s{2,}/g, ' ')
     .replace(/\s+([.,;:])/g, '$1')
+    .replace(/([.,;])\s*\1+/g, '$1')
     .replace(/^[.,;:\s-]+/, '')
     .trim();
 
@@ -398,6 +470,9 @@ export function extractCleanParticularsRows(
     if (alreadyCoveredKeys.has(nk) || isBannedNoiseKey(entry.key) || isBannedNoiseKey(entry.label)) {
       continue;
     }
+    if (isMissingPlaceholderValue(entry.value)) {
+      continue;
+    }
 
     // Unwrap `termsResponses` arrays cleanly instead of printing "Terms Responses (1): topic: ..., answer: ..."
     if (nk === 'termsresponses' || nk === 'checkboxresponses' || nk === 'declarationresponses') {
@@ -409,6 +484,7 @@ export function extractCleanParticularsRows(
             if (
               topic &&
               ans &&
+              !isMissingPlaceholderValue(ans) &&
               !isPlatformIndemnityText(topic) &&
               !isPlatformIndemnityText(ans) &&
               !isBannedNoiseText(ans)

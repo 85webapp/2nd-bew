@@ -13,6 +13,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { extractCompleteOrderInspection, extractNestedOrderContext, isValueEmpty } from '../utils/formFieldExtractor.ts';
+import { extractOrderQaDocument } from '../utils/qaPayloadUtils.ts';
 import {
   classifyLegalDocumentCategory,
   cleanLegalProseText,
@@ -21,6 +22,7 @@ import {
   getPartyRoleLabels,
   isBannedNoiseKey,
   isBannedNoiseText,
+  isMissingPlaceholderValue,
   isPlatformIndemnityText,
   LegalDocumentCategory,
   ParticularsRow
@@ -316,7 +318,7 @@ export async function generateLegalAgreementPdf(
         for (const c of candidates) {
           if (c !== undefined && c !== null) {
             const s = safePdfStr(c).trim();
-            if (s !== '' && !/^(not provided|not filled|undefined|null|n\/a|na|-+|_+)$/i.test(s)) return s;
+            if (s !== '' && !isMissingPlaceholderValue(s)) return s;
           }
         }
         return '';
@@ -430,14 +432,14 @@ export async function generateLegalAgreementPdf(
         .map((cb) => cleanLegalProseText(cb.label))
         .filter((txt) => Boolean(txt && txt.length >= 10 && !isPlatformIndemnityText(txt) && !isBannedNoiseText(txt)));
 
-      // Extract clean particulars rows
+      // Extract clean particulars rows (AI table OR full View Q&A + nested fields)
       let particularsRows: ParticularsRow[] = [];
       if (Array.isArray(order.legalData?.particularsTable) && order.legalData.particularsTable.length > 0) {
         const seen = new Set<string>();
         for (const r of order.legalData.particularsTable) {
           const lbl = cleanLegalProseText(safePdfStr(r?.label));
           const val = cleanLegalProseText(safePdfStr(r?.value));
-          if (!lbl || !val || isBannedNoiseKey(lbl) || isBannedNoiseText(val) || isPlatformIndemnityText(val)) continue;
+          if (!lbl || !val || isMissingPlaceholderValue(val) || isBannedNoiseKey(lbl) || isBannedNoiseText(val) || isPlatformIndemnityText(val)) continue;
           const nl = normalizePdfDedupKey(lbl);
           if (seen.has(nl)) continue;
           seen.add(nl);
@@ -449,14 +451,49 @@ export async function generateLegalAgreementPdf(
           'state', 'stateut', 'stampdutypaidby', 'stamppapermode', 'stamppaperoverride',
           'stampdutyvalue', 'stampdutyamount', 'executiondate', 'executionplace',
           'verificationdate', 'verificationplace', 'fullname', 'name', 'entitytype',
-          'fatherhusbandname', 'age', 'dob', 'ageordob', 'pan', 'pannumber', 'phone',
-          'mobile', 'email', 'address', 'fulladdress', 'pincode', 'witnesses',
-          'secondpartyname', 'secondpartyfullname', 'party2name'
+          'fatherhusbandname', 'relativename', 'relationshiptype', 'age', 'dob', 'ageordob',
+          'pan', 'pannumber', 'aadhaar', 'aadhaarnumber', 'aadhaarlast4', 'phone', 'mobile',
+          'email', 'address', 'fulladdress', 'pincode', 'witnesses', 'witness1', 'witness2',
+          'secondpartyname', 'secondpartyfullname', 'party2name', 'firstpartyname', 'party1name',
+          'landlordname', 'tenantname', 'lessorname', 'lesseename', 'deponentname'
         ]);
-        particularsRows = extractCleanParticularsRows(nestedCtx.block4Entries, alreadyCoveredNorm);
-        if (particularsRows.length === 0) {
-          particularsRows = extractCleanParticularsRows(nestedCtx.allCleanFields, alreadyCoveredNorm);
+        const seen = new Set<string>();
+        const pushRows = (rows: ParticularsRow[]) => {
+          for (const r of rows) {
+            const nl = normalizePdfDedupKey(r.label);
+            if (!nl || seen.has(nl)) continue;
+            seen.add(nl);
+            particularsRows.push(r);
+          }
+        };
+
+        pushRows(extractCleanParticularsRows(nestedCtx.block4Entries, alreadyCoveredNorm));
+        pushRows(extractCleanParticularsRows(nestedCtx.allCleanFields, alreadyCoveredNorm));
+
+        const qaView = extractOrderQaDocument(order as any, 'view');
+        const qaFallbackFields: Array<{ key: string; label: string; value: any }> = [];
+        for (const sec of qaView.sections || []) {
+          const secNorm = normalizePdfDedupKey(sec.title);
+          if (
+            secNorm === 'orderformdetails' ||
+            secNorm === 'orderandformdetails' ||
+            secNorm === 'orderdetails' ||
+            secNorm === 'submissionoverview' ||
+            secNorm === 'ordersummary'
+          ) {
+            continue;
+          }
+          for (const item of sec.items || []) {
+            const q = cleanLegalProseText(safePdfStr(item.question));
+            const a = cleanLegalProseText(safePdfStr(item.answer));
+            if (!q || !a || isMissingPlaceholderValue(a) || isBannedNoiseKey(q) || isBannedNoiseText(a)) continue;
+            if (/^(ticked\s*\(checked\)|not\s*ticked\s*\(unchecked\)|checked|unchecked|confirmed|yes|no|true|false)$/i.test(a) && q.length >= 28) {
+              continue;
+            }
+            qaFallbackFields.push({ key: item.key || q, label: q, value: a });
+          }
         }
+        pushRows(extractCleanParticularsRows(qaFallbackFields, alreadyCoveredNorm));
       }
 
       // Embed uploaded e-Stamp image across Page 1 if available (PNG / JPEG buffer)
@@ -496,7 +533,16 @@ export async function generateLegalAgreementPdf(
       doc.moveDown(0.6);
 
       // Single non-duplicative e-Stamp & Execution Summary Table (Standard A4 only)
-      if (!isOverlay && (duty > 0 || stampDutyPaidBy || order.stampData?.uin)) {
+      const stampDutySummaryText = [
+        duty > 0 ? `₹${duty}/-` : '',
+        stampDutyPaidBy ? `Paid by ${stampDutyPaidBy}` : '',
+        stampPaperMode,
+        order.stampData?.uin ? `UIN: ${order.stampData.uin}` : ''
+      ]
+        .filter(Boolean)
+        .join(' • ');
+
+      if (!isOverlay && (stampDutySummaryText || order.stampData?.uin)) {
         const secondPartySummary = hasValidP2 && p2
           ? `${p2.fullName} (${roleLabels.party2Short})`
           : isNocDoc && nocRecipientName
@@ -506,30 +552,38 @@ export async function generateLegalAgreementPdf(
           { label: isAffidavitDoc ? 'Purchased By / Deponent' : isNocDoc ? 'Purchased By / Issuer' : 'Purchased By / First Party', value: p1.fullName },
           { label: 'Description of Document', value: `${docTitle}${order.legalData?.statutoryArticle ? ` (${order.legalData.statutoryArticle})` : ''}` },
           ...(secondPartySummary ? [{ label: 'Second Party', value: secondPartySummary }] : []),
-          { label: 'Stamp Duty & Paid By', value: [duty > 0 ? `₹${duty}/-` : 'As Applicable', stampDutyPaidBy ? `Paid by ${stampDutyPaidBy}` : '', stampPaperMode, order.stampData?.uin ? `UIN: ${order.stampData.uin}` : ''].filter(Boolean).join(' • ') }
+          ...(stampDutySummaryText ? [{ label: 'Stamp Duty & Paid By', value: stampDutySummaryText }] : [])
         ]);
       }
 
       // Preamble & Parties (Strict 4-Category Routing)
       ensurePageSpace(60);
       if (isAffidavitDoc) {
-        const openingSentence = cleanLegalProseText(pickVal(order.legalData?.preambleText)) ||
-          `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, aged ${p1.age}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.aadhaar ? `, Aadhaar No. ${p1.aadhaar.length <= 4 ? `XXXX-XXXX-${p1.aadhaar}` : p1.aadhaar}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}${p1.email ? ` (Email: ${p1.email})` : ''}, do hereby solemnly affirm and declare on oath at ${execPlace}, ${state} on this ${execDate} as under:`;
+        const openingSentence = cleanLegalProseText(
+          pickVal(order.legalData?.preambleText) ||
+            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, aged ${p1.age}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.aadhaar ? `, Aadhaar No. ${p1.aadhaar.length <= 4 ? `XXXX-XXXX-${p1.aadhaar}` : p1.aadhaar}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}${p1.email ? ` (Email: ${p1.email})` : ''}, do hereby solemnly affirm and declare on oath at ${execPlace}, ${state} on this ${execDate} as under:`
+        );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(openingSentence, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
         doc.moveDown(0.65);
       } else if (isNocDoc) {
-        const nocIntro = cleanLegalProseText(pickVal(order.legalData?.preambleText)) ||
-          `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, aged ${p1.age}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.address ? `, owner / authorized signatory residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}, do hereby issue this No Objection Certificate at ${execPlace}, ${state} on this ${execDate}${nocRecipientName ? ` in favour of ${nocRecipientName}` : ''}${prop?.fullAddress ? ` in respect of premises situated at ${prop.fullAddress}` : ''}, and confirm as follows:`;
+        const nocIntro = cleanLegalProseText(
+          pickVal(order.legalData?.preambleText) ||
+            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, aged ${p1.age}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.address ? `, owner / authorized signatory residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}, do hereby issue this No Objection Certificate at ${execPlace}, ${state} on this ${execDate}${nocRecipientName ? ` in favour of ${nocRecipientName}` : ''}${prop?.fullAddress ? ` in respect of premises situated at ${prop.fullAddress}` : ''}, and confirm as follows:`
+        );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(nocIntro, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
         doc.moveDown(0.65);
       } else if (isUnilateralDoc) {
-        const declIntro = cleanLegalProseText(pickVal(order.legalData?.preambleText)) ||
-          `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, aged ${p1.age}` : ''}${p1.pan ? `, PAN: ${p1.pan}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? `, Mobile: ${p1.phone}` : ''}${p1.email ? `, Email: ${p1.email}` : ''}, do hereby execute and declare this ${docTitle} at ${execPlace}, ${state} on this ${execDate} as follows:`;
+        const declIntro = cleanLegalProseText(
+          pickVal(order.legalData?.preambleText) ||
+            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, aged ${p1.age}` : ''}${p1.pan ? `, PAN: ${p1.pan}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? `, Mobile: ${p1.phone}` : ''}${p1.email ? `, Email: ${p1.email}` : ''}, do hereby execute and declare this ${docTitle} at ${execPlace}, ${state} on this ${execDate} as follows:`
+        );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(declIntro, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
         doc.moveDown(0.65);
       } else {
-        const preambleStr = cleanLegalProseText(pickVal(order.legalData?.preambleText)) ||
-          `THIS ${docTitle} is made and executed at ${execPlace} (${state}) on this ${execDate}${duty > 0 ? ` (Non-Judicial Stamp Duty: ₹${duty}/-${stampDutyPaidBy ? `, paid by ${stampDutyPaidBy}` : ''})` : ''}${hasValidP2 ? ', BETWEEN:' : ':'}`;
+        const preambleStr = cleanLegalProseText(
+          pickVal(order.legalData?.preambleText) ||
+            `THIS ${docTitle} is made and executed at ${execPlace} (${state}) on this ${execDate}${duty > 0 ? ` (Non-Judicial Stamp Duty: ₹${duty}/-${stampDutyPaidBy ? `, paid by ${stampDutyPaidBy}` : ''})` : ''}${hasValidP2 ? ', BETWEEN:' : ':'}`
+        );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(preambleStr, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
         doc.moveDown(0.5);
 
@@ -640,7 +694,7 @@ export async function generateLegalAgreementPdf(
           scheduleRows.push(r);
         }
       });
-      if (scheduleRows.length > 0 && scheduleRows.length <= 14) {
+      if (scheduleRows.length > 0) {
         drawBorderedRows(scheduleRows, prop ? 'SCHEDULE OF PREMISES & COMMERCIAL PARTICULARS:' : 'SCHEDULE OF MATERIAL PARTICULARS:');
       }
 
@@ -713,7 +767,7 @@ export async function generateLegalAgreementPdf(
             body: 'That the Applicant shall conduct operations strictly in accordance with municipal, GST, and statutory regulations without unauthorized structural alteration.'
           });
         } else if (particularsRows.length > 0) {
-          const summary = particularsRows.slice(0, 8).map((r) => `${r.label}: ${r.value}`).join('; ');
+          const summary = particularsRows.map((r) => `${r.label}: ${r.value}`).join('; ');
           fallbackList.push({
             id: 'subj-part',
             title: 'Subject Matter & Material Particulars',
@@ -817,7 +871,7 @@ export async function generateLegalAgreementPdf(
         ensurePageSpace(65);
         const witnessRows = submittedWitnesses.map((w, idx) => ({
           label: `${idx + 1}. ${w.name}`,
-          value: [w.address, w.phone ? `Tel: ${w.phone}` : ''].filter(Boolean).join(' • ') || 'Signature: ___________________'
+          value: [w.address, w.phone ? `Tel: ${w.phone}` : ''].filter(Boolean).join(' • ') || 'Attesting Witness'
         }));
         drawBorderedRows(witnessRows, 'WITNESSES:');
       }

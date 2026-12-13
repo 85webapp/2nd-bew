@@ -148,16 +148,23 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
       return;
     }
     const oid = toSafeString(currentWatchingOrder.id);
+    const aiVersion = Number(currentWatchingOrder.legalData?.aiDraftVersion || 0);
     if (
       oid &&
       currentWatchingOrder.category !== 'registration' &&
-      !currentWatchingOrder.legalData?.aiFormatted &&
+      (!currentWatchingOrder.legalData?.aiFormatted || aiVersion < 2) &&
       !autoFormattedIdsRef.current.has(oid)
     ) {
       autoFormattedIdsRef.current.add(oid);
       triggerAiLegalFormat(currentWatchingOrder, false);
     }
-  }, [currentWatchingOrder?.id, currentWatchingOrder?.category, currentWatchingOrder?.legalData?.aiFormatted, triggerAiLegalFormat]);
+  }, [
+    currentWatchingOrder?.id,
+    currentWatchingOrder?.category,
+    currentWatchingOrder?.legalData?.aiFormatted,
+    currentWatchingOrder?.legalData?.aiDraftVersion,
+    triggerAiLegalFormat
+  ]);
 
   const handlePrint = () => {
     window.print();

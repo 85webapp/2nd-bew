@@ -150,6 +150,7 @@ export interface LegalOrderData {
   includePropertySchedule?: boolean;
   includeWitnesses?: boolean;
   aiFormatted?: boolean;
+  aiDraftVersion?: number;
   aiModel?: string;
   aiFormattedAt?: string;
   structuredBlocks?: Array<Record<string, any>>;

@@ -17,6 +17,7 @@ import {
   cleanLegalProseText,
   isBannedNoiseKey,
   isBannedNoiseText,
+  isMissingPlaceholderValue,
   isPlatformIndemnityText
 } from './legalDocumentHelpers';
 
@@ -121,29 +122,13 @@ export function humanizeFieldName(key: string): string {
 }
 
 export function isValueEmpty(val: any): boolean {
-  if (val === undefined || val === null) return true;
-  if (typeof val === 'string') {
-    const trimmed = val.trim();
-    if (!trimmed) return true;
-    if (/^(not provided|not filled|n\/a|na|null|undefined|-+|_+)$/i.test(trimmed)) return true;
-    return false;
-  }
-  if (Array.isArray(val)) {
-    return val.length === 0 || val.every((item) => isValueEmpty(item));
-  }
-  if (typeof val === 'object') {
-    const vals = Object.values(val);
-    if (vals.length === 0) return true;
-    return vals.every((v) => isValueEmpty(v));
-  }
-  return false;
+  return isMissingPlaceholderValue(val);
 }
 
 function isPlaceholderWitnessText(val: any): boolean {
   const s = String(val ?? '').trim();
-  if (!s) return true;
-  if (/^_+$/i.test(s) || /^-+$/i.test(s)) return true;
-  if (/^(witness\s*\d*\s*:?\s*_+|address\s*:?\s*_+|none|no|na|n\/a|not provided|not applicable|nil|null|undefined)$/i.test(s)) {
+  if (!s || isMissingPlaceholderValue(s)) return true;
+  if (/^(witness\s*\d*\s*:?\s*_+|address\s*:?\s*_+|no)$/i.test(s)) {
     return true;
   }
   return false;
@@ -602,7 +587,7 @@ function unwrapWebsiteAContainers(order: Order): UnwrappedContainers {
       }
 
       if (
-        ['sections', 'steps', 'blocks', 'structuredblocks', 'documentsections', 'availableoptions', 'proofsummary', 'proofofdocument'].includes(nk)
+        ['sections', 'steps', 'blocks', 'pages', 'formpages', 'wizardpages', 'pagegroups', 'structuredblocks', 'documentsections', 'availableoptions', 'proofsummary', 'proofofdocument'].includes(nk)
       ) {
         continue;
       }
@@ -752,30 +737,54 @@ function unwrapWebsiteAContainers(order: Order): UnwrappedContainers {
     return safeObj(secObj['Main Document'] || secObj.mainDocument || secObj.main_document);
   })();
 
-  // Unwrap Blocks / Sections / Steps / structuredBlocks from raw, order root, mainDocSection, legalData, and registrationData
-  inspectBlocksContainer(raw.Blocks || raw.blocks);
-  inspectBlocksContainer(raw.Sections || raw.sections);
-  inspectBlocksContainer(raw.Steps || raw.steps);
-  inspectBlocksContainer(raw.structuredBlocks || raw['Structured Blocks']);
-  inspectBlocksContainer(rootAny.Blocks || rootAny.blocks);
-  inspectBlocksContainer(rootAny.Sections || rootAny.sections);
-  inspectBlocksContainer(rootAny.Steps || rootAny.steps);
-  inspectBlocksContainer(rootAny.structuredBlocks || rootAny['Structured Blocks']);
-  inspectBlocksContainer(mainDocSection.Blocks || mainDocSection.blocks);
-  inspectBlocksContainer(mainDocSection.Sections || mainDocSection.sections);
-  inspectBlocksContainer(mainDocSection.Steps || mainDocSection.steps);
-  inspectBlocksContainer(mainDocSection.structuredBlocks);
-  inspectBlocksContainer(rootMainDoc.Blocks || rootMainDoc.blocks);
-  inspectBlocksContainer(rootMainDoc.Sections || rootMainDoc.sections);
-  inspectBlocksContainer(rootMainDoc.Steps || rootMainDoc.steps);
-  inspectBlocksContainer(legalObj.Blocks || legalObj.blocks);
-  inspectBlocksContainer(legalObj.Sections || legalObj.sections);
-  inspectBlocksContainer(legalObj.Steps || legalObj.steps);
-  inspectBlocksContainer(legalObj.structuredBlocks || legalObj['Structured Blocks']);
-  inspectBlocksContainer(regObj.Blocks || regObj.blocks);
-  inspectBlocksContainer(regObj.Sections || regObj.sections);
-  inspectBlocksContainer(regObj.Steps || regObj.steps);
-  inspectBlocksContainer(regObj.structuredBlocks);
+  const origRaw = safeObj(raw.originalReceivedPayload);
+
+  // If admin edited Q&A via EditView (`raw.qaDocument.sections`), feed edited Page values FIRST so View edits flow into Formats & PDF!
+  if (raw.qaDocument && Array.isArray(raw.qaDocument.sections)) {
+    for (const qaSec of raw.qaDocument.sections) {
+      if (!qaSec || typeof qaSec !== 'object') continue;
+      const secTitle = String(qaSec.title || '').trim();
+      const secNorm = normalizeKey(secTitle);
+      if (
+        secNorm === 'orderandformdetails' ||
+        secNorm === 'orderformdetails' ||
+        secNorm === 'orderdetails' ||
+        secNorm === 'submissionoverview'
+      ) {
+        continue;
+      }
+      if (!Array.isArray(qaSec.items)) continue;
+      const syntheticItems = qaSec.items
+        .filter((it: any) => it && typeof it === 'object' && !isValueEmpty(it.answer))
+        .map((it: any) => ({
+          key: it.key || it.question,
+          label: it.question,
+          value: it.answer,
+          optional: it.isOptional
+        }));
+      if (syntheticItems.length > 0) {
+        classifyBlock(secTitle || 'qa_section', { items: syntheticItems });
+      }
+    }
+  }
+
+  // Unwrap Blocks / Sections / Steps / Pages / structuredBlocks across raw, originalReceivedPayload, order root, mainDocSection, legalData, and registrationData
+  const unwrapPagesAndBlocks = (obj: Record<string, any>) => {
+    if (!obj || Object.keys(obj).length === 0) return;
+    inspectBlocksContainer(obj.pages || obj.Pages || obj.formPages || obj.wizardPages || obj.pageGroups);
+    inspectBlocksContainer(obj.Blocks || obj.blocks);
+    inspectBlocksContainer(obj.Sections || obj.sections);
+    inspectBlocksContainer(obj.Steps || obj.steps || obj.formSteps);
+    inspectBlocksContainer(obj.structuredBlocks || obj['Structured Blocks']);
+  };
+
+  unwrapPagesAndBlocks(raw);
+  unwrapPagesAndBlocks(origRaw);
+  unwrapPagesAndBlocks(rootAny);
+  unwrapPagesAndBlocks(mainDocSection);
+  unwrapPagesAndBlocks(rootMainDoc);
+  unwrapPagesAndBlocks(legalObj);
+  unwrapPagesAndBlocks(regObj);
 
   // Also unwrap named top-level block keys if placed directly at root, raw, or legalData
   for (const [k, v] of Object.entries(raw)) {

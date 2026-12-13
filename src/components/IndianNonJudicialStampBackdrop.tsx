@@ -11,6 +11,7 @@
  */
 
 import React, { useMemo } from 'react';
+import { isMissingPlaceholderValue } from '../utils/legalDocumentHelpers';
 
 interface IndianNonJudicialStampBackdropProps {
   certificateNo: string;
@@ -313,34 +314,42 @@ export const IndianNonJudicialStampBackdrop: React.FC<IndianNonJudicialStampBack
           </div>
         </div>
 
-        {/* Aligned Certificate Details Grid */}
-        <div className="mt-3 text-[11px] leading-[1.42] text-slate-900">
+        {/* Aligned Certificate Details Grid (omits empty/placeholder rows cleanly) */}
+        <div className="mt-3 text-[11px] leading-[1.38] text-slate-900">
           {[
-            { label: 'Certificate No.', value: certificateNo, bold: true, mono: true },
-            { label: 'Certificate Issued Date', value: issuedDate, bold: false },
-            { label: 'Account Reference', value: accountReference, bold: false },
-            { label: 'Unique Doc. Reference', value: uniqueDocReference, bold: false, mono: true },
-            { label: 'Purchased by', value: purchasedBy, bold: true },
-            { label: 'Description of Document', value: description, bold: true },
-            { label: 'Property Description', value: propertyDescription, bold: false },
-            { label: 'Consideration Price (Rs.)', value: considerationPrice, bold: false },
-            { label: 'First Party', value: firstParty, bold: true },
-            { label: 'Second Party', value: secondParty, bold: true },
-            { label: 'Stamp Duty Paid By', value: stampDutyPaidBy, bold: false },
-            { label: 'Stamp Duty Amount(Rs.)', value: dutyText, bold: true }
-          ].map((row, idx) => (
-            <div key={idx} className="grid grid-cols-[172px_12px_1fr] items-baseline py-[1.5px]">
-              <span className="font-semibold text-slate-800">{row.label}</span>
-              <span className="text-slate-700 font-semibold">:</span>
-              <span
-                className={`truncate ${row.bold ? 'font-bold text-slate-950' : 'font-medium text-slate-900'} ${
-                  row.mono ? 'font-mono text-[10.5px]' : ''
-                }`}
-              >
-                {row.value || 'Not Applicable'}
-              </span>
-            </div>
-          ))}
+            { label: 'Certificate No.', value: certificateNo, bold: true, mono: true, required: true },
+            { label: 'Certificate Issued Date', value: issuedDate, bold: false, required: true },
+            { label: 'Account Reference', value: accountReference, bold: false, required: true },
+            { label: 'Unique Doc. Reference', value: uniqueDocReference, bold: false, mono: true, required: true },
+            { label: 'Purchased by', value: purchasedBy, bold: true, required: true },
+            { label: 'Description of Document', value: description, bold: true, required: true },
+            { label: 'Property Description', value: propertyDescription, bold: false, required: false },
+            { label: 'Consideration Price (Rs.)', value: considerationPrice, bold: false, required: false },
+            { label: 'First Party', value: firstParty, bold: true, required: true },
+            { label: 'Second Party', value: secondParty, bold: true, required: false },
+            { label: 'Stamp Duty Paid By', value: stampDutyPaidBy, bold: false, required: false },
+            { label: 'Stamp Duty Amount(Rs.)', value: dutyText, bold: true, required: true }
+          ]
+            .filter((row) => {
+              const v = String(row.value || '').trim();
+              if (!v || isMissingPlaceholderValue(v) || /^0\s*\(zero\)$/i.test(v)) {
+                return Boolean(row.required && v);
+              }
+              return true;
+            })
+            .map((row, idx) => (
+              <div key={idx} className="grid grid-cols-[172px_12px_minmax(0,1fr)] items-baseline py-[1.5px]">
+                <span className="font-semibold text-slate-800">{row.label}</span>
+                <span className="text-slate-700 font-semibold">:</span>
+                <span
+                  className={`min-w-0 break-words whitespace-normal ${row.bold ? 'font-bold text-slate-950' : 'font-medium text-slate-900'} ${
+                    row.mono ? 'font-mono text-[10.5px]' : ''
+                  }`}
+                >
+                  {row.value}
+                </span>
+              </div>
+            ))}
         </div>
 
         {/* QR Code + Security Strip Row */}

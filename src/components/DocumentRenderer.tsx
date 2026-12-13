@@ -15,6 +15,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { Order } from '../types';
 import { LEGAL_TEMPLATES, STATUTORY_FORMAT_TEMPLATES } from '../utils/templates';
 import { extractCompleteOrderInspection, extractNestedOrderContext, isValueEmpty } from '../utils/formFieldExtractor';
+import { extractOrderQaDocument } from '../utils/qaPayloadUtils';
 import {
   classifyLegalDocumentCategory,
   cleanLegalProseText,
@@ -23,6 +24,7 @@ import {
   getPartyRoleLabels,
   isBannedNoiseKey,
   isBannedNoiseText,
+  isMissingPlaceholderValue,
   isPlatformIndemnityText,
   LegalDocumentCategory,
   ParticularsRow
@@ -253,7 +255,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
   const pickVal = (...candidates: any[]): string => {
     for (const c of candidates) {
       const s = safeStr(c).trim();
-      if (s !== '' && !/^(not provided|not filled|undefined|null|n\/a|na|-+|_+)$/i.test(s)) return s;
+      if (s !== '' && !isMissingPlaceholderValue(s)) return s;
     }
     return '';
   };
@@ -396,7 +398,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       .filter((txt) => Boolean(txt && txt.length >= 10 && !isPlatformIndemnityText(txt) && !isBannedNoiseText(txt)));
   }, [inspection.checkboxes]);
 
-  // Clean Material Particulars Rows (Brand, Model, Serial/IMEI, Old/New Name, Business Name, Premises, etc.)
+  // Clean Material Particulars Rows (Brand, Model, Serial/IMEI, Old/New Name, Business Name, Premises, View Pages 1..N)
   const particularsRows = useMemo<ParticularsRow[]>(() => {
     // Prefer AI-curated particularsTable when available
     if (Array.isArray(legalData.particularsTable) && legalData.particularsTable.length > 0) {
@@ -405,7 +407,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       for (const r of legalData.particularsTable) {
         const lbl = cleanLegalProseText(safeStr(r?.label));
         const val = cleanLegalProseText(safeStr(r?.value));
-        if (!lbl || !val || isBannedNoiseKey(lbl) || isBannedNoiseText(val) || isPlatformIndemnityText(val)) continue;
+        if (!lbl || !val || isMissingPlaceholderValue(val) || isBannedNoiseKey(lbl) || isBannedNoiseText(val) || isPlatformIndemnityText(val)) continue;
         const nl = normalizeDedupKey(lbl);
         if (seen.has(nl)) continue;
         seen.add(nl);
@@ -418,14 +420,55 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       'state', 'stateut', 'stampdutypaidby', 'stamppapermode', 'stamppaperoverride',
       'stampdutyvalue', 'stampdutyamount', 'executiondate', 'executionplace',
       'verificationdate', 'verificationplace', 'fullname', 'name', 'entitytype',
-      'fatherhusbandname', 'age', 'dob', 'ageordob', 'pan', 'pannumber', 'phone',
-      'mobile', 'email', 'address', 'fulladdress', 'pincode', 'witnesses',
-      'secondpartyname', 'secondpartyfullname', 'party2name'
+      'fatherhusbandname', 'relativename', 'relationshiptype', 'age', 'dob', 'ageordob',
+      'pan', 'pannumber', 'aadhaar', 'aadhaarnumber', 'aadhaarlast4', 'phone', 'mobile',
+      'email', 'address', 'fulladdress', 'pincode', 'witnesses', 'witness1', 'witness2',
+      'secondpartyname', 'secondpartyfullname', 'party2name', 'firstpartyname', 'party1name',
+      'landlordname', 'tenantname', 'lessorname', 'lesseename', 'deponentname'
     ]);
-    const extracted = extractCleanParticularsRows(nestedCtx.block4Entries, alreadyCoveredNorm);
-    if (extracted.length > 0) return extracted;
-    return extractCleanParticularsRows(nestedCtx.allCleanFields, alreadyCoveredNorm);
-  }, [legalData.particularsTable, nestedCtx.block4Entries, nestedCtx.allCleanFields]);
+
+    const mergedRows: ParticularsRow[] = [];
+    const seen = new Set<string>();
+    const pushRows = (rows: ParticularsRow[]) => {
+      for (const r of rows) {
+        const nl = normalizeDedupKey(r.label);
+        if (!nl || seen.has(nl)) continue;
+        seen.add(nl);
+        mergedRows.push(r);
+      }
+    };
+
+    pushRows(extractCleanParticularsRows(nestedCtx.block4Entries, alreadyCoveredNorm));
+    pushRows(extractCleanParticularsRows(nestedCtx.allCleanFields, alreadyCoveredNorm));
+
+    // Also include all clean View Q&A page items so 100% of View details carry into fallback formats
+    const qaView = extractOrderQaDocument(order, 'view');
+    const qaFallbackFields: Array<{ key: string; label: string; value: any }> = [];
+    for (const sec of qaView.sections || []) {
+      const secNorm = normalizeDedupKey(sec.title);
+      if (
+        secNorm === 'orderformdetails' ||
+        secNorm === 'orderandformdetails' ||
+        secNorm === 'orderdetails' ||
+        secNorm === 'submissionoverview' ||
+        secNorm === 'ordersummary'
+      ) {
+        continue;
+      }
+      for (const item of sec.items || []) {
+        const q = cleanLegalProseText(safeStr(item.question));
+        const a = cleanLegalProseText(safeStr(item.answer));
+        if (!q || !a || isMissingPlaceholderValue(a) || isBannedNoiseKey(q) || isBannedNoiseText(a)) continue;
+        if (/^(ticked\s*\(checked\)|not\s*ticked\s*\(unchecked\)|checked|unchecked|confirmed|yes|no|true|false)$/i.test(a) && q.length >= 28) {
+          continue;
+        }
+        qaFallbackFields.push({ key: item.key || q, label: q, value: a });
+      }
+    }
+    pushRows(extractCleanParticularsRows(qaFallbackFields, alreadyCoveredNorm));
+
+    return mergedRows;
+  }, [order, legalData.particularsTable, nestedCtx.block4Entries, nestedCtx.allCleanFields]);
 
   // Formal Clauses: AI-drafted OR clean category-aware fallback (strictly deduplicated & sanitized)
   const clauses = useMemo(() => {
@@ -512,7 +555,6 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       // Agreement or Declaration
       if (particularsRows.length > 0) {
         const inlineSummary = particularsRows
-          .slice(0, 8)
           .map((r) => `${r.label}: ${r.value}`)
           .join('; ');
         builtClauses.push({
@@ -712,7 +754,16 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     });
 
     // 1B. Clean, Single non-duplicative Stamp & Execution Particulars Bar (Standard A4 only — never prints duplicate rows onto physical e-Stamp scan)
-    if (!isOverlayActive && (safeStampDutyVal > 0 || stampDutyPaidBy || stampData?.uin)) {
+    const stampDutySummaryText = [
+      safeStampDutyVal > 0 ? `₹${safeStampDutyVal}/-` : '',
+      stampDutyPaidBy ? `Paid by ${stampDutyPaidBy}` : '',
+      stampPaperMode,
+      stampData?.uin ? `UIN: ${stampData.uin}` : ''
+    ]
+      .filter(Boolean)
+      .join(' • ');
+
+    if (!isOverlayActive && (stampDutySummaryText || stampData?.uin)) {
       const secondPartySummary = party2
         ? `${party2.fullName} (${roleLabels.party2Short})`
         : isNocDoc && nocRecipientName
@@ -721,7 +772,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
       list.push({
         id: 'stamp_summary_table',
-        estHeight: secondPartySummary ? 92 : 72,
+        estHeight: (secondPartySummary ? 92 : 72) + (stampDutySummaryText ? 22 : 0),
         node: (
           <div className="pb-3 legal-keep-together">
             <table className="w-full border-collapse border border-slate-400 text-[12.5px]">
@@ -734,7 +785,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                     {party1.fullName}
                   </td>
                 </tr>
-                <tr className="border-b border-slate-300">
+                <tr className={secondPartySummary || stampDutySummaryText ? 'border-b border-slate-300' : ''}>
                   <td className="bg-slate-50 font-bold text-slate-800 px-2.5 py-1 border-r border-slate-300">
                     Description of Document
                   </td>
@@ -743,7 +794,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                   </td>
                 </tr>
                 {secondPartySummary && (
-                  <tr className="border-b border-slate-300">
+                  <tr className={stampDutySummaryText ? 'border-b border-slate-300' : ''}>
                     <td className="bg-slate-50 font-bold text-slate-800 px-2.5 py-1 border-r border-slate-300">
                       Second Party
                     </td>
@@ -752,17 +803,16 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                     </td>
                   </tr>
                 )}
-                <tr>
-                  <td className="bg-slate-50 font-bold text-slate-800 px-2.5 py-1 border-r border-slate-300">
-                    Stamp Duty &amp; Paid By
-                  </td>
-                  <td className="px-2.5 py-1 text-slate-900">
-                    {safeStampDutyVal > 0 ? `₹${safeStampDutyVal}/-` : 'As Applicable'}
-                    {stampDutyPaidBy ? ` • Paid by ${stampDutyPaidBy}` : ''}
-                    {stampPaperMode ? ` • ${stampPaperMode}` : ''}
-                    {stampData?.uin ? ` • UIN: ${stampData.uin}` : ''}
-                  </td>
-                </tr>
+                {stampDutySummaryText && (
+                  <tr>
+                    <td className="bg-slate-50 font-bold text-slate-800 px-2.5 py-1 border-r border-slate-300">
+                      Stamp Duty &amp; Paid By
+                    </td>
+                    <td className="px-2.5 py-1 text-slate-900">
+                      {stampDutySummaryText}
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
@@ -772,8 +822,10 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
     // 2. Preamble / Party Identification — Strict Category Branching
     if (isAffidavitDoc) {
-      const deponentIntro = pickVal(legalData.preambleText) ||
-        `I, ${party1.fullName}${party1.entityType ? ` (${party1.entityType})` : ''}${party1.relativeName ? `, ${party1.relationshipType} ${party1.relativeName}` : ''}${party1.age ? `, aged ${party1.age}` : ''}${party1.pan ? `, bearing PAN ${party1.pan}` : ''}${party1.aadhaar ? `, Aadhaar No. ${party1.aadhaar.length <= 4 ? `XXXX-XXXX-${party1.aadhaar}` : party1.aadhaar}` : ''}${party1.address ? `, residing at ${party1.address}${party1.pincode && !party1.address.includes(party1.pincode) ? ` - ${party1.pincode}` : ''}` : ''}${party1.phone ? ` (Mob: ${party1.phone})` : ''}${party1.email ? ` (Email: ${party1.email})` : ''}, do hereby solemnly affirm and declare on oath at ${execPlace}, ${stateName} on this ${execDate} as under:`;
+      const deponentIntro = cleanLegalProseText(
+        pickVal(legalData.preambleText) ||
+          `I, ${party1.fullName}${party1.entityType ? ` (${party1.entityType})` : ''}${party1.relativeName ? `, ${party1.relationshipType} ${party1.relativeName}` : ''}${party1.age ? `, aged ${party1.age}` : ''}${party1.pan ? `, bearing PAN ${party1.pan}` : ''}${party1.aadhaar ? `, Aadhaar No. ${party1.aadhaar.length <= 4 ? `XXXX-XXXX-${party1.aadhaar}` : party1.aadhaar}` : ''}${party1.address ? `, residing at ${party1.address}${party1.pincode && !party1.address.includes(party1.pincode) ? ` - ${party1.pincode}` : ''}` : ''}${party1.phone ? ` (Mob: ${party1.phone})` : ''}${party1.email ? ` (Email: ${party1.email})` : ''}, do hereby solemnly affirm and declare on oath at ${execPlace}, ${stateName} on this ${execDate} as under:`
+      );
 
       list.push({
         id: 'affidavit_deponent_intro',
@@ -785,8 +837,10 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         )
       });
     } else if (isNocDoc) {
-      const nocIntro = pickVal(legalData.preambleText) ||
-        `I, ${party1.fullName}${party1.entityType ? ` (${party1.entityType})` : ''}${party1.relativeName ? `, ${party1.relationshipType} ${party1.relativeName}` : ''}${party1.age ? `, aged ${party1.age}` : ''}${party1.pan ? `, holding PAN ${party1.pan}` : ''}${party1.address ? `, owner / authorized signatory residing at ${party1.address}${party1.pincode && !party1.address.includes(party1.pincode) ? ` - ${party1.pincode}` : ''}` : ''}${party1.phone ? ` (Mob: ${party1.phone})` : ''}, do hereby issue this No Objection Certificate at ${execPlace}, ${stateName} on this ${execDate}${nocRecipientName ? ` in favour of ${nocRecipientName}` : ''}${prop?.fullAddress ? ` in respect of premises situated at ${prop.fullAddress}` : ''}, and confirm as follows:`;
+      const nocIntro = cleanLegalProseText(
+        pickVal(legalData.preambleText) ||
+          `I, ${party1.fullName}${party1.entityType ? ` (${party1.entityType})` : ''}${party1.relativeName ? `, ${party1.relationshipType} ${party1.relativeName}` : ''}${party1.age ? `, aged ${party1.age}` : ''}${party1.pan ? `, holding PAN ${party1.pan}` : ''}${party1.address ? `, owner / authorized signatory residing at ${party1.address}${party1.pincode && !party1.address.includes(party1.pincode) ? ` - ${party1.pincode}` : ''}` : ''}${party1.phone ? ` (Mob: ${party1.phone})` : ''}, do hereby issue this No Objection Certificate at ${execPlace}, ${stateName} on this ${execDate}${nocRecipientName ? ` in favour of ${nocRecipientName}` : ''}${prop?.fullAddress ? ` in respect of premises situated at ${prop.fullAddress}` : ''}, and confirm as follows:`
+      );
 
       list.push({
         id: 'noc_issuer_intro',
@@ -798,8 +852,10 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         )
       });
     } else if (isUnilateralDoc) {
-      const declIntro = pickVal(legalData.preambleText) ||
-        `I, ${party1.fullName}${party1.entityType ? ` (${party1.entityType})` : ''}${party1.relativeName ? `, ${party1.relationshipType} ${party1.relativeName}` : ''}${party1.age ? `, aged ${party1.age}` : ''}${party1.pan ? `, PAN: ${party1.pan}` : ''}${party1.address ? `, residing at ${party1.address}${party1.pincode && !party1.address.includes(party1.pincode) ? ` - ${party1.pincode}` : ''}` : ''}${party1.phone ? `, Mobile: ${party1.phone}` : ''}${party1.email ? `, Email: ${party1.email}` : ''}, do hereby execute and declare this ${headingTitle} at ${execPlace}, ${stateName} on this ${execDate} as follows:`;
+      const declIntro = cleanLegalProseText(
+        pickVal(legalData.preambleText) ||
+          `I, ${party1.fullName}${party1.entityType ? ` (${party1.entityType})` : ''}${party1.relativeName ? `, ${party1.relationshipType} ${party1.relativeName}` : ''}${party1.age ? `, aged ${party1.age}` : ''}${party1.pan ? `, PAN: ${party1.pan}` : ''}${party1.address ? `, residing at ${party1.address}${party1.pincode && !party1.address.includes(party1.pincode) ? ` - ${party1.pincode}` : ''}` : ''}${party1.phone ? `, Mobile: ${party1.phone}` : ''}${party1.email ? `, Email: ${party1.email}` : ''}, do hereby execute and declare this ${headingTitle} at ${execPlace}, ${stateName} on this ${execDate} as follows:`
+      );
 
       list.push({
         id: 'declaration_intro',
@@ -967,32 +1023,41 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       }
     });
 
-    if (combinedTableRows.length > 0 && combinedTableRows.length <= 14) {
-      list.push({
-        id: 'particulars_table',
-        estHeight: 36 + combinedTableRows.length * 26,
-        node: (
-          <div className="pb-3 legal-keep-together">
-            <div className="text-xs font-bold uppercase tracking-wider text-slate-800 mb-1">
-              {prop ? 'Schedule of Premises & Commercial Particulars' : 'Schedule of Material Particulars'}
+    if (combinedTableRows.length > 0) {
+      const CHUNK_SIZE = 10;
+      for (let start = 0; start < combinedTableRows.length; start += CHUNK_SIZE) {
+        const chunkRows = combinedTableRows.slice(start, start + CHUNK_SIZE);
+        const chunkIdx = Math.floor(start / CHUNK_SIZE);
+        list.push({
+          id: `particulars_table_${chunkIdx}`,
+          estHeight: 36 + chunkRows.length * 26,
+          node: (
+            <div className="pb-3 legal-keep-together">
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-800 mb-1">
+                {chunkIdx === 0
+                  ? prop
+                    ? 'Schedule of Premises & Commercial Particulars'
+                    : 'Schedule of Material Particulars'
+                  : 'Schedule Particulars (Continued)'}
+              </div>
+              <table className="w-full border-collapse border border-slate-500 text-[12.5px]">
+                <tbody>
+                  {chunkRows.map((row, idx) => (
+                    <tr key={idx} className={idx < chunkRows.length - 1 ? 'border-b border-slate-300' : ''}>
+                      <td className="w-48 bg-slate-50 font-bold text-slate-800 px-2.5 py-1 border-r border-slate-400 align-top">
+                        {row.label}
+                      </td>
+                      <td className="px-2.5 py-1 text-slate-900 align-top">
+                        {row.value}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
-            <table className="w-full border-collapse border border-slate-500 text-[12.5px]">
-              <tbody>
-                {combinedTableRows.map((row, idx) => (
-                  <tr key={idx} className={idx < combinedTableRows.length - 1 ? 'border-b border-slate-300' : ''}>
-                    <td className="w-48 bg-slate-50 font-bold text-slate-800 px-2.5 py-1 border-r border-slate-400 align-top">
-                      {row.label}
-                    </td>
-                    <td className="px-2.5 py-1 text-slate-900 align-top">
-                      {row.value}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )
-      });
+          )
+        });
+      }
     }
 
     // 5. Operative Heading
@@ -1125,6 +1190,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
     // 10. Witnesses Bordered Table — RENDERED ONLY IF GENUINE WITNESS DETAILS WERE SUBMITTED
     if (witnesses.length > 0) {
+      const hasAnyWitnessContact = witnesses.some((w) => Boolean(w.address || w.phone));
       list.push({
         id: 'witnesses_signatures',
         estHeight: 44 + witnesses.length * 32,
@@ -1138,7 +1204,9 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                 <tr className="bg-slate-50 border-b border-slate-400 text-left">
                   <th className="px-2.5 py-1 border-r border-slate-300 w-10">#</th>
                   <th className="px-2.5 py-1 border-r border-slate-300">Witness Name</th>
-                  <th className="px-2.5 py-1 border-r border-slate-300">Address / Contact</th>
+                  {hasAnyWitnessContact && (
+                    <th className="px-2.5 py-1 border-r border-slate-300">Address / Contact</th>
+                  )}
                   <th className="px-2.5 py-1 w-32">Signature</th>
                 </tr>
               </thead>
@@ -1147,9 +1215,11 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                   <tr key={idx} className={idx < witnesses.length - 1 ? 'border-b border-slate-300' : ''}>
                     <td className="px-2.5 py-1.5 border-r border-slate-300 font-bold">{idx + 1}.</td>
                     <td className="px-2.5 py-1.5 border-r border-slate-300 font-semibold">{w.name}</td>
-                    <td className="px-2.5 py-1.5 border-r border-slate-300 text-slate-700">
-                      {[w.address, w.phone ? `Tel: ${w.phone}` : ''].filter(Boolean).join(' • ') || '—'}
-                    </td>
+                    {hasAnyWitnessContact && (
+                      <td className="px-2.5 py-1.5 border-r border-slate-300 text-slate-700">
+                        {[w.address, w.phone ? `Tel: ${w.phone}` : ''].filter(Boolean).join(' • ')}
+                      </td>
+                    )}
                     <td className="px-2.5 py-1.5">&nbsp;</td>
                   </tr>
                 ))}
@@ -1439,10 +1509,13 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                         uniqueDocReference={`SUBIN-${sampleStateCode}${sampleStateCode}852096${sampleIdTail}T`}
                         purchasedBy={party1.fullName}
                         description={`${rawDisplayTitle}${legalData.statutoryArticle ? ` (${legalData.statutoryArticle})` : ''}`}
-                        propertyDescription={pickVal(prop?.fullAddress, purposeOfTenancy, documentCategoryStr) || 'General Commercial / Legal Agreement Purpose'}
-                        considerationPrice={pickVal(prop?.monthlyRentOrConsideration ? `₹${prop.monthlyRentOrConsideration}/-` : '', raw.considerationAmount ? `₹${raw.considerationAmount}/-` : '') || '0 (Zero)'}
+                        propertyDescription={pickVal(prop?.fullAddress, purposeOfTenancy, documentCategoryStr)}
+                        considerationPrice={pickVal(
+                          prop?.monthlyRentOrConsideration ? `₹${prop.monthlyRentOrConsideration}/-` : '',
+                          raw.considerationAmount ? `₹${raw.considerationAmount}/-` : ''
+                        )}
                         firstParty={party1.fullName}
-                        secondParty={party2?.fullName || nocRecipientName || 'Not Applicable'}
+                        secondParty={pickVal(party2?.fullName, nocRecipientName)}
                         stampDutyPaidBy={stampDutyPaidBy || party1.fullName}
                         stampDutyAmount={safeStampDutyVal > 0 ? safeStampDutyVal : 100}
                         stateName={sampleStateName}

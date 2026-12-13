@@ -132,7 +132,8 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
   const autoFormattedIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    if (!isLegal || order.legalData?.aiFormatted || !onUpdateOrder) return;
+    const aiVersion = Number(order.legalData?.aiDraftVersion || 0);
+    if (!isLegal || (order.legalData?.aiFormatted && aiVersion >= 2) || !onUpdateOrder) return;
     if (!order.id || autoFormattedIdsRef.current.has(order.id)) return;
     autoFormattedIdsRef.current.add(order.id);
 
@@ -163,7 +164,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [order.id, isLegal, order.legalData?.aiFormatted]);
+  }, [order.id, isLegal, order.legalData?.aiFormatted, order.legalData?.aiDraftVersion]);
 
   return (
     <div className="space-y-6 pb-24 max-w-5xl mx-auto">
