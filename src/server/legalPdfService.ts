@@ -17,6 +17,7 @@ import { extractOrderQaDocument } from '../utils/qaPayloadUtils.ts';
 import {
   classifyLegalDocumentCategory,
   cleanLegalProseText,
+  collectCompleteViewQaEntries,
   deduplicateAndCleanClauses,
   extractCleanParticularsRows,
   getPartyRoleLabels,
@@ -24,6 +25,7 @@ import {
   isBannedNoiseText,
   isMissingPlaceholderValue,
   isPlatformIndemnityText,
+  isViewEntryCoveredInText,
   LegalDocumentCategory,
   ParticularsRow
 } from '../utils/legalDocumentHelpers.ts';
@@ -421,32 +423,114 @@ export async function generateLegalAgreementPdf(
           .join('; ');
       }
 
+      const leaseCommencementDate = pickVal(prop?.leaseCommencementDate, raw.leaseCommencementDate, raw.commencementDate, raw.startDate);
+      const leaseEndDate = pickVal(prop?.leaseEndDate, raw.leaseEndDate, raw.expiryDate, raw.endDate);
+      const leaseTenure = pickVal(prop?.leaseTenure, prop?.agreementDurationMonths ? `${prop.agreementDurationMonths} Months` : '', raw.leaseTenure, raw.leaseDuration);
+      const maintenanceCharges = pickVal(prop?.maintenanceCharges, raw.maintenanceCharges, raw.monthlyMaintenance);
+
       const isAffidavitDoc = docCategory === 'affidavit';
       const isNocDoc = docCategory === 'noc';
       const isDeclarationDoc = docCategory === 'declaration';
       const isUnilateralDoc = !hasValidP2 && (isAffidavitDoc || isNocDoc || isDeclarationDoc || order.legalData?.includeSecondParty === false);
 
       const submittedWitnesses = order.legalData?.includeWitnesses === false ? [] : nestedCtx.witnesses;
-      const confirmedDeclarationTexts = inspection.checkboxes
-        .filter((cb) => cb.checked && cb.label && !/^checkbox\s*\d+$/i.test(cb.label.trim()))
-        .map((cb) => cleanLegalProseText(cb.label))
-        .filter((txt) => Boolean(txt && txt.length >= 10 && !isPlatformIndemnityText(txt) && !isBannedNoiseText(txt)));
+      const viewQaEntries = collectCompleteViewQaEntries(extractOrderQaDocument(order as any, 'view').sections || []);
 
-      // Extract clean particulars rows (AI table OR full View Q&A + nested fields)
-      let particularsRows: ParticularsRow[] = [];
+      const confirmedDeclarationTexts: string[] = [];
+      const seenDeclNorm = new Set<string>();
+      const pushDeclText = (rawTxt: string) => {
+        const cleaned = cleanLegalProseText(rawTxt);
+        if (!cleaned || cleaned.length < 10 || isPlatformIndemnityText(cleaned) || isBannedNoiseText(cleaned)) return;
+        const nk = normalizePdfDedupKey(cleaned);
+        if (!nk || seenDeclNorm.has(nk)) return;
+        seenDeclNorm.add(nk);
+        confirmedDeclarationTexts.push(cleaned);
+      };
+      inspection.checkboxes
+        .filter((cb) => cb.checked && cb.label && !/^checkbox\s*\d+$/i.test(cb.label.trim()))
+        .forEach((cb) => pushDeclText(cb.label));
+      viewQaEntries
+        .filter((entry) => entry.kind === 'declaration')
+        .forEach((entry) => pushDeclText(entry.question));
+
+      // Pre-clean saved/AI clauses first so coverage reconciliation checks against them
+      let rawClausesList: Array<{ id?: string; title?: string; body?: string }> = [];
+      if (Array.isArray(order.legalData?.clauses) && order.legalData.clauses.length > 0) {
+        rawClausesList = order.legalData.clauses.map((c: any, idx: number) => ({
+          id: `ld-${idx}`,
+          title: safePdfStr(c?.title || `Clause ${idx + 1}`),
+          body: safePdfStr(c?.body || c?.text || c)
+        }));
+      } else if (Array.isArray(order.clauses) && order.clauses.length > 0) {
+        rawClausesList = order.clauses.map((c: any, idx: number) => ({
+          id: `ord-${idx}`,
+          title: safePdfStr(c?.title || `Clause ${idx + 1}`),
+          body: safePdfStr(c?.body || c?.text || c)
+        }));
+      }
+      const prebuiltAiClauses = deduplicateAndCleanClauses(rawClausesList);
+
+      // Extract clean particulars rows and reconcile 100% of View Pages 1..N (zero omissions)
+      const particularsRows: ParticularsRow[] = [];
+      const seenPartNorm = new Set<string>();
       if (Array.isArray(order.legalData?.particularsTable) && order.legalData.particularsTable.length > 0) {
-        const seen = new Set<string>();
         for (const r of order.legalData.particularsTable) {
           const lbl = cleanLegalProseText(safePdfStr(r?.label));
           const val = cleanLegalProseText(safePdfStr(r?.value));
           if (!lbl || !val || isMissingPlaceholderValue(val) || isBannedNoiseKey(lbl) || isBannedNoiseText(val) || isPlatformIndemnityText(val)) continue;
           const nl = normalizePdfDedupKey(lbl);
-          if (seen.has(nl)) continue;
-          seen.add(nl);
+          if (!nl || seenPartNorm.has(nl)) continue;
+          seenPartNorm.add(nl);
           particularsRows.push({ label: lbl, value: val });
         }
       }
-      if (particularsRows.length === 0) {
+
+      let searchableText = [
+        docTitle,
+        safePdfStr(order.legalData?.preambleText),
+        safePdfStr(order.legalData?.recital),
+        safePdfStr(order.legalData?.operativeHeading),
+        safePdfStr(order.legalData?.verificationClause),
+        safePdfStr(order.legalData?.closingStatement),
+        ...prebuiltAiClauses.map((c) => `${c.title} ${c.body}`),
+        ...particularsRows.map((r) => `${r.label}: ${r.value}`),
+        JSON.stringify(p1),
+        p2 ? JSON.stringify(p2) : '',
+        prop ? JSON.stringify(prop) : '',
+        JSON.stringify(submittedWitnesses),
+        aff ? JSON.stringify(aff) : '',
+        state,
+        duty > 0 ? String(duty) : '',
+        stampDutyPaidBy,
+        stampPaperMode,
+        nocRecipientName,
+        formattedOccupants,
+        leaseCommencementDate,
+        leaseEndDate,
+        leaseTenure,
+        maintenanceCharges,
+        purposeOfTenancy,
+        documentCategoryStr,
+        ...confirmedDeclarationTexts
+      ]
+        .filter(Boolean)
+        .join(' ');
+      let searchableNorm = normalizePdfDedupKey(searchableText);
+
+      for (const entry of viewQaEntries) {
+        if (entry.kind !== 'field') continue;
+        if (isBannedNoiseKey(entry.question) || isBannedNoiseKey(entry.key)) continue;
+        const nl = normalizePdfDedupKey(entry.question);
+        if (!nl || seenPartNorm.has(nl)) continue;
+        if (isViewEntryCoveredInText(entry, searchableText, searchableNorm)) continue;
+
+        seenPartNorm.add(nl);
+        particularsRows.push({ label: entry.question, value: entry.answer });
+        searchableText += ` ${entry.question} ${entry.answer}`;
+        searchableNorm = normalizePdfDedupKey(searchableText);
+      }
+
+      if (particularsRows.length === 0 || !order.legalData?.particularsTable?.length) {
         const alreadyCoveredNorm = new Set([
           'state', 'stateut', 'stampdutypaidby', 'stamppapermode', 'stamppaperoverride',
           'stampdutyvalue', 'stampdutyamount', 'executiondate', 'executionplace',
@@ -457,43 +541,24 @@ export async function generateLegalAgreementPdf(
           'secondpartyname', 'secondpartyfullname', 'party2name', 'firstpartyname', 'party1name',
           'landlordname', 'tenantname', 'lessorname', 'lesseename', 'deponentname'
         ]);
-        const seen = new Set<string>();
-        const pushRows = (rows: ParticularsRow[]) => {
+        const pushFallbackRows = (rows: ParticularsRow[]) => {
           for (const r of rows) {
             const nl = normalizePdfDedupKey(r.label);
-            if (!nl || seen.has(nl)) continue;
-            seen.add(nl);
+            if (!nl || seenPartNorm.has(nl)) continue;
+            const covered = isViewEntryCoveredInText(
+              { kind: 'field', pageTitle: '', key: r.label, question: r.label, answer: r.value },
+              searchableText,
+              searchableNorm
+            );
+            if (covered) continue;
+            seenPartNorm.add(nl);
             particularsRows.push(r);
+            searchableText += ` ${r.label} ${r.value}`;
+            searchableNorm = normalizePdfDedupKey(searchableText);
           }
         };
-
-        pushRows(extractCleanParticularsRows(nestedCtx.block4Entries, alreadyCoveredNorm));
-        pushRows(extractCleanParticularsRows(nestedCtx.allCleanFields, alreadyCoveredNorm));
-
-        const qaView = extractOrderQaDocument(order as any, 'view');
-        const qaFallbackFields: Array<{ key: string; label: string; value: any }> = [];
-        for (const sec of qaView.sections || []) {
-          const secNorm = normalizePdfDedupKey(sec.title);
-          if (
-            secNorm === 'orderformdetails' ||
-            secNorm === 'orderandformdetails' ||
-            secNorm === 'orderdetails' ||
-            secNorm === 'submissionoverview' ||
-            secNorm === 'ordersummary'
-          ) {
-            continue;
-          }
-          for (const item of sec.items || []) {
-            const q = cleanLegalProseText(safePdfStr(item.question));
-            const a = cleanLegalProseText(safePdfStr(item.answer));
-            if (!q || !a || isMissingPlaceholderValue(a) || isBannedNoiseKey(q) || isBannedNoiseText(a)) continue;
-            if (/^(ticked\s*\(checked\)|not\s*ticked\s*\(unchecked\)|checked|unchecked|confirmed|yes|no|true|false)$/i.test(a) && q.length >= 28) {
-              continue;
-            }
-            qaFallbackFields.push({ key: item.key || q, label: q, value: a });
-          }
-        }
-        pushRows(extractCleanParticularsRows(qaFallbackFields, alreadyCoveredNorm));
+        pushFallbackRows(extractCleanParticularsRows(nestedCtx.block4Entries, alreadyCoveredNorm));
+        pushFallbackRows(extractCleanParticularsRows(nestedCtx.allCleanFields, alreadyCoveredNorm));
       }
 
       // Embed uploaded e-Stamp image across Page 1 if available (PNG / JPEG buffer)
@@ -637,11 +702,6 @@ export async function generateLegalAgreementPdf(
       }
 
       // Recitals (Agreement WHEREAS or AI Recital)
-      const leaseCommencementDate = pickVal(prop?.leaseCommencementDate, raw.leaseCommencementDate, raw.commencementDate, raw.startDate);
-      const leaseEndDate = pickVal(prop?.leaseEndDate, raw.leaseEndDate, raw.expiryDate, raw.endDate);
-      const leaseTenure = pickVal(prop?.leaseTenure, prop?.agreementDurationMonths ? `${prop.agreementDurationMonths} Months` : '', raw.leaseTenure, raw.leaseDuration);
-      const maintenanceCharges = pickVal(prop?.maintenanceCharges, raw.maintenanceCharges, raw.monthlyMaintenance);
-
       if (prop && !isAffidavitDoc && !isNocDoc) {
         ensurePageSpace(70);
         doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text('RECITALS (WHEREAS):', activeLeft(), doc.y, { width: activeWidth() });
@@ -715,23 +775,38 @@ export async function generateLegalAgreementPdf(
       );
       doc.moveDown(0.45);
 
-      // Clauses / Statements (AI-formatted OR clean deduplicated category fallback)
-      let rawClausesList: Array<{ id?: string; title?: string; body?: string }> = [];
-      if (Array.isArray(order.legalData?.clauses) && order.legalData.clauses.length > 0) {
-        rawClausesList = order.legalData.clauses.map((c: any, idx: number) => ({
-          id: `ld-${idx}`,
-          title: safePdfStr(c?.title || `Clause ${idx + 1}`),
-          body: safePdfStr(c?.body || c?.text || c)
-        }));
-      } else if (Array.isArray(order.clauses) && order.clauses.length > 0) {
-        rawClausesList = order.clauses.map((c: any, idx: number) => ({
-          id: `ord-${idx}`,
-          title: safePdfStr(c?.title || `Clause ${idx + 1}`),
-          body: safePdfStr(c?.body || c?.text || c)
-        }));
-      }
+      // Clauses / Statements (AI-formatted reconciled with View declarations OR clean deduplicated category fallback)
+      let clausesToPrint = prebuiltAiClauses;
 
-      let clausesToPrint = deduplicateAndCleanClauses(rawClausesList);
+      if (clausesToPrint.length > 0) {
+        let coveredText = [
+          ...clausesToPrint.map((c) => `${c.title} ${c.body}`),
+          ...particularsRows.map((r) => `${r.label} ${r.value}`),
+          safePdfStr(order.legalData?.preambleText),
+          safePdfStr(order.legalData?.recital)
+        ].join(' ');
+        let coveredNorm = normalizePdfDedupKey(coveredText);
+        const extraDeclClauses: Array<{ id?: string; title?: string; body?: string }> = [];
+
+        for (const declText of confirmedDeclarationTexts) {
+          const entry = { kind: 'declaration' as const, pageTitle: '', key: declText, question: declText, answer: 'Confirmed' };
+          if (isViewEntryCoveredInText(entry, coveredText, coveredNorm)) continue;
+          const bodyStr = isAffidavitDoc && !/^(that|i)\b/i.test(declText)
+            ? `That ${declText.charAt(0).toLowerCase()}${declText.slice(1)}`
+            : declText;
+          extraDeclClauses.push({
+            id: `view-decl-${extraDeclClauses.length + 1}`,
+            title: derivePdfTopicTitle(declText, docCategory),
+            body: bodyStr
+          });
+          coveredText += ` ${bodyStr}`;
+          coveredNorm = normalizePdfDedupKey(coveredText);
+        }
+
+        if (extraDeclClauses.length > 0) {
+          clausesToPrint = deduplicateAndCleanClauses([...clausesToPrint, ...extraDeclClauses]);
+        }
+      }
 
       if (clausesToPrint.length === 0) {
         const fallbackList: Array<{ id?: string; title?: string; body?: string }> = [];

@@ -109,7 +109,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success || !data.legalData) {
-        if (forceRegenerate) {
+        if (forceRegenerate || res.status !== 503) {
           setAiFormatError(data.error || 'AI Legal formatting is currently unavailable.');
         }
         return;
@@ -152,7 +152,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
     if (
       oid &&
       currentWatchingOrder.category !== 'registration' &&
-      (!currentWatchingOrder.legalData?.aiFormatted || aiVersion < 2) &&
+      (!currentWatchingOrder.legalData?.aiFormatted || aiVersion < 3) &&
       !autoFormattedIdsRef.current.has(oid)
     ) {
       autoFormattedIdsRef.current.add(oid);

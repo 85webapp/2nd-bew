@@ -11,7 +11,7 @@
 import { GoogleGenAI, Type } from '@google/genai';
 
 const DEFAULT_GEMINI_TIMEOUT_MS = 28000;
-const CURRENT_AI_DRAFT_VERSION = 2;
+const CURRENT_AI_DRAFT_VERSION = 3;
 
 let cachedAiClient = null;
 let cachedKey = '';
@@ -92,6 +92,22 @@ function isBannedNoiseKey(key) {
     nk === 'pagenumber' ||
     nk === 'sectiontitle' ||
     nk === 'totalamountpayablepostdelivery' ||
+    nk === 'totalprice' ||
+    nk === 'totalamount' ||
+    nk === 'payableamount' ||
+    nk === 'orderamount' ||
+    nk === 'platformfee' ||
+    nk === 'servicefee' ||
+    nk === 'conveniencefee' ||
+    nk === 'totalpayable' ||
+    nk === 'amountpaid' ||
+    nk === 'paymentamount' ||
+    nk === 'paymentstatus' ||
+    nk === 'paymentid' ||
+    nk === 'submitteddate' ||
+    nk === 'submittedtime' ||
+    nk === 'submittedtimestampiso' ||
+    nk === 'submittedtimestampist' ||
     nk === 'isabove18' ||
     nk === 'above18' ||
     nk === 'filled' ||
@@ -126,7 +142,7 @@ function isBannedNoiseText(text) {
   if (isPlatformIndemnityText(s)) return true;
   if (isMissingPlaceholderValue(s)) return true;
   if (
-    /^(is\s*above\s*18|above\s*18|filled|confirmed|answer|ticked|checked|unchecked|not\s*ticked|mandatory|optional|yes|no|true|false|n\/a|na|-+|_+)$/i.test(
+    /^(is\s*above\s*18|above\s*18|filled|confirmed|answer|ticked|checked|unchecked|not\s*ticked|mandatory|optional|n\/a|na|-+|_+)$/i.test(
       s.replace(/^(covenant|affirmation)\s*\d*\s*:\s*/i, '').trim()
     )
   ) {
@@ -307,7 +323,10 @@ const AI_SKIP_KEYS = new Set([
   'allaccepted',
   'availableoptions', 'available_options', 'optiondefinitions', 'optionscatalog',
   'encryptedpayload', 'signature', 'hmac', 'hmacsignature', 'hmacverified', 'signatureverified',
-  'pagenumber', 'sectiontitle', 'totalamountpayablepostdelivery', 'isabove18', 'above18',
+  'pagenumber', 'sectiontitle', 'totalamountpayablepostdelivery', 'totalprice', 'totalamount',
+  'payableamount', 'orderamount', 'platformfee', 'servicefee', 'conveniencefee', 'totalpayable',
+  'amountpaid', 'paymentamount', 'paymentstatus', 'paymentid', 'submitteddate', 'submittedtime',
+  'submittedtimestampiso', 'submittedtimestampist', 'isabove18', 'above18',
   'filled', 'confirmed', 'answer', 'ticked', 'checked', 'selected', 'optionalfields',
   'requiredfields', 'mandatoryfields', 'fieldschema', 'fieldsmetadata', 'uischema',
   'qadocument', 'originalreceivedpayload', 'uploadedfiles', 'mediaurls'
@@ -392,52 +411,134 @@ function sanitizePayloadForAi(input, depth = 0, insideFormBlock = false) {
   return input;
 }
 
+const VIEW_CORE_PERSON_PROP_NORMS = new Set([
+  'fullname', 'name', 'firstpartyname', 'party1name', 'landlordname', 'lessorname',
+  'deponentname', 'ownername', 'sellername', 'clientname', 'disclosingpartyname',
+  'secondpartyname', 'secondpartyfullname', 'party2name', 'tenantname', 'lesseename',
+  'buyername', 'receivingpartyname', 'serviceprovidername', 'vendorname', 'applicantname',
+  'fatherhusbandname', 'fathername', 'husbandname', 'relativename', 'relationshiptype',
+  'age', 'dob', 'ageordob', 'pan', 'pannumber', 'aadhaar', 'aadhaarnumber', 'aadhaarlast4',
+  'phone', 'mobile', 'mobilenumber', 'phonenumber', 'email', 'emailid', 'address',
+  'fulladdress', 'residentialaddress', 'permanentaddress', 'pincode',
+  'state', 'stateut', 'stampdutyvalue', 'stampdutyamount', 'stamppapervalue',
+  'stampdutypaidby', 'stamppapermode', 'executiondate', 'executionplace',
+  'monthlyrent', 'rentamount', 'monthlyrentorconsideration', 'securitydeposit',
+  'depositamount', 'propertyaddress', 'scheduledpremises', 'premisesaddress',
+  'lockinperiod', 'lockinperiodmonths', 'noticeperiod', 'noticeperioddays',
+  'agreementdurationmonths', 'leasetenure', 'leaseduration', 'leasecommencementdate',
+  'leaseenddate', 'maintenancecharges', 'utilitychargesborneby', 'witnesses',
+  'witness1', 'witness2', 'witness1name', 'witness2name', 'witness1address', 'witness2address'
+]);
+
+function isViewEntryCoveredInText(entry, searchableText, searchableNorm) {
+  const qNorm = normKey(entry.question);
+  const kNorm = normKey(entry.key || entry.question);
+  if (entry.kind === 'declaration') {
+    if (searchableNorm.includes(qNorm)) return true;
+    return tokenJaccard(entry.question, searchableText) >= 0.45;
+  }
+  const aNorm = normKey(entry.answer);
+  if (!aNorm) return true;
+  const qKeywords = entry.question
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !['the', 'and', 'for', 'with', 'from', 'that', 'this', 'enter', 'select', 'name', 'details', 'detail', 'date', 'type', 'any', 'are', 'you', 'your', 'has', 'have', 'does', 'will'].includes(w));
+  const isCoreMappedKey = VIEW_CORE_PERSON_PROP_NORMS.has(kNorm) || VIEW_CORE_PERSON_PROP_NORMS.has(qNorm);
+  if (aNorm.length >= 4) {
+    const valPresent = searchableNorm.includes(aNorm);
+    if (!valPresent) return false;
+    if (aNorm.length >= 12 || isCoreMappedKey) return true;
+    if (qKeywords.length === 0) return true;
+    return qKeywords.some((kw) => searchableNorm.includes(kw));
+  }
+  if (!searchableNorm.includes(aNorm)) return false;
+  if (isCoreMappedKey) return true;
+  if (qKeywords.length >= 2) {
+    const matched = qKeywords.filter((kw) => searchableNorm.includes(kw)).length;
+    return matched >= Math.min(2, qKeywords.length);
+  }
+  return qKeywords.some((kw) => searchableNorm.includes(kw));
+}
+
 /**
- * Extracts View Q&A pages (from saved `qaDocument` edits or submitted `pages`/`Blocks`/`Sections`)
+ * Extracts View Q&A pages (from saved `qaDocument` edits or all submitted `pages`/`Blocks`/`Sections`/`formData`)
  * so serverless AI receives 100% of View screen details cleanly.
  */
 function buildCompleteViewPagesForAi(orderData) {
   const pages = [];
+  const allEntries = [];
+  const seenSig = new Set();
   const raw = orderData?.rawPayload && typeof orderData.rawPayload === 'object' ? orderData.rawPayload : orderData;
   const qaDoc = raw?.qaDocument || orderData?.qaDocument;
+
+  const pushCleanEntry = (pageTitle, rawKey, rawQ, rawAns, entries) => {
+    const q = cleanLegalProseText(String(rawQ || ''));
+    const rawA = String(rawAns ?? '').trim();
+    if (!q || !rawA) return;
+    if (isBannedNoiseKey(rawKey) || isBannedNoiseKey(q) || isPlatformIndemnityText(q) || isPlatformIndemnityText(rawA)) return;
+    if (isMissingPlaceholderValue(rawA)) return;
+    if (/^(?:not\s*ticked\s*\(unchecked\)|unchecked|not\s*ticked)$/i.test(rawA)) return;
+
+    if (/^(?:ticked\s*\(checked\)|checked|ticked|confirmed|filled)$/i.test(rawA)) {
+      if (q.length >= 14 && !/^(?:is\s*above\s*18|above\s*18)$/i.test(q)) {
+        const sig = `decl::${normKey(q)}`;
+        if (!seenSig.has(sig)) {
+          seenSig.add(sig);
+          allEntries.push({ kind: 'declaration', pageTitle, key: rawKey || q, question: q, answer: 'Confirmed' });
+          entries.push({ question: q, answer: 'Confirmed' });
+        }
+      }
+      return;
+    }
+
+    const normalizedBool = /^true$/i.test(rawA) ? 'Yes' : /^false$/i.test(rawA) ? 'No' : rawA;
+    const aClean = cleanLegalProseText(normalizedBool) || normalizedBool;
+    if (!aClean || isMissingPlaceholderValue(aClean) || isBannedNoiseText(aClean)) return;
+    const sig = `field::${normKey(q)}::${normKey(aClean)}`;
+    if (seenSig.has(sig)) return;
+    seenSig.add(sig);
+    allEntries.push({ kind: 'field', pageTitle, key: rawKey || q, question: q, answer: aClean });
+    entries.push({ question: q, answer: aClean });
+  };
 
   if (qaDoc && Array.isArray(qaDoc.sections)) {
     for (const sec of qaDoc.sections) {
       if (!sec || typeof sec !== 'object') continue;
       const title = String(sec.title || '').trim();
       const nk = normKey(title);
-      if (nk === 'submissionoverview') continue;
+      if (nk === 'submissionoverview' || /proof|consent/i.test(title)) continue;
+      const isOrderMeta = nk === 'orderformdetails' || nk === 'orderandformdetails' || nk === 'orderdetails' || nk === 'ordersummary';
       const entries = [];
       for (const it of sec.items || []) {
         if (!it || typeof it !== 'object') continue;
-        const q = cleanLegalProseText(String(it.question || ''));
-        const aRaw = String(it.answer ?? '').trim();
-        if (!q || !aRaw || isMissingPlaceholderValue(aRaw) || isBannedNoiseKey(q) || isPlatformIndemnityText(q) || isPlatformIndemnityText(aRaw)) {
-          continue;
-        }
-        const aClean = cleanLegalProseText(aRaw) || aRaw;
-        if (aClean && !isMissingPlaceholderValue(aClean)) {
-          entries.push({ question: q, answer: aClean });
-        }
+        if (isOrderMeta && normKey(it.question || '') === 'date') continue;
+        pushCleanEntry(title, String(it.key || it.question || ''), it.question, it.answer, entries);
       }
       if (entries.length > 0) pages.push({ page: title, entries });
     }
-    if (pages.length > 0) return pages;
+    if (pages.length > 0) return { pages, allEntries };
   }
 
-  // Extract from pages / Blocks / Sections if qaDocument wasn't built yet
   const orig = raw?.originalReceivedPayload && typeof raw.originalReceivedPayload === 'object' ? raw.originalReceivedPayload : {};
   const pageSources = [
     raw?.pages, raw?.formPages, raw?.wizardPages,
     orig?.pages, orig?.formPages, orig?.wizardPages,
+    raw?.documentSections?.['Main Document']?.Blocks, raw?.documentSections?.['Main Document']?.blocks,
     raw?.Blocks, raw?.blocks, orig?.Blocks, orig?.blocks,
     raw?.Sections, raw?.sections, orig?.Sections, orig?.sections,
+    raw?.formData, raw?.fields, raw?.answers, raw?.extraFields,
+    orig?.formData, orig?.fields, orig?.answers, orig?.extraFields
   ].filter(Boolean);
 
   for (const src of pageSources) {
     const arr = Array.isArray(src)
       ? src
-      : (typeof src === 'object' ? Object.entries(src).map(([k, v]) => (v && typeof v === 'object' ? { sectionName: k, ...v } : null)).filter(Boolean) : []);
+      : (typeof src === 'object'
+          ? (Object.values(src).some((v) => v && typeof v === 'object' && !Array.isArray(v))
+              ? Object.entries(src).map(([k, v]) => (v && typeof v === 'object' ? { sectionName: k, ...v } : { [k]: v }))
+              : [{ sectionName: 'Submitted Particulars', ...src }])
+          : []);
     for (const blk of arr) {
       if (!blk || typeof blk !== 'object') continue;
       const secName = String(blk.pageTitle || blk.sectionTitle || blk.title || blk.heading || blk.sectionName || blk.name || '').trim();
@@ -448,11 +549,12 @@ function buildCompleteViewPagesForAi(orderData) {
         if (Array.isArray(node)) {
           node.forEach((f) => {
             if (!f || typeof f !== 'object') return;
-            const q = cleanLegalProseText(String(f.question || f.label || f.fieldLabel || f.topic || f.title || f.name || f.key || ''));
+            const rawKey = String(f.key || f.fieldKey || f.name || f.id || '');
+            const q = String(f.question || f.label || f.fieldLabel || f.topic || f.title || f.name || f.key || '');
             const v = f.answer ?? f.value ?? f.fieldValue ?? f.selectedValue ?? f.response;
-            if (q && v !== undefined && !isMissingPlaceholderValue(v) && !isBannedNoiseKey(q)) {
-              const a = typeof v === 'boolean' ? (v ? 'Yes' : '') : cleanLegalProseText(String(v));
-              if (a && !isMissingPlaceholderValue(a)) entries.push({ question: q, answer: a });
+            if (q && v !== undefined) {
+              const strVal = typeof v === 'boolean' ? (v ? 'Yes' : 'No') : String(v);
+              pushCleanEntry(secName || `Page ${pages.length + 1}`, rawKey, q, strVal, entries);
             }
           });
         } else {
@@ -461,10 +563,10 @@ function buildCompleteViewPagesForAi(orderData) {
             if (AI_SKIP_KEYS.has(nk) || isBannedNoiseKey(k) || ['title', 'heading', 'sectionname', 'pagetitle', 'sectiontitle'].includes(nk)) continue;
             if (['fields', 'items', 'rows', 'questions', 'qa', 'entries', 'inputs'].includes(nk)) {
               inspectNode(v);
-            } else if (v !== null && v !== undefined && typeof v !== 'object' && typeof v !== 'boolean') {
-              const q = cleanLegalProseText(k.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' '));
-              const a = cleanLegalProseText(String(v));
-              if (q && a && !isMissingPlaceholderValue(a)) entries.push({ question: q, answer: a });
+            } else if (v !== null && v !== undefined && typeof v !== 'object') {
+              const q = k.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ');
+              const strVal = typeof v === 'boolean' ? (v ? 'Yes' : 'No') : String(v);
+              pushCleanEntry(secName || `Page ${pages.length + 1}`, k, q, strVal, entries);
             }
           }
         }
@@ -474,10 +576,9 @@ function buildCompleteViewPagesForAi(orderData) {
         pages.push({ page: secName || `Page ${pages.length + 1}`, entries });
       }
     }
-    if (pages.length > 0) break;
   }
 
-  return pages;
+  return { pages, allEntries };
 }
 
 function extractAiPresenceAndContext(orderData) {
@@ -643,7 +744,8 @@ function buildCategoryBlueprintInstruction(category) {
 - documentTitle: Specific uppercase NOC title (e.g., "LANDLORD NO OBJECTION CERTIFICATE FOR BUSINESS & GST REGISTRATION").
 - preambleText: Formal opening weaving ONLY non-empty issuer/premises/applicant details: "TO WHOMSOEVER IT MAY CONCERN — I, [Owner Name], owner/lawful holder of premises situated at [Address], do hereby state and confirm that I have no objection to [Applicant/Business Name] using the said premises for [Purpose]..."
 - operativeHeading: "TERMS & CONDITIONS OF NO OBJECTION:"
-- clauses: 5 to 8 clean, spotless conditions & validity clauses covering authority, permitted scope, statutory/GST compliance, utilities, revocation/validity, and jurisdiction.
+- clauses: Clean, spotless numbered conditions & validity clauses (6 to 15+ as needed) incorporating 100% of every non-empty submitted View detail, authority, permitted scope, statutory/GST compliance, utilities, revocation/validity, and jurisdiction.
+- particularsTable: Clean { label, value } rows summarizing ALL submitted factual details across View pages.
 - verificationClause: "".
 - includeSecondParty MUST be false.`;
     case 'declaration':
@@ -651,7 +753,8 @@ function buildCategoryBlueprintInstruction(category) {
 - documentTitle: Formal uppercase Declaration / Release title matching the exact transaction.
 - preambleText: Authoritative Declarant opening weaving ONLY submitted non-empty identifiers.
 - operativeHeading: "NOW THIS DECLARATION RECORDS AND CONFIRMS AS FOLLOWS:"
-- clauses: 5 to 9 crisp, polished operative paragraphs capturing 100% of every submitted View detail.`;
+- clauses: Crisp, polished operative paragraphs (6 to 18+ as needed) capturing 100% of every submitted View detail across ALL pages.
+- particularsTable: Clean { label, value } rows summarizing ALL submitted factual details across View pages.`;
     case 'agreement':
     default:
       return `MANDATORY INSTRUMENT CATEGORY: FORMAL INDIAN LEGAL AGREEMENT / DEED
@@ -660,7 +763,7 @@ function buildCategoryBlueprintInstruction(category) {
 - preambleText: Formal execution header naming Place, Date, Stamp Duty (only if > 0), Paid By (only if submitted), and Parties cleanly.
 - recital: Clean "WHEREAS" recitals explaining the transaction using verified submitted facts.
 - operativeHeading: "NOW THEREFORE THIS AGREEMENT WITNESSETH AND IT IS HEREBY MUTUALLY AGREED AS UNDER:"
-- clauses: 6 to 11 substantive numbered legal clauses incorporating 100% of every non-empty submitted View detail — NEVER repeat the same covenant twice.
+- clauses: Generate ALL necessary numbered legal clauses (8 to 22+ clauses if multiple pages were submitted) incorporating 100% of EVERY single non-empty detail across Page 1, Page 2, Page 3, Page 4, Page 5, Page 6, Page 7+, Yes/No options, financial terms, dates, property/asset/service terms, and governing law. NEVER drop or summarize away any submitted View field!
 - particularsTable: Clean array of { label, value } pairs for ALL substantive asset/gadget/vehicle/property/financial/service particulars (never missing/N/A rows).
 - verificationClause: "".`;
   }
@@ -701,7 +804,7 @@ export async function structureLegalDraftWithGemini(orderData, options = {}) {
   }
 
   const presence = extractAiPresenceAndContext(orderData);
-  const viewPages = buildCompleteViewPagesForAi(orderData);
+  const { pages: viewPages, allEntries: allViewEntries } = buildCompleteViewPagesForAi(orderData);
   const sanitizedInput = sanitizePayloadForAi(orderData) || {};
   const categoryBlueprint = buildCategoryBlueprintInstruction(presence.docCategory);
 
@@ -710,9 +813,10 @@ export async function structureLegalDraftWithGemini(orderData, options = {}) {
 ${categoryBlueprint}
 
 MANDATORY DATA COMPLETENESS & LANGUAGE PERFECTION RULES:
-1. INCORPORATE 100% OF VIEW FORM DETAILS:
-   - Combine every non-empty detail from \`completeViewFormPages\` (including admin edits), \`confirmedDeclarations\`, and \`submittedOrderPayload\`.
-2. STRICT ZERO-MISSING-FIELD / ZERO-PLACEHOLDER RULE (HIGHEST PRIORITY):
+1. ZERO OMISSION — INCORPORATE 100% OF VIEW FORM DETAILS (PAGE 1 THROUGH LAST PAGE):
+   - Combine EVERY non-empty detail from \`completeViewFormPages\` (Page 1, Page 2, Page 3, Page 4, Page 5, Page 6, Page 7+, including admin edits), \`confirmedDeclarations\`, and \`submittedOrderPayload\`.
+   - Exclude ONLY: Proof logs / Consent Proof / Platform Indemnity, Customer Billing Total (\`Total Price\` / platform order fee), raw UI flags, and missing/blank fields.
+2. STRICT ZERO-MISSING-FIELD / ZERO-PLACEHOLDER RULE:
    - NEVER output "Not Provided", "Not Applicable", "Not Mentioned", "Not Specified", "Not Available", "N/A", "TBD", "Unknown", "None", "Nil", "____", or "[Insert ...]".
    - If any field is unsubmitted/absent, SEAMLESSLY OMIT that phrase so every sentence reads naturally and grammatically intact.
 3. SPOTLESS SPELLING, GRAMMAR & AUTHENTIC INDIAN LEGAL PROSE:
@@ -738,7 +842,7 @@ MANDATORY DATA COMPLETENESS & LANGUAGE PERFECTION RULES:
     submittedOrderPayload: sanitizedInput,
   };
 
-  const prompt = `Draft the complete, court-ready Indian ${presence.docCategory.toUpperCase()} document in structured JSON combining 100% of verified submitted details below, with spotless grammar and ZERO missing-field text or placeholders:\n\n${JSON.stringify(promptPayload, null, 2)}`;
+  const prompt = `Draft the complete, court-ready Indian ${presence.docCategory.toUpperCase()} document in structured JSON combining 100% of verified submitted details from ALL pages in \`completeViewFormPages\` below, omitting ONLY Proof logs, customer billing total, and missing/blank fields:\n\n${JSON.stringify(promptPayload, null, 2)}`;
 
   const timeoutMs = Math.max(2500, Number(options.timeoutMs) || DEFAULT_GEMINI_TIMEOUT_MS);
   const modelsToTry = options.singleAttempt ? ['gemini-4-hydrogen'] : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
@@ -875,6 +979,56 @@ MANDATORY DATA COMPLETENESS & LANGUAGE PERFECTION RULES:
         ? cleanLegalProseText(String(parsed.verificationClause || ''))
         : '';
 
+    const searchableParts = [
+      String(parsed.documentTitle || ''),
+      cleanPreamble,
+      cleanRecital,
+      cleanOpHeading,
+      cleanVerification,
+      closingText,
+      ...aiClauses.map((c) => `${c.title} ${c.body}`),
+      ...cleanedParticulars.map((r) => `${r.label}: ${r.value}`),
+      JSON.stringify(existingLegal.party1 || orderData.party1 || {}),
+      JSON.stringify(existingLegal.party2 || orderData.party2 || {}),
+      JSON.stringify(existingLegal.propertyDetails || orderData.propertyDetails || {}),
+      JSON.stringify(presence.submittedWitnesses || []),
+      String(orderData.state || existingLegal.state || ''),
+      String(orderData.stampDutyValue || existingLegal.stampDutyAmount || ''),
+      String(orderData.stampDutyPaidBy || '')
+    ];
+    let searchableText = searchableParts.join(' ');
+    let searchableNorm = normKey(searchableText);
+
+    const extraDeclClauses = [];
+    const seenTableLabels = new Set(cleanedParticulars.map((r) => normKey(r.label)));
+
+    for (const entry of allViewEntries) {
+      if (isViewEntryCoveredInText(entry, searchableText, searchableNorm)) continue;
+      if (entry.kind === 'declaration') {
+        const bodyTxt =
+          presence.docCategory === 'affidavit' && !/^(that|i)\b/i.test(entry.question)
+            ? `That ${entry.question.charAt(0).toLowerCase()}${entry.question.slice(1)}`
+            : entry.question;
+        extraDeclClauses.push({
+          id: `view-decl-${extraDeclClauses.length + 1}`,
+          title: 'Confirmed Undertaking & Declaration',
+          body: bodyTxt
+        });
+        searchableText += ` ${bodyTxt}`;
+        searchableNorm = normKey(searchableText);
+      } else {
+        const lblNorm = normKey(entry.question);
+        if (!seenTableLabels.has(lblNorm)) {
+          seenTableLabels.add(lblNorm);
+          cleanedParticulars.push({ label: entry.question, value: entry.answer });
+          searchableText += ` ${entry.question} ${entry.answer}`;
+          searchableNorm = normKey(searchableText);
+        }
+      }
+    }
+
+    const mergedAiClauses = deduplicateAndCleanClauses([...aiClauses, ...extraDeclClauses]);
+
     const nextLegalData = {
       ...existingLegal,
       documentTitle: cleanLegalProseText(String(parsed.documentTitle || existingLegal.documentTitle || orderData.formName || 'Legal Document')),
@@ -894,7 +1048,7 @@ MANDATORY DATA COMPLETENESS & LANGUAGE PERFECTION RULES:
       includePropertySchedule: finalIncludePropertySchedule,
       includeWitnesses: finalIncludeWitnesses,
       ...(finalIncludeWitnesses ? { witnesses: presence.submittedWitnesses } : { witnesses: [] }),
-      clauses: aiClauses.length > 0 ? aiClauses : deduplicateAndCleanClauses(existingLegal.clauses || []),
+      clauses: mergedAiClauses.length > 0 ? mergedAiClauses : deduplicateAndCleanClauses(existingLegal.clauses || []),
       aiFormatted: true,
       aiDraftVersion: CURRENT_AI_DRAFT_VERSION,
       aiModel: usedModel,

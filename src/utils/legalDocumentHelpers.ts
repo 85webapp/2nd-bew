@@ -58,6 +58,22 @@ export function isBannedNoiseKey(key: string): boolean {
     nk === 'pagenumber' ||
     nk === 'sectiontitle' ||
     nk === 'totalamountpayablepostdelivery' ||
+    nk === 'totalprice' ||
+    nk === 'totalamount' ||
+    nk === 'payableamount' ||
+    nk === 'orderamount' ||
+    nk === 'platformfee' ||
+    nk === 'servicefee' ||
+    nk === 'conveniencefee' ||
+    nk === 'totalpayable' ||
+    nk === 'amountpaid' ||
+    nk === 'paymentamount' ||
+    nk === 'paymentstatus' ||
+    nk === 'paymentid' ||
+    nk === 'submitteddate' ||
+    nk === 'submittedtime' ||
+    nk === 'submittedtimestampiso' ||
+    nk === 'submittedtimestampist' ||
     nk === 'isabove18' ||
     nk === 'above18' ||
     nk === 'filled' ||
@@ -112,9 +128,9 @@ export function isBannedNoiseText(text: string): boolean {
   if (isPlatformIndemnityText(s)) return true;
   if (isMissingPlaceholderValue(s)) return true;
 
-  // Bare status/metadata tokens that have no legal substance
+  // Bare status/metadata tokens that have no legal substance (keep valid Yes/No form answers!)
   if (
-    /^(is\s*above\s*18|above\s*18|filled|confirmed|answer|ticked|checked|unchecked|not\s*ticked|mandatory|optional|yes|no|true|false|n\/a|na|-+|_+)$/i.test(
+    /^(is\s*above\s*18|above\s*18|filled|confirmed|answer|ticked|checked|unchecked|not\s*ticked|mandatory|optional|n\/a|na|-+|_+)$/i.test(
       s.replace(/^(covenant|affirmation)\s*\d*\s*:\s*/i, '').trim()
     )
   ) {
@@ -521,3 +537,150 @@ export function extractCleanParticularsRows(
 
   return rows;
 }
+
+export interface ViewQaEntry {
+  kind: 'field' | 'declaration';
+  pageTitle: string;
+  key: string;
+  question: string;
+  answer: string;
+}
+
+const VIEW_CORE_PERSON_PROP_NORMS = new Set([
+  'fullname', 'name', 'firstpartyname', 'party1name', 'landlordname', 'lessorname',
+  'deponentname', 'ownername', 'sellername', 'clientname', 'disclosingpartyname',
+  'secondpartyname', 'secondpartyfullname', 'party2name', 'tenantname', 'lesseename',
+  'buyername', 'receivingpartyname', 'serviceprovidername', 'vendorname', 'applicantname',
+  'fatherhusbandname', 'fathername', 'husbandname', 'relativename', 'relationshiptype',
+  'age', 'dob', 'ageordob', 'pan', 'pannumber', 'aadhaar', 'aadhaarnumber', 'aadhaarlast4',
+  'phone', 'mobile', 'mobilenumber', 'phonenumber', 'email', 'emailid', 'address',
+  'fulladdress', 'residentialaddress', 'permanentaddress', 'pincode',
+  'state', 'stateut', 'stampdutyvalue', 'stampdutyamount', 'stamppapervalue',
+  'stampdutypaidby', 'stamppapermode', 'executiondate', 'executionplace',
+  'monthlyrent', 'rentamount', 'monthlyrentorconsideration', 'securitydeposit',
+  'depositamount', 'propertyaddress', 'scheduledpremises', 'premisesaddress',
+  'lockinperiod', 'lockinperiodmonths', 'noticeperiod', 'noticeperioddays',
+  'agreementdurationmonths', 'leasetenure', 'leaseduration', 'leasecommencementdate',
+  'leaseenddate', 'maintenancecharges', 'utilitychargesborneby', 'witnesses',
+  'witness1', 'witness2', 'witness1name', 'witness2name', 'witness1address', 'witness2address'
+]);
+
+/**
+ * Extracts 100% of substantive View Q&A details across Page 1..N,
+ * excluding ONLY Proof logs, platform indemnity, customer fee totals, and missing/placeholder answers.
+ */
+export function collectCompleteViewQaEntries(
+  sections: Array<{ title?: string; items?: Array<{ key?: string; question?: string; answer?: string }> }>
+): ViewQaEntry[] {
+  const results: ViewQaEntry[] = [];
+  const seenSig = new Set<string>();
+
+  for (const sec of sections || []) {
+    if (!sec || typeof sec !== 'object') continue;
+    const pageTitle = String(sec.title || '').trim();
+    const secNorm = normStr(pageTitle);
+    if (secNorm === 'submissionoverview' || /proof|consent/i.test(pageTitle)) continue;
+
+    const isOrderMetaSec =
+      secNorm === 'orderformdetails' ||
+      secNorm === 'orderandformdetails' ||
+      secNorm === 'orderdetails' ||
+      secNorm === 'ordersummary';
+
+    for (const item of sec.items || []) {
+      if (!item || typeof item !== 'object') continue;
+      const rawKey = String(item.key || '').trim();
+      const qClean = cleanLegalProseText(String(item.question || ''));
+      const rawA = String(item.answer ?? '').trim();
+      if (!qClean || !rawA) continue;
+
+      if (isOrderMetaSec && (normStr(qClean) === 'date' || isBannedNoiseKey(rawKey || qClean))) {
+        continue;
+      }
+      if (isBannedNoiseKey(rawKey) || isBannedNoiseKey(qClean)) continue;
+      if (isPlatformIndemnityText(qClean) || isPlatformIndemnityText(rawA)) continue;
+      if (isMissingPlaceholderValue(rawA)) continue;
+
+      if (/^(?:not\s*ticked\s*\(unchecked\)|unchecked|not\s*ticked)$/i.test(rawA)) {
+        continue;
+      }
+
+      if (/^(?:ticked\s*\(checked\)|checked|ticked|confirmed|filled)$/i.test(rawA)) {
+        if (qClean.length >= 14 && !/^(?:is\s*above\s*18|above\s*18)$/i.test(qClean)) {
+          const sig = `decl::${normStr(qClean)}`;
+          if (!seenSig.has(sig)) {
+            seenSig.add(sig);
+            results.push({ kind: 'declaration', pageTitle, key: rawKey || qClean, question: qClean, answer: 'Confirmed' });
+          }
+        }
+        continue;
+      }
+
+      const normalizedBool = /^true$/i.test(rawA) ? 'Yes' : /^false$/i.test(rawA) ? 'No' : rawA;
+      const aClean = cleanLegalProseText(normalizedBool) || normalizedBool;
+      if (!aClean || isMissingPlaceholderValue(aClean) || isBannedNoiseText(aClean)) continue;
+
+      const sig = `field::${normStr(qClean)}::${normStr(aClean)}`;
+      if (seenSig.has(sig)) continue;
+      seenSig.add(sig);
+
+      results.push({
+        kind: 'field',
+        pageTitle,
+        key: rawKey || qClean,
+        question: qClean,
+        answer: aClean
+      });
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Checks whether a View Q&A item is already meaningfully represented in the rendered/AI text,
+ * preventing loss of any Page 1..N field while avoiding unnecessary duplication of core fields.
+ */
+export function isViewEntryCoveredInText(
+  entry: ViewQaEntry,
+  searchableText: string,
+  searchableNorm: string
+): boolean {
+  const qNorm = normStr(entry.question);
+  const kNorm = normStr(entry.key);
+
+  if (entry.kind === 'declaration') {
+    if (searchableNorm.includes(qNorm)) return true;
+    return tokenJaccard(entry.question, searchableText) >= 0.45;
+  }
+
+  const aNorm = normStr(entry.answer);
+  if (!aNorm) return true;
+
+  // Meaningful keywords from the question (length >= 3)
+  const qKeywords = entry.question
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !['the', 'and', 'for', 'with', 'from', 'that', 'this', 'enter', 'select', 'name', 'details', 'detail', 'date', 'type', 'any', 'are', 'you', 'your', 'has', 'have', 'does', 'will'].includes(w));
+
+  const isCoreMappedKey = VIEW_CORE_PERSON_PROP_NORMS.has(kNorm) || VIEW_CORE_PERSON_PROP_NORMS.has(qNorm);
+
+  if (aNorm.length >= 4) {
+    const valPresent = searchableNorm.includes(aNorm);
+    if (!valPresent) return false;
+    if (aNorm.length >= 12 || isCoreMappedKey) return true;
+    if (qKeywords.length === 0) return true;
+    return qKeywords.some((kw) => searchableNorm.includes(kw));
+  }
+
+  // Short answers like "Yes", "No", "2", "6": only count as covered if BOTH the answer token and question topic appear
+  if (!searchableNorm.includes(aNorm)) return false;
+  if (isCoreMappedKey) return true;
+  if (qKeywords.length >= 2) {
+    const matched = qKeywords.filter((kw) => searchableNorm.includes(kw)).length;
+    return matched >= Math.min(2, qKeywords.length);
+  }
+  return qKeywords.some((kw) => searchableNorm.includes(kw));
+}
+

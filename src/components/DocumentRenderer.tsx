@@ -19,6 +19,7 @@ import { extractOrderQaDocument } from '../utils/qaPayloadUtils';
 import {
   classifyLegalDocumentCategory,
   cleanLegalProseText,
+  collectCompleteViewQaEntries,
   deduplicateAndCleanClauses,
   extractCleanParticularsRows,
   getPartyRoleLabels,
@@ -26,6 +27,7 @@ import {
   isBannedNoiseText,
   isMissingPlaceholderValue,
   isPlatformIndemnityText,
+  isViewEntryCoveredInText,
   LegalDocumentCategory,
   ParticularsRow
 } from '../utils/legalDocumentHelpers';
@@ -390,88 +392,82 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     return nestedCtx.witnesses;
   }, [legalData.includeWitnesses, nestedCtx.witnesses]);
 
+  const rawFormData = useMemo(() => {
+    const fd = safeObj(raw.formData);
+    if (Object.keys(fd).length > 0) return fd;
+    const fl = safeObj(raw.fields);
+    if (Object.keys(fl).length > 0) return fl;
+    return safeObj(raw.answers);
+  }, [raw]);
+
+  const p2Raw = safeObj(legalData.party2);
+  const rawOccupants = p2Raw.occupantDetails ?? raw.occupantDetails ?? raw.familyMemberDetails ?? raw.occupants ?? rawFormData.occupantDetails;
+  const formattedOccupants = useMemo(() => {
+    if (!rawOccupants) return '';
+    if (typeof rawOccupants === 'string') return rawOccupants.trim();
+    if (Array.isArray(rawOccupants)) {
+      return rawOccupants
+        .map((occ: any, idx: number) => {
+          if (typeof occ === 'string') return occ;
+          if (occ && typeof occ === 'object') {
+            const parts = [safeStr(occ.name || occ.fullName, `Occupant ${idx + 1}`)];
+            if (occ.relationship || occ.relation) parts.push(`(${safeStr(occ.relationship || occ.relation)})`);
+            if (occ.age) parts.push(`Age: ${safeStr(occ.age)}`);
+            if (occ.idNumber || occ.aadhaar) parts.push(`ID: ${safeStr(occ.idNumber || occ.aadhaar)}`);
+            return parts.join(' ');
+          }
+          return '';
+        })
+        .filter(Boolean)
+        .join('; ');
+    }
+    return safeStr(rawOccupants);
+  }, [rawOccupants]);
+
+  const leaseCommencementDate = pickVal(rawProp.leaseCommencementDate, raw.leaseCommencementDate, raw.commencementDate, raw.startDate, rawFormData.leaseCommencementDate);
+  const leaseEndDate = pickVal(rawProp.leaseEndDate, raw.leaseEndDate, raw.expiryDate, raw.endDate, rawFormData.leaseEndDate);
+  const leaseTenure = pickVal(rawProp.leaseTenure, prop?.agreementDurationMonths ? `${prop.agreementDurationMonths} Months` : '', raw.leaseTenure, raw.leaseDuration);
+  const maintenanceCharges = pickVal(rawProp.maintenanceCharges, raw.maintenanceCharges, raw.monthlyMaintenance, rawFormData.maintenanceCharges);
+  const purposeOfTenancy = pickVal(raw.purposeOfTenancy, raw.specificPurpose, raw.tenancyPurpose, rawFormData.purposeOfTenancy);
+  const documentCategoryStr = pickVal(nestedCtx.documentCategory, raw.documentCategory, raw.rentCategory, raw.leaseCategory, rawFormData.documentCategory, prop?.premisesType);
+  const stampPaperMode = pickVal(nestedCtx.stampPaperMode, raw.stampPaperMode, raw.stampProcurementMode, raw.procurementMode, rawFormData.stampPaperMode);
+  const stampDutyPaidBy = pickVal(nestedCtx.stampDutyPaidBy, order?.stampDutyPaidBy, raw.stampDutyPaidBy, stampData?.stampDutyPaidBy, rawFormData.stampDutyPaidBy);
+
+  const safeOrderId = safeStr(order?.id, 'CTC-ORDER');
+  const safeStampDutyVal = Number(nestedCtx.stampDutyValue ?? order?.stampDutyValue ?? legalData.stampDutyAmount ?? 0) || 0;
+
+  // Complete Page 1..N View Q&A entries (keeps valid Yes/No, strips only Proof logs, Total Price, and missing placeholders)
+  const viewQaEntries = useMemo(
+    () => collectCompleteViewQaEntries(extractOrderQaDocument(order, 'view').sections || []),
+    [order]
+  );
+
   // Checked non-noise declarations ONLY (never platform clickwrap indemnity, never Is Above18/Filled/Confirmed)
   const confirmedDeclarationTexts = useMemo(() => {
-    return inspection.checkboxes
-      .filter((cb) => cb.checked && cb.label && !/^checkbox\s*\d+$/i.test(cb.label.trim()))
-      .map((cb) => cleanLegalProseText(cb.label))
-      .filter((txt) => Boolean(txt && txt.length >= 10 && !isPlatformIndemnityText(txt) && !isBannedNoiseText(txt)));
-  }, [inspection.checkboxes]);
-
-  // Clean Material Particulars Rows (Brand, Model, Serial/IMEI, Old/New Name, Business Name, Premises, View Pages 1..N)
-  const particularsRows = useMemo<ParticularsRow[]>(() => {
-    // Prefer AI-curated particularsTable when available
-    if (Array.isArray(legalData.particularsTable) && legalData.particularsTable.length > 0) {
-      const cleanedAiRows: ParticularsRow[] = [];
-      const seen = new Set<string>();
-      for (const r of legalData.particularsTable) {
-        const lbl = cleanLegalProseText(safeStr(r?.label));
-        const val = cleanLegalProseText(safeStr(r?.value));
-        if (!lbl || !val || isMissingPlaceholderValue(val) || isBannedNoiseKey(lbl) || isBannedNoiseText(val) || isPlatformIndemnityText(val)) continue;
-        const nl = normalizeDedupKey(lbl);
-        if (seen.has(nl)) continue;
-        seen.add(nl);
-        cleanedAiRows.push({ label: lbl, value: val });
-      }
-      if (cleanedAiRows.length > 0) return cleanedAiRows;
-    }
-
-    const alreadyCoveredNorm = new Set([
-      'state', 'stateut', 'stampdutypaidby', 'stamppapermode', 'stamppaperoverride',
-      'stampdutyvalue', 'stampdutyamount', 'executiondate', 'executionplace',
-      'verificationdate', 'verificationplace', 'fullname', 'name', 'entitytype',
-      'fatherhusbandname', 'relativename', 'relationshiptype', 'age', 'dob', 'ageordob',
-      'pan', 'pannumber', 'aadhaar', 'aadhaarnumber', 'aadhaarlast4', 'phone', 'mobile',
-      'email', 'address', 'fulladdress', 'pincode', 'witnesses', 'witness1', 'witness2',
-      'secondpartyname', 'secondpartyfullname', 'party2name', 'firstpartyname', 'party1name',
-      'landlordname', 'tenantname', 'lessorname', 'lesseename', 'deponentname'
-    ]);
-
-    const mergedRows: ParticularsRow[] = [];
-    const seen = new Set<string>();
-    const pushRows = (rows: ParticularsRow[]) => {
-      for (const r of rows) {
-        const nl = normalizeDedupKey(r.label);
-        if (!nl || seen.has(nl)) continue;
-        seen.add(nl);
-        mergedRows.push(r);
-      }
+    const out: string[] = [];
+    const seenNorm = new Set<string>();
+    const addText = (rawTxt: string) => {
+      const cleaned = cleanLegalProseText(rawTxt);
+      if (!cleaned || cleaned.length < 10 || isPlatformIndemnityText(cleaned) || isBannedNoiseText(cleaned)) return;
+      const nk = normalizeDedupKey(cleaned);
+      if (!nk || seenNorm.has(nk)) return;
+      seenNorm.add(nk);
+      out.push(cleaned);
     };
 
-    pushRows(extractCleanParticularsRows(nestedCtx.block4Entries, alreadyCoveredNorm));
-    pushRows(extractCleanParticularsRows(nestedCtx.allCleanFields, alreadyCoveredNorm));
+    inspection.checkboxes
+      .filter((cb) => cb.checked && cb.label && !/^checkbox\s*\d+$/i.test(cb.label.trim()))
+      .forEach((cb) => addText(cb.label));
 
-    // Also include all clean View Q&A page items so 100% of View details carry into fallback formats
-    const qaView = extractOrderQaDocument(order, 'view');
-    const qaFallbackFields: Array<{ key: string; label: string; value: any }> = [];
-    for (const sec of qaView.sections || []) {
-      const secNorm = normalizeDedupKey(sec.title);
-      if (
-        secNorm === 'orderformdetails' ||
-        secNorm === 'orderandformdetails' ||
-        secNorm === 'orderdetails' ||
-        secNorm === 'submissionoverview' ||
-        secNorm === 'ordersummary'
-      ) {
-        continue;
-      }
-      for (const item of sec.items || []) {
-        const q = cleanLegalProseText(safeStr(item.question));
-        const a = cleanLegalProseText(safeStr(item.answer));
-        if (!q || !a || isMissingPlaceholderValue(a) || isBannedNoiseKey(q) || isBannedNoiseText(a)) continue;
-        if (/^(ticked\s*\(checked\)|not\s*ticked\s*\(unchecked\)|checked|unchecked|confirmed|yes|no|true|false)$/i.test(a) && q.length >= 28) {
-          continue;
-        }
-        qaFallbackFields.push({ key: item.key || q, label: q, value: a });
-      }
-    }
-    pushRows(extractCleanParticularsRows(qaFallbackFields, alreadyCoveredNorm));
+    viewQaEntries
+      .filter((entry) => entry.kind === 'declaration')
+      .forEach((entry) => addText(entry.question));
 
-    return mergedRows;
-  }, [order, legalData.particularsTable, nestedCtx.block4Entries, nestedCtx.allCleanFields]);
+    return out;
+  }, [inspection.checkboxes, viewQaEntries]);
 
-  // Formal Clauses: AI-drafted OR clean category-aware fallback (strictly deduplicated & sanitized)
-  const clauses = useMemo(() => {
+  // Pre-cleaned AI / saved clauses (used both for coverage reconciliation and rendering)
+  const prebuiltAiClauses = useMemo(() => {
     const rawClauses = legalData.clauses;
     let parsedList = safeArr(rawClauses);
 
@@ -483,25 +479,162 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         .map((line, idx) => ({ id: `str-clause-${idx}`, title: `Clause ${idx + 1}`, body: line }));
     }
 
-    if (parsedList.length > 0) {
-      const mapped = parsedList
-        .map((c: any, idx: number) => {
-          if (typeof c === 'string') {
-            return { id: `c-${idx}`, title: `Clause ${idx + 1}`, body: c };
-          }
-          if (c && typeof c === 'object') {
-            return {
-              id: safeStr(c.id, `c-${idx}`),
-              title: safeStr(c.title || c.heading || c.name, `Clause ${idx + 1}`),
-              body: safeStr(c.body || c.text || c.content || c.description)
-            };
-          }
-          return null;
-        })
-        .filter((c): c is { id: string; title: string; body: string } => Boolean(c && (c.title || c.body)));
+    if (parsedList.length === 0) return [];
+    const mapped = parsedList
+      .map((c: any, idx: number) => {
+        if (typeof c === 'string') {
+          return { id: `c-${idx}`, title: `Clause ${idx + 1}`, body: c };
+        }
+        if (c && typeof c === 'object') {
+          return {
+            id: safeStr(c.id, `c-${idx}`),
+            title: safeStr(c.title || c.heading || c.name, `Clause ${idx + 1}`),
+            body: safeStr(c.body || c.text || c.content || c.description)
+          };
+        }
+        return null;
+      })
+      .filter((c): c is { id: string; title: string; body: string } => Boolean(c && (c.title || c.body)));
 
-      const cleaned = deduplicateAndCleanClauses(mapped);
-      if (cleaned.length > 0) return cleaned;
+    return deduplicateAndCleanClauses(mapped);
+  }, [legalData.clauses]);
+
+  // Clean Material Particulars Rows reconciled against 100% of View Pages 1..N (zero omissions)
+  const particularsRows = useMemo<ParticularsRow[]>(() => {
+    const mergedRows: ParticularsRow[] = [];
+    const seen = new Set<string>();
+
+    if (Array.isArray(legalData.particularsTable) && legalData.particularsTable.length > 0) {
+      for (const r of legalData.particularsTable) {
+        const lbl = cleanLegalProseText(safeStr(r?.label));
+        const val = cleanLegalProseText(safeStr(r?.value));
+        if (!lbl || !val || isMissingPlaceholderValue(val) || isBannedNoiseKey(lbl) || isBannedNoiseText(val) || isPlatformIndemnityText(val)) continue;
+        const nl = normalizeDedupKey(lbl);
+        if (!nl || seen.has(nl)) continue;
+        seen.add(nl);
+        mergedRows.push({ label: lbl, value: val });
+      }
+    }
+
+    let searchableText = [
+      rawDisplayTitle,
+      safeStr(legalData.preambleText),
+      safeStr(legalData.recital),
+      safeStr(legalData.operativeHeading),
+      safeStr(legalData.verificationClause),
+      safeStr(legalData.closingStatement),
+      ...prebuiltAiClauses.map((c) => `${c.title} ${c.body}`),
+      ...mergedRows.map((r) => `${r.label}: ${r.value}`),
+      JSON.stringify(party1),
+      party2 ? JSON.stringify(party2) : '',
+      prop ? JSON.stringify(prop) : '',
+      JSON.stringify(witnesses),
+      affidavit ? JSON.stringify(affidavit) : '',
+      safeStr(legalData.state),
+      safeStampDutyVal > 0 ? String(safeStampDutyVal) : '',
+      stampDutyPaidBy,
+      stampPaperMode,
+      nocRecipientName,
+      formattedOccupants,
+      leaseCommencementDate,
+      leaseEndDate,
+      leaseTenure,
+      maintenanceCharges,
+      purposeOfTenancy,
+      documentCategoryStr,
+      ...confirmedDeclarationTexts
+    ]
+      .filter(Boolean)
+      .join(' ');
+    let searchableNorm = normalizeDedupKey(searchableText);
+
+    // Reconcile EVERY filled View Page 1..N field so nothing shown in View gets lost
+    for (const entry of viewQaEntries) {
+      if (entry.kind !== 'field') continue;
+      if (isBannedNoiseKey(entry.question) || isBannedNoiseKey(entry.key)) continue;
+      const nl = normalizeDedupKey(entry.question);
+      if (!nl || seen.has(nl)) continue;
+      if (isViewEntryCoveredInText(entry, searchableText, searchableNorm)) continue;
+
+      seen.add(nl);
+      mergedRows.push({ label: entry.question, value: entry.answer });
+      searchableText += ` ${entry.question} ${entry.answer}`;
+      searchableNorm = normalizeDedupKey(searchableText);
+    }
+
+    if (mergedRows.length === 0 || !legalData.particularsTable?.length) {
+      const alreadyCoveredNorm = new Set([
+        'state', 'stateut', 'stampdutypaidby', 'stamppapermode', 'stamppaperoverride',
+        'stampdutyvalue', 'stampdutyamount', 'executiondate', 'executionplace',
+        'verificationdate', 'verificationplace', 'fullname', 'name', 'entitytype',
+        'fatherhusbandname', 'relativename', 'relationshiptype', 'age', 'dob', 'ageordob',
+        'pan', 'pannumber', 'aadhaar', 'aadhaarnumber', 'aadhaarlast4', 'phone', 'mobile',
+        'email', 'address', 'fulladdress', 'pincode', 'witnesses', 'witness1', 'witness2',
+        'secondpartyname', 'secondpartyfullname', 'party2name', 'firstpartyname', 'party1name',
+        'landlordname', 'tenantname', 'lessorname', 'lesseename', 'deponentname'
+      ]);
+      const pushFallbackRows = (rows: ParticularsRow[]) => {
+        for (const r of rows) {
+          const nl = normalizeDedupKey(r.label);
+          if (!nl || seen.has(nl)) continue;
+          const covered = isViewEntryCoveredInText(
+            { kind: 'field', pageTitle: '', key: r.label, question: r.label, answer: r.value },
+            searchableText,
+            searchableNorm
+          );
+          if (covered) continue;
+          seen.add(nl);
+          mergedRows.push(r);
+          searchableText += ` ${r.label} ${r.value}`;
+          searchableNorm = normalizeDedupKey(searchableText);
+        }
+      };
+      pushFallbackRows(extractCleanParticularsRows(nestedCtx.block4Entries, alreadyCoveredNorm));
+      pushFallbackRows(extractCleanParticularsRows(nestedCtx.allCleanFields, alreadyCoveredNorm));
+    }
+
+    return mergedRows;
+  }, [
+    legalData.particularsTable, legalData.preambleText, legalData.recital,
+    legalData.operativeHeading, legalData.verificationClause, legalData.closingStatement,
+    legalData.state, rawDisplayTitle, prebuiltAiClauses, party1, party2, prop,
+    witnesses, affidavit, safeStampDutyVal, stampDutyPaidBy, stampPaperMode,
+    nocRecipientName, formattedOccupants, leaseCommencementDate, leaseEndDate,
+    leaseTenure, maintenanceCharges, purposeOfTenancy, documentCategoryStr,
+    confirmedDeclarationTexts, viewQaEntries, nestedCtx.block4Entries, nestedCtx.allCleanFields
+  ]);
+
+  // Formal Clauses: AI-drafted reconciled against View declarations OR clean category-aware fallback
+  const clauses = useMemo(() => {
+    if (prebuiltAiClauses.length > 0) {
+      const coveredText = [
+        ...prebuiltAiClauses.map((c) => `${c.title} ${c.body}`),
+        ...particularsRows.map((r) => `${r.label} ${r.value}`),
+        safeStr(legalData.preambleText),
+        safeStr(legalData.recital)
+      ].join(' ');
+      let coveredNorm = normalizeDedupKey(coveredText);
+      let combinedText = coveredText;
+
+      const extraDeclClauses: Array<{ id: string; title: string; body: string }> = [];
+      for (const declText of confirmedDeclarationTexts) {
+        const entry = { kind: 'declaration' as const, pageTitle: '', key: declText, question: declText, answer: 'Confirmed' };
+        if (isViewEntryCoveredInText(entry, combinedText, coveredNorm)) continue;
+        const formattedBody = isAffidavitDoc && !/^(that|i)\b/i.test(declText)
+          ? `That ${declText.charAt(0).toLowerCase()}${declText.slice(1)}`
+          : declText;
+        extraDeclClauses.push({
+          id: `view-decl-${extraDeclClauses.length + 1}`,
+          title: deriveTopicTitleFromText(declText, docCategory),
+          body: formattedBody
+        });
+        combinedText += ` ${formattedBody}`;
+        coveredNorm = normalizeDedupKey(combinedText);
+      }
+
+      return extraDeclClauses.length > 0
+        ? deduplicateAndCleanClauses([...prebuiltAiClauses, ...extraDeclClauses])
+        : prebuiltAiClauses;
     }
 
     // Fallback drafting when AI has not formatted yet
@@ -602,56 +735,13 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
     return deduplicateAndCleanClauses(builtClauses);
   }, [
-    legalData.clauses, legalData.executionPlace, legalData.state,
+    prebuiltAiClauses, legalData.preambleText, legalData.recital,
+    legalData.executionPlace, legalData.state,
     docCategory, isAffidavitDoc, isNocDoc, isDeclarationDoc,
     affidavit, party1.fullName, prop?.fullAddress, nocRecipientName,
     nestedCtx.purpose, particularsRows, confirmedDeclarationTexts,
     formatTemplateMeta, templateMeta
   ]);
-
-  const rawFormData = useMemo(() => {
-    const fd = safeObj(raw.formData);
-    if (Object.keys(fd).length > 0) return fd;
-    const fl = safeObj(raw.fields);
-    if (Object.keys(fl).length > 0) return fl;
-    return safeObj(raw.answers);
-  }, [raw]);
-
-  const p2Raw = safeObj(legalData.party2);
-  const rawOccupants = p2Raw.occupantDetails ?? raw.occupantDetails ?? raw.familyMemberDetails ?? raw.occupants ?? rawFormData.occupantDetails;
-  const formattedOccupants = useMemo(() => {
-    if (!rawOccupants) return '';
-    if (typeof rawOccupants === 'string') return rawOccupants.trim();
-    if (Array.isArray(rawOccupants)) {
-      return rawOccupants
-        .map((occ: any, idx: number) => {
-          if (typeof occ === 'string') return occ;
-          if (occ && typeof occ === 'object') {
-            const parts = [safeStr(occ.name || occ.fullName, `Occupant ${idx + 1}`)];
-            if (occ.relationship || occ.relation) parts.push(`(${safeStr(occ.relationship || occ.relation)})`);
-            if (occ.age) parts.push(`Age: ${safeStr(occ.age)}`);
-            if (occ.idNumber || occ.aadhaar) parts.push(`ID: ${safeStr(occ.idNumber || occ.aadhaar)}`);
-            return parts.join(' ');
-          }
-          return '';
-        })
-        .filter(Boolean)
-        .join('; ');
-    }
-    return safeStr(rawOccupants);
-  }, [rawOccupants]);
-
-  const leaseCommencementDate = pickVal(rawProp.leaseCommencementDate, raw.leaseCommencementDate, raw.commencementDate, raw.startDate, rawFormData.leaseCommencementDate);
-  const leaseEndDate = pickVal(rawProp.leaseEndDate, raw.leaseEndDate, raw.expiryDate, raw.endDate, rawFormData.leaseEndDate);
-  const leaseTenure = pickVal(rawProp.leaseTenure, prop?.agreementDurationMonths ? `${prop.agreementDurationMonths} Months` : '', raw.leaseTenure, raw.leaseDuration);
-  const maintenanceCharges = pickVal(rawProp.maintenanceCharges, raw.maintenanceCharges, raw.monthlyMaintenance, rawFormData.maintenanceCharges);
-  const purposeOfTenancy = pickVal(raw.purposeOfTenancy, raw.specificPurpose, raw.tenancyPurpose, rawFormData.purposeOfTenancy);
-  const documentCategoryStr = pickVal(nestedCtx.documentCategory, raw.documentCategory, raw.rentCategory, raw.leaseCategory, rawFormData.documentCategory, prop?.premisesType);
-  const stampPaperMode = pickVal(nestedCtx.stampPaperMode, raw.stampPaperMode, raw.stampProcurementMode, raw.procurementMode, rawFormData.stampPaperMode);
-  const stampDutyPaidBy = pickVal(nestedCtx.stampDutyPaidBy, order?.stampDutyPaidBy, raw.stampDutyPaidBy, stampData?.stampDutyPaidBy, rawFormData.stampDutyPaidBy);
-
-  const safeOrderId = safeStr(order?.id, 'CTC-ORDER');
-  const safeStampDutyVal = Number(nestedCtx.stampDutyValue ?? order?.stampDutyValue ?? legalData.stampDutyAmount ?? 0) || 0;
 
   const isSampleEStamp = Boolean(showEStampOverlay && !hasUploadedStamp && useSampleEStamp);
   const sampleStateName = safeStr(stampData?.state || legalData.state, 'Delhi');
