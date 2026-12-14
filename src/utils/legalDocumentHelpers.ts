@@ -236,6 +236,104 @@ export function cleanLegalProseText(rawText: string): string {
   return s;
 }
 
+const COMMON_TYPO_REPLACEMENTS: Array<[RegExp, string]> = [
+  [/\bthife\b/gi, 'thief'],
+  [/\btheif\b/gi, 'thief'],
+  [/\bpokit\b/gi, 'pocket'],
+  [/\bpockit\b/gi, 'pocket'],
+  [/\bpocket\s+cut\b/gi, 'pocket was picked'],
+  [/\bcut\s+my\s+pocket\b/gi, 'picked my pocket'],
+  [/\bmy\s+pocket\s+was\s+cut\b/gi, 'my pocket was picked'],
+  [/(?<!\ba\s)\bthief\s+picked\s+my\s+pocket\b/gi, 'a thief picked my pocket'],
+  [/\b(\d[\d,]*)\s+cash\b/gi, '₹$1 in cash'],
+  [/\band\s+pan\s+lost\b/gi, 'along with my PAN Card were lost'],
+  [/\bpancard\b/gi, 'PAN Card'],
+  [/\bpan\s+card\b/gi, 'PAN Card'],
+  [/\badhar\b/gi, 'Aadhaar'],
+  [/\baadhar\b/gi, 'Aadhaar'],
+  [/\badhaar\b/gi, 'Aadhaar'],
+  [/\bduplicat\b/gi, 'duplicate'],
+  [/\borigional\b/gi, 'original'],
+  [/\bdocumnet\b/gi, 'document'],
+  [/\bdocumet\b/gi, 'document'],
+  [/\bcertficate\b/gi, 'certificate'],
+  [/\bcerificate\b/gi, 'certificate'],
+  [/\baffidavite\b/gi, 'affidavit'],
+  [/\bscholarsip\b/gi, 'scholarship'],
+  [/\bscholership\b/gi, 'scholarship'],
+  [/\brecived\b/gi, 'received'],
+  [/\brecieved\b/gi, 'received'],
+  [/\bstatin\b/gi, 'station'],
+  [/\bstasion\b/gi, 'station'],
+  [/\bcomplent\b/gi, 'complaint'],
+  [/\bcompalint\b/gi, 'complaint'],
+  [/\bpolic\b/gi, 'police'],
+  [/\bgoverment\b/gi, 'government'],
+  [/\bgovt\b/gi, 'Government'],
+  [/\bsecurty\b/gi, 'security'],
+  [/\bperpos\b/gi, 'purpose'],
+  [/\bpurpos\b/gi, 'purpose'],
+  [/\bmony\b/gi, 'money'],
+  [/\brupes\b/gi, 'rupees'],
+  [/\brs\.?\s*(\d)/gi, '₹$1'],
+  [/\buse\s+py\b/gi, 'use for'],
+  [/\bpy\b/gi, 'for'],
+  [/\bplz\b/gi, 'please'],
+  [/\bbcz\b/gi, 'because'],
+  [/\bbcoz\b/gi, 'because'],
+  [/\bdept\b/gi, 'Department'],
+  [/\bschool\s+use\s+for\s+pan\s+card\s+for\s+scholarship\b/gi, 'school scholarship documentation and PAN Card verification'],
+  [/\byes,\s*searched\s*thoroughly\s*but\s*no\s*police\s*complaint\s*yet\b/gi, 'conducted a thorough search, though no formal police complaint has been lodged thus far'],
+  [/\bno\s*police\s*complaint\s*yet\b/gi, 'no formal police complaint has been lodged thus far'],
+];
+
+/**
+ * Polishes raw user-typed inputs into clean sentence-case prose for fallback rendering,
+ * fixing common typos/Hinglish shortcuts without altering proper nouns, IDs, dates, or numbers.
+ */
+export function polishUserSubmittedProse(rawText: string): string {
+  let s = cleanLegalProseText(rawText);
+  if (!s) return '';
+
+  // Skip polishing pure codes/IDs/emails/URLs/dates
+  if (/^[A-Z0-9\-\/]+$/.test(s) || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)) {
+    return s;
+  }
+
+  for (const [pattern, replacement] of COMMON_TYPO_REPLACEMENTS) {
+    s = s.replace(pattern, replacement);
+  }
+
+  s = s
+    .replace(/\bi\b/g, 'I')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+([.,;:])/g, '$1')
+    .trim();
+
+  if (s && /^[a-z]/.test(s)) {
+    s = s.charAt(0).toUpperCase() + s.slice(1);
+  }
+  return s;
+}
+
+/**
+ * Detects stale generic boilerplate clauses (e.g. "a certain original document")
+ * that lack real submitted facts and must be regenerated/rewoven.
+ */
+export function isGenericBoilerplateClauses(
+  clauses: Array<{ title?: string; body?: string }> | undefined | null
+): boolean {
+  if (!Array.isArray(clauses) || clauses.length === 0) return false;
+  const joined = clauses
+    .map((c) => `${String(c?.title || '')} ${String(c?.body || '')}`)
+    .join(' ');
+  return (
+    /\ba\s+certain\s+original\s+document\b/i.test(joined) ||
+    /\ba\s+certain\s+(?:document|instrument|property)\b/i.test(joined) ||
+    /\[(?:insert|specify|enter|your)[^\]]*\]/i.test(joined)
+  );
+}
+
 /**
  * Classifies any document into exactly one of the 4 strict legal categories:
  * 'agreement' | 'affidavit' | 'noc' | 'declaration'
@@ -471,7 +569,7 @@ export function extractCleanParticularsRows(
 
   const pushRow = (label: string, value: string) => {
     const cleanLbl = cleanLegalProseText(label);
-    const cleanVal = cleanLegalProseText(value);
+    const cleanVal = polishUserSubmittedProse(value);
     if (!cleanLbl || !cleanVal) return;
     if (isBannedNoiseKey(cleanLbl) || isBannedNoiseText(cleanVal)) return;
     if (isPlatformIndemnityText(cleanLbl) || isPlatformIndemnityText(cleanVal)) return;
@@ -552,17 +650,29 @@ const VIEW_CORE_PERSON_PROP_NORMS = new Set([
   'secondpartyname', 'secondpartyfullname', 'party2name', 'tenantname', 'lesseename',
   'buyername', 'receivingpartyname', 'serviceprovidername', 'vendorname', 'applicantname',
   'fatherhusbandname', 'fathername', 'husbandname', 'relativename', 'relationshiptype',
-  'age', 'dob', 'ageordob', 'pan', 'pannumber', 'aadhaar', 'aadhaarnumber', 'aadhaarlast4',
-  'phone', 'mobile', 'mobilenumber', 'phonenumber', 'email', 'emailid', 'address',
-  'fulladdress', 'residentialaddress', 'permanentaddress', 'pincode',
+  'fatherorhusbandname', 'fatherhusbandspousename',
+  'age', 'dob', 'dateofbirth', 'birthdate', 'ageordob', 'agedob', 'deponentdob',
+  'pan', 'pannumber', 'pancard', 'aadhaar', 'aadhaarnumber', 'aadhaarlast4',
+  'phone', 'mobile', 'mobilenumber', 'phonenumber', 'contactnumber', 'email', 'emailid', 'emailaddress',
+  'address', 'fulladdress', 'residentialaddress', 'permanentaddress', 'currentaddress', 'pincode',
   'state', 'stateut', 'stampdutyvalue', 'stampdutyamount', 'stamppapervalue',
   'stampdutypaidby', 'stamppapermode', 'executiondate', 'executionplace',
+  'verificationcity', 'verificationstate', 'verificationplace', 'verificationdate',
+  'verificationcitycityplace', 'verificationcitystateut',
   'monthlyrent', 'rentamount', 'monthlyrentorconsideration', 'securitydeposit',
   'depositamount', 'propertyaddress', 'scheduledpremises', 'premisesaddress',
   'lockinperiod', 'lockinperiodmonths', 'noticeperiod', 'noticeperioddays',
   'agreementdurationmonths', 'leasetenure', 'leaseduration', 'leasecommencementdate',
   'leaseenddate', 'maintenancecharges', 'utilitychargesborneby', 'witnesses',
   'witness1', 'witness2', 'witness1name', 'witness2name', 'witness1address', 'witness2address'
+]);
+
+const COVERAGE_STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'enter', 'select', 'name',
+  'details', 'detail', 'date', 'type', 'any', 'are', 'you', 'your', 'has', 'have',
+  'does', 'will', 'was', 'were', 'been', 'being', 'into', 'upon', 'about', 'there',
+  'their', 'they', 'them', 'what', 'when', 'where', 'which', 'whom', 'whose', 'also',
+  'other', 'such', 'more', 'some', 'only', 'very', 'just', 'like', 'said', 'hereby'
 ]);
 
 /**
@@ -639,7 +749,8 @@ export function collectCompleteViewQaEntries(
 
 /**
  * Checks whether a View Q&A item is already meaningfully represented in the rendered/AI text,
- * preventing loss of any Page 1..N field while avoiding unnecessary duplication of core fields.
+ * recognizing both verbatim values AND polished AI rewrites (using anchor numbers, codes & keywords)
+ * so raw typo-ridden text is not re-dumped into duplicate tables.
  */
 export function isViewEntryCoveredInText(
   entry: ViewQaEntry,
@@ -651,36 +762,422 @@ export function isViewEntryCoveredInText(
 
   if (entry.kind === 'declaration') {
     if (searchableNorm.includes(qNorm)) return true;
-    return tokenJaccard(entry.question, searchableText) >= 0.45;
+    return tokenJaccard(entry.question, searchableText) >= 0.4;
   }
 
+  const polishedAns = polishUserSubmittedProse(entry.answer);
   const aNorm = normStr(entry.answer);
+  const polishedNorm = normStr(polishedAns);
   if (!aNorm) return true;
 
-  // Meaningful keywords from the question (length >= 3)
+  // Core personal/header/verification metadata is already rendered in Preamble/Party/Verification blocks
+  const isCoreMappedKey = VIEW_CORE_PERSON_PROP_NORMS.has(kNorm) || VIEW_CORE_PERSON_PROP_NORMS.has(qNorm);
+  if (isCoreMappedKey) {
+    if (searchableNorm.includes(aNorm) || (polishedNorm && searchableNorm.includes(polishedNorm))) {
+      return true;
+    }
+    // Check date/numeric anchor for DOB / Stamp Duty / Phone
+    const coreAnchors = (entry.answer.match(/\d{2,}/g) || []).filter(Boolean);
+    if (coreAnchors.length > 0 && coreAnchors.every((num) => searchableNorm.includes(num))) {
+      return true;
+    }
+  }
+
+  // Meaningful keywords from the question & polished answer
   const qKeywords = entry.question
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
-    .filter((w) => w.length >= 3 && !['the', 'and', 'for', 'with', 'from', 'that', 'this', 'enter', 'select', 'name', 'details', 'detail', 'date', 'type', 'any', 'are', 'you', 'your', 'has', 'have', 'does', 'will'].includes(w));
+    .filter((w) => w.length >= 3 && !COVERAGE_STOP_WORDS.has(w));
 
-  const isCoreMappedKey = VIEW_CORE_PERSON_PROP_NORMS.has(kNorm) || VIEW_CORE_PERSON_PROP_NORMS.has(qNorm);
-
-  if (aNorm.length >= 4) {
-    const valPresent = searchableNorm.includes(aNorm);
-    if (!valPresent) return false;
-    if (aNorm.length >= 12 || isCoreMappedKey) return true;
-    if (qKeywords.length === 0) return true;
-    return qKeywords.some((kw) => searchableNorm.includes(kw));
+  if (searchableNorm.includes(aNorm) || (polishedNorm && polishedNorm.length >= 4 && searchableNorm.includes(polishedNorm))) {
+    if (aNorm.length >= 10 || isCoreMappedKey || qKeywords.length === 0) return true;
+    if (qKeywords.some((kw) => searchableNorm.includes(kw))) return true;
   }
 
-  // Short answers like "Yes", "No", "2", "6": only count as covered if BOTH the answer token and question topic appear
-  if (!searchableNorm.includes(aNorm)) return false;
+  // Narrative or multi-word answers (e.g. "thife cut my pokit..." polished by Gemini into clean legal prose):
+  // Consider covered if all numeric/ID anchors AND key polished words appear in the document!
+  const answerTokens = polishedAns
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 4 && !COVERAGE_STOP_WORDS.has(w));
+
+  const idAndNumberAnchors = (entry.answer.match(/[A-Z0-9]{4,}|\d{2,}/g) || [])
+    .map((tok) => normStr(tok))
+    .filter((tok) => tok.length >= 2);
+
+  if (answerTokens.length >= 3 || entry.answer.length >= 24) {
+    const anchorsPresent = idAndNumberAnchors.every((anc) => searchableNorm.includes(anc));
+    if (anchorsPresent) {
+      const matchedAnsWords = answerTokens.filter((w) => searchableNorm.includes(w)).length;
+      const ansRatio = answerTokens.length > 0 ? matchedAnsWords / answerTokens.length : 1;
+      if (ansRatio >= 0.45 || (idAndNumberAnchors.length > 0 && matchedAnsWords >= 1)) {
+        return true;
+      }
+      if (qKeywords.some((kw) => searchableNorm.includes(kw)) && matchedAnsWords >= 1) {
+        return true;
+      }
+    }
+  }
+
+  // Short answers like "Yes", "No", "2", "6": only count as covered if BOTH answer token and question topic appear
+  if (!searchableNorm.includes(aNorm) && (!polishedNorm || !searchableNorm.includes(polishedNorm))) {
+    return false;
+  }
   if (isCoreMappedKey) return true;
   if (qKeywords.length >= 2) {
     const matched = qKeywords.filter((kw) => searchableNorm.includes(kw)).length;
     return matched >= Math.min(2, qKeywords.length);
   }
   return qKeywords.some((kw) => searchableNorm.includes(kw));
+}
+
+export interface FallbackClauseContext {
+  docCategory: LegalDocumentCategory;
+  docTitle: string;
+  party1Name: string;
+  party1Address?: string;
+  nocRecipientName?: string;
+  purpose?: string;
+  execPlace: string;
+  propAddress?: string;
+  affidavit?: {
+    oldName?: string;
+    newName?: string;
+    reasonForAffidavit?: string;
+    gapDuration?: string;
+    educationalInstitution?: string;
+    declarationStatements?: string[];
+  };
+  particularsRows: ParticularsRow[];
+  viewQaEntries: ViewQaEntry[];
+  confirmedDeclarationTexts: string[];
+  mandatoryClauses?: string[];
+  actReference?: string;
+}
+
+function findEntryVal(entries: ViewQaEntry[], keyPatterns: RegExp[]): string {
+  for (const pat of keyPatterns) {
+    const found = entries.find(
+      (e) => e.kind === 'field' && (pat.test(e.key) || pat.test(e.question))
+    );
+    if (found && found.answer && !isMissingPlaceholderValue(found.answer)) {
+      return found.answer.trim();
+    }
+  }
+  return '';
+}
+
+function deriveClauseTopicTitle(text: string, category: LegalDocumentCategory): string {
+  const lower = text.toLowerCase();
+  if (/\b(18|majority|major|competent)\b/.test(lower)) return 'Age & Legal Competency';
+  if (/\b(stolen|lawful\s*owner|clear\s*title|encumbrance|rightful)\b/.test(lower)) return 'Ownership & Clear Title';
+  if (/\b(inspect|condition|working|as-is)\b/.test(lower)) return 'Inspection & Condition';
+  if (/\b(data\s*privacy|personal\s*data|factory\s*reset|wipe)\b/.test(lower)) return 'Data Privacy & Erasure';
+  if (/\b(jurisdiction|governing\s*law|dispute|courts?)\b/.test(lower)) return 'Governing Law & Jurisdiction';
+  if (/\b(true|correct|knowledge|conceal|truth)\b/.test(lower)) return 'Truth & Non-Concealment';
+  if (/\b(indemnif|liab|harm|risk)\b/.test(lower)) return 'Risk & Indemnification';
+  return category === 'affidavit' ? 'Solemn Affirmation' : category === 'noc' ? 'Condition of No Objection' : 'Covenant';
+}
+
+/**
+ * Generates specific, fact-woven legal clauses directly from View Page 1..N entries
+ * when AI has not formatted yet (or when incoming clauses contain stale generic boilerplate).
+ */
+export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): CleanClause[] {
+  const built: Array<{ id: string; title: string; body: string }> = [];
+  const entries = ctx.viewQaEntries || [];
+  const isAff = ctx.docCategory === 'affidavit';
+  const isNoc = ctx.docCategory === 'noc';
+  const isDecl = ctx.docCategory === 'declaration';
+
+  if (isAff) {
+    built.push({
+      id: 'aff-identity',
+      title: 'Identity & Competency',
+      body: `That I am a citizen of India, ${ctx.party1Address ? `residing at ${ctx.party1Address}, ` : ''}and am legally competent to solemnly affirm and execute this Affidavit on oath.`
+    });
+
+    // Loss of Document Affidavit weaving
+    const lostDocName = polishUserSubmittedProse(findEntryVal(entries, [/lostdocumentname/i, /^lost\s*document\s*name/i, /name\s*of\s*(?:the\s*)?lost\s*document/i, /document\s*lost/i]));
+    const lostDocNo = findEntryVal(entries, [/lostdocumentnumber/i, /^lost\s*document\s*number/i, /lost.*document.*no/i, /document\s*(?:number|no\.?)/i]);
+    const lostDocDetails = polishUserSubmittedProse(findEntryVal(entries, [/lostdocumentdetails/i, /^lost\s*document\s*details/i]));
+    const dateOfLoss = findEntryVal(entries, [/dateofloss/i, /date\s*of\s*loss/i, /lost\s*date/i]);
+    const lostPlace = polishUserSubmittedProse(findEntryVal(entries, [/lostplace/i, /lost\s*document\s*place/i, /place\s*of\s*loss/i]));
+    const howLost = polishUserSubmittedProse(findEntryVal(entries, [/howlost/i, /how\s*(?:the\s*)?document\s*was\s*lost/i, /circumstances?\s*of\s*loss/i, /how\s*lost/i]));
+    const policeStatus = polishUserSubmittedProse(findEntryVal(entries, [/searchandpolicestatus/i, /search\s*(?:&|and)?\s*police/i, /police\s*(?:report|complaint)\s*status/i]));
+    const policeRef = findEntryVal(entries, [/policereportreference/i, /police\s*report\s*ref/i, /\bfir\b|\bncr\b/i]);
+    const searchNote = polishUserSubmittedProse(findEntryVal(entries, [/searchreasonornote/i, /search\s*reason/i]));
+    const purposes = polishUserSubmittedProse(findEntryVal(entries, [/^purposes?$/i, /purpose\s*of\s*affidavit/i, /affidavit\s*purpose/i]));
+    const officeDept = polishUserSubmittedProse(findEntryVal(entries, [/officebankschooldeptname/i, /office.*school.*dept/i, /office.*bank.*school/i, /submitting\s*authority/i]));
+    const exactPurpose = polishUserSubmittedProse(findEntryVal(entries, [/exactpurposetext/i, /^exact\s*purpose/i, /specific\s*purpose/i]));
+
+    const isLossAff = Boolean(lostDocName || lostDocNo || /loss\s*of\s*document|lost\s*document/i.test(ctx.docTitle));
+    if (isLossAff && (lostDocName || lostDocNo || howLost)) {
+      const docLabel = lostDocName || 'original official document';
+      const noPart = lostDocNo ? ` bearing Document/Reference No. ${lostDocNo}` : '';
+      const detailPart = lostDocDetails && normStr(lostDocDetails) !== normStr(lostDocName) ? ` (${lostDocDetails})` : '';
+      built.push({
+        id: 'loss-particulars',
+        title: 'Particulars of the Lost Document',
+        body: `That I was the lawful holder and owner of my original ${docLabel}${noPart}${detailPart}, duly issued in my name.`
+      });
+
+      const whenPart = dateOfLoss ? `on ${dateOfLoss}` : '';
+      const wherePart = lostPlace ? `at ${lostPlace}` : '';
+      const whenWhere = [whenPart, wherePart].filter(Boolean).join(' ');
+      const howPart = howLost ? `, under the circumstances that ${howLost.charAt(0).toLowerCase()}${howLost.slice(1)}` : '';
+      built.push({
+        id: 'loss-circumstances',
+        title: 'Date, Place & Circumstances of Loss',
+        body: `That ${whenWhere ? `${whenWhere}, ` : ''}the aforesaid original ${docLabel}${noPart} was genuinely lost beyond retrieval${howPart}.`
+      });
+
+      if (policeStatus || policeRef || searchNote) {
+        const refPart = policeRef ? ` (Police/NCR Reference: ${policeRef})` : '';
+        const notePart = searchNote ? ` Additional search particulars: ${searchNote}.` : '';
+        const cleanedPolice = policeStatus
+          ? policeStatus.replace(/^conducted\s+a\s+thorough\s+search,\s*(?:though|but)\s+/i, '').trim()
+          : 'however, it remains untraceable';
+        const policePhrase = /^(?:no|neither|not|never)\b/i.test(cleanedPolice)
+          ? `however, it remains untraceable, and ${cleanedPolice.charAt(0).toLowerCase()}${cleanedPolice.slice(1)}`
+          : `${cleanedPolice.charAt(0).toLowerCase()}${cleanedPolice.slice(1)}`;
+        built.push({
+          id: 'loss-search-police',
+          title: 'Search Efforts & Police Report Status',
+          body: `That I made diligent and thorough efforts to locate the said ${docLabel}${noPart}; ${policePhrase}${refPart}.${notePart}`
+        });
+      }
+
+      if (purposes || officeDept || exactPurpose) {
+        const formatPurpose = (p: string) => {
+          const lowerP = `${p.charAt(0).toLowerCase()}${p.slice(1)}`;
+          if (/^to\s+/i.test(lowerP)) return `in order ${lowerP}`;
+          return `for the purpose of ${lowerP}`;
+        };
+        const formatOffice = (o: string) => {
+          if (/school\s+scholarship\s+documentation/i.test(o)) {
+            return `for ${o.charAt(0).toLowerCase()}${o.slice(1)}`;
+          }
+          return `for submission before ${o}`;
+        };
+        const pParts = [
+          purposes ? formatPurpose(purposes) : '',
+          officeDept ? formatOffice(officeDept) : '',
+          exactPurpose ? `specifically in connection with ${exactPurpose.charAt(0).toLowerCase()}${exactPurpose.slice(1)}` : ''
+        ].filter(Boolean);
+        built.push({
+          id: 'loss-purpose',
+          title: 'Purpose & Submitting Authority',
+          body: `That this Affidavit is executed genuinely ${pParts.join(', ')}.`
+        });
+      }
+    } else if (ctx.affidavit?.oldName || ctx.affidavit?.newName) {
+      built.push({
+        id: 'aff-name-change',
+        title: 'Particulars of Name Change',
+        body: `That my former name recorded in earlier documents is "${ctx.affidavit.oldName || 'Previous Name'}" and I have adopted and shall henceforth be known by the name "${ctx.affidavit.newName || ctx.party1Name}" for all official and personal purposes.`
+      });
+    } else {
+      // DOB Correction, Address Proof, Gap Year, Income, Unemployment, First Child, or General Affidavit
+      const wrongDoc = polishUserSubmittedProse(findEntryVal(entries, [/wrongdocname/i, /id\s*or\s*document\s*name/i]));
+      const wrongDocNo = findEntryVal(entries, [/wrongdocnumber/i, /id\s*or\s*document\s*number/i]);
+      const wrongDob = findEntryVal(entries, [/wrongdob/i, /wrong\s*date\s*of\s*birth/i]);
+      const correctDob = findEntryVal(entries, [/correctdob/i, /correct\s*date\s*of\s*birth/i]);
+      if (wrongDob || correctDob) {
+        built.push({
+          id: 'aff-dob-correction',
+          title: 'Date of Birth Discrepancy & Correction',
+          body: `That in my ${wrongDoc || 'official record'}${wrongDocNo ? ` (No. ${wrongDocNo})` : ''}, my Date of Birth was inadvertently recorded as ${wrongDob || 'the erroneous date'}, whereas my true and correct Date of Birth is ${correctDob || 'as verified in birth/school records'}.`
+        });
+      }
+      if (ctx.affidavit?.reasonForAffidavit) {
+        built.push({
+          id: 'aff-purpose',
+          title: 'Purpose & Material Facts',
+          body: `That this Affidavit is executed specifically for ${polishUserSubmittedProse(ctx.affidavit.reasonForAffidavit)}, and all facts stated herein are true to my personal knowledge.`
+        });
+      }
+    }
+
+    if (ctx.affidavit?.declarationStatements?.length) {
+      ctx.affidavit.declarationStatements.forEach((st, idx) => {
+        const cleanSt = polishUserSubmittedProse(st);
+        if (cleanSt) {
+          built.push({
+            id: `aff-stmt-${idx}`,
+            title: deriveClauseTopicTitle(cleanSt, ctx.docCategory),
+            body: /^(that|i)\b/i.test(cleanSt) ? cleanSt : `That ${cleanSt.charAt(0).toLowerCase()}${cleanSt.slice(1)}`
+          });
+        }
+      });
+    }
+
+    // Weave any remaining substantive View Q&A fields not already covered in clauses/particulars (skip core header/KYC/verification fields)
+    let soFarText = [
+      ctx.party1Name,
+      ctx.party1Address || '',
+      ctx.execPlace,
+      ...built.map((c) => `${c.title} ${c.body}`),
+      ...ctx.particularsRows.map((r) => `${r.label} ${r.value}`)
+    ].filter(Boolean).join(' ');
+    let soFarNorm = normStr(soFarText);
+    for (const entry of entries) {
+      if (entry.kind !== 'field') continue;
+      if (VIEW_CORE_PERSON_PROP_NORMS.has(normStr(entry.key)) || VIEW_CORE_PERSON_PROP_NORMS.has(normStr(entry.question))) {
+        continue;
+      }
+      if (isViewEntryCoveredInText(entry, soFarText, soFarNorm)) continue;
+      const polishedAns = polishUserSubmittedProse(entry.answer);
+      if (!polishedAns) continue;
+      const stmt = `That regarding ${entry.question}, it is confirmed that ${polishedAns}.`;
+      built.push({
+        id: `aff-extra-${built.length + 1}`,
+        title: entry.question,
+        body: stmt
+      });
+      soFarText += ` ${entry.question} ${polishedAns}`;
+      soFarNorm = normStr(soFarText);
+    }
+  } else if (isNoc) {
+    built.push({
+      id: 'noc-grant',
+      title: 'Grant of No Objection',
+      body: `That I, ${ctx.party1Name}, being the lawful owner / authorized person of the scheduled premises${ctx.propAddress ? ` situated at ${ctx.propAddress}` : ''}, hereby grant my unequivocal No Objection to ${ctx.nocRecipientName || 'the Applicant'} for using the said premises for ${polishUserSubmittedProse(ctx.purpose || '') || 'lawful commercial / GST / business registration purposes'}.`
+    });
+    built.push({
+      id: 'noc-compliance',
+      title: 'Statutory & Municipal Compliance',
+      body: `That the Applicant shall carry out operations strictly in accordance with applicable municipal, GST, taxation, and local statutory laws without creating any nuisance or unauthorized structural alteration.`
+    });
+  } else {
+    if (ctx.particularsRows.length > 0) {
+      const inlineSummary = ctx.particularsRows
+        .map((r) => `${r.label}: ${r.value}`)
+        .join('; ');
+      built.push({
+        id: 'subject-particulars',
+        title: 'Subject Matter & Material Particulars',
+        body: `${isDecl ? 'The Declarant hereby records and confirms the material particulars of this declaration: ' : 'The Parties agree that the subject matter and material particulars governing this Agreement are: '}${inlineSummary}.`
+      });
+    }
+    let soFarText = [
+      ctx.party1Name,
+      ctx.party1Address || '',
+      ctx.execPlace,
+      ctx.propAddress || '',
+      ...built.map((c) => `${c.title} ${c.body}`)
+    ].filter(Boolean).join(' ');
+    let soFarNorm = normStr(soFarText);
+    for (const entry of entries) {
+      if (entry.kind !== 'field') continue;
+      if (VIEW_CORE_PERSON_PROP_NORMS.has(normStr(entry.key)) || VIEW_CORE_PERSON_PROP_NORMS.has(normStr(entry.question))) {
+        continue;
+      }
+      if (isViewEntryCoveredInText(entry, soFarText, soFarNorm)) continue;
+      const polishedAns = polishUserSubmittedProse(entry.answer);
+      if (!polishedAns) continue;
+      built.push({
+        id: `agree-extra-${built.length + 1}`,
+        title: entry.question,
+        body: `${entry.question}: ${polishedAns}.`
+      });
+      soFarText += ` ${entry.question} ${polishedAns}`;
+      soFarNorm = normStr(soFarText);
+    }
+  }
+
+  ctx.confirmedDeclarationTexts.forEach((declText, idx) => {
+    const cleanDecl = polishUserSubmittedProse(declText);
+    if (!cleanDecl) return;
+    const formattedBody = isAff && !/^(that|i)\b/i.test(cleanDecl)
+      ? `That ${cleanDecl.charAt(0).toLowerCase()}${cleanDecl.slice(1)}`
+      : cleanDecl;
+    built.push({
+      id: `accepted-${idx}`,
+      title: deriveClauseTopicTitle(cleanDecl, ctx.docCategory),
+      body: formattedBody
+    });
+  });
+
+  if (built.length < 2 && ctx.mandatoryClauses?.length) {
+    ctx.mandatoryClauses.forEach((c, idx) => {
+      built.push({
+        id: `tpl-${idx}`,
+        title: c,
+        body: `All covenants, statements, and obligations relating to ${c.toLowerCase()} shall be honored in accordance with ${ctx.actReference || 'applicable Indian law'}.`
+      });
+    });
+  }
+
+  if (isAff) {
+    built.push({
+      id: 'aff-truth',
+      title: 'Truth & Non-Concealment',
+      body: `That the statements made hereinabove are true and correct to the best of my personal knowledge and belief, nothing material has been concealed therefrom, and this Affidavit is executed voluntarily without coercion or undue influence.`
+    });
+  } else if (ctx.docCategory === 'agreement') {
+    built.push({
+      id: 'gov-law',
+      title: 'Governing Law & Jurisdiction',
+      body: `This Agreement shall be governed by and construed in accordance with the laws of India, and any dispute arising hereunder shall be subject to the exclusive jurisdiction of competent civil courts at ${ctx.execPlace}.`
+    });
+  }
+
+  return deduplicateAndCleanClauses(built);
+}
+
+/**
+ * Formats an age number or calendar Date of Birth string idiomatically
+ * (e.g. "14/10/2009" -> "Date of Birth: 14/10/2009", "28" -> "aged 28").
+ */
+export function formatAgeOrDobSegment(ageOrDobVal: string): string {
+  const v = String(ageOrDobVal || '').trim();
+  if (!v) return '';
+  if (
+    /^\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}$/.test(v) ||
+    /\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}/.test(v) ||
+    /\d{1,2}\s+[A-Za-z\u0900-\u097F]{3,}\s+\d{4}/.test(v)
+  ) {
+    return `Date of Birth: ${v}`;
+  }
+  return `aged ${v}`;
+}
+
+/**
+ * Extracts an authoritative field value from View Q&A entries matching any key/question regex.
+ */
+export function findAuthoritativeViewField(entries: ViewQaEntry[], keyPatterns: RegExp[]): string {
+  return findEntryVal(entries, keyPatterns);
+}
+
+/**
+ * Detects stale/contradictory pre-existing preambles (e.g., "aged 14/10/2008" or outdated year
+ * conflicting with authoritative View DOB, or generic boilerplate preambles).
+ */
+export function shouldDiscardPrebuiltPreamble(
+  preambleText: string,
+  authoritativeDob: string,
+  boilerplateClausesDetected: boolean
+): boolean {
+  const text = String(preambleText || '').trim();
+  if (!text) return false;
+  if (/\ba\s+certain\s+original\s+document\b/i.test(text)) return true;
+  if (boilerplateClausesDetected) return true;
+  if (/\baged\s+\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}/i.test(text)) return true;
+
+  const expectedDob = String(authoritativeDob || '').trim();
+  if (expectedDob) {
+    const dobYearMatch = expectedDob.match(/\b(19\d{2}|20\d{2})\b/);
+    if (dobYearMatch) {
+      const expectedYear = dobYearMatch[1];
+      const hasDobContext = /\b(?:aged|dob|date\s*of\s*birth|birth|जन्म)\b/i.test(text);
+      if (hasDobContext && !text.includes(expectedDob) && !text.includes(expectedYear)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 

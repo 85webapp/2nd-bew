@@ -22,12 +22,13 @@ import {
   isPlatformIndemnityText,
   isViewEntryCoveredInText,
   LegalDocumentCategory,
+  polishUserSubmittedProse,
   ViewQaEntry
 } from '../utils/legalDocumentHelpers';
 import { extractOrderQaDocument } from '../utils/qaPayloadUtils';
 
 const DEFAULT_GEMINI_TIMEOUT_MS = 28000;
-export const CURRENT_AI_DRAFT_VERSION = 3;
+export const CURRENT_AI_DRAFT_VERSION = 4;
 
 let cachedAiClient: GoogleGenAI | null = null;
 let cachedKey = '';
@@ -365,14 +366,15 @@ function buildCategoryBlueprintInstruction(category: LegalDocumentCategory): str
   switch (category) {
     case 'affidavit':
       return `MANDATORY INSTRUMENT CATEGORY: SWORN AFFIDAVIT (Strictly Unilateral — NEVER use Agreement / Bilateral formatting)
-- Select the exact Indian Affidavit style matching the submitted topic (e.g., Name Change Affidavit, Address Proof Affidavit, Educational Gap Affidavit, Lost Document Affidavit, Income/Residence Affidavit, Anti-Ragging Affidavit, Joint Ownership Affidavit, General Sworn Affidavit).
-- documentTitle: Formal uppercase Affidavit title reflecting the exact purpose (e.g., "AFFIDAVIT FOR CHANGE OF NAME", "AFFIDAVIT FOR EDUCATIONAL GAP").
+- Select the exact Indian Affidavit style matching the submitted topic (e.g., Name Change Affidavit, Address Proof Affidavit, DOB Correction Affidavit, Educational Gap Affidavit, Lost Document Affidavit, Income/Residence Affidavit, Anti-Ragging Affidavit, First/Single Child Affidavit, General Sworn Affidavit).
+- documentTitle: Formal uppercase Affidavit title reflecting the exact purpose (e.g., "AFFIDAVIT FOR LOSS OF ORIGINAL DOCUMENT", "AFFIDAVIT FOR CHANGE OF NAME").
 - statutoryArticle: Relevant Indian statute/reference if known (e.g., "Indian Oaths Act, 1969 • Art. 4 Indian Stamp Act").
-- preambleText: Authentic first-person Deponent opening seamlessly weaving ALL non-empty submitted personal/identity fields (never include missing fields!): "I, [Full Name], [S/o|D/o|W/o Father/Husband Name], [aged ...], [residing at ...], do hereby solemnly affirm and declare on oath at [Place], [State] on this [Date] as under:"
+- preambleText: Authentic first-person Deponent opening weaving ALL non-empty submitted personal/identity fields with EXACT character-for-character DOB/Age/PAN/Aadhaar/Address fidelity: "I, [Full Name], [S/o|D/o|W/o Father/Husband Name], [Date of Birth / aged ...], [residing at ...], do hereby solemnly affirm and declare on oath at [Place], [State] on this [Date] as under:"
 - recital: Empty string "" (or brief 1-line background only if essential).
 - operativeHeading: "SOLEMN STATEMENTS ON OATH:"
-- clauses: Crisp numbered first-person paragraphs starting cleanly with "That I ..." / "That ..." incorporating 100% of every non-empty detail submitted across ALL View pages (Page 1 through last page — names, dates, periods, certificate/document numbers, reasons, newspaper selection, institutions, addresses, Yes/No selections, accepted declarations). Never drop any View field!
-- particularsTable: Clean { label, value } rows summarizing ALL substantive facts from View pages that do not already appear verbatim in preambleText (e.g. Former Name, Adopted Name, Gap Period, Document Details, Newspaper Preference, Yes/No disclosures) — omit any missing/blank field.
+- clauses: Crisp numbered first-person paragraphs starting cleanly with "That I ..." / "That ..." weaving 100% of every non-empty detail submitted across ALL View pages into formal, spotless legal English.
+  • FORBIDDEN: NEVER write vague boilerplate like "a certain original document" or "a certain matter" — ALWAYS name the exact submitted document/item (e.g., "PAN Card bearing No. BIFY8AFJN8"), exact Date (e.g., "11/12/2026"), exact Place (e.g., "Mainpuri Railway Station"), polished circumstances, police status, and exact submitting authority/purpose directly inside Points 2, 3, 4, 5...!
+- particularsTable: Concise, scannable summary of ONLY 4 to 7 short core factual pairs (e.g. Lost Document, Document Number, Date of Loss, Place of Loss, Police Report Status, Submitting Authority) — NEVER repeat Deponent Name/DOB/Father/Address/Verification City already in Preamble/Verification, and NEVER place long narrative paragraphs inside table cells (narratives belong in Clauses!).
 - verificationClause: MANDATORY — "VERIFICATION: Verified at [City/Place] on this [Date] that the contents of paragraphs 1 to [N] of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom."
 - closingStatement: "Solemnly affirmed and signed by the Deponent at [Place] on [Date]."
 - includeSecondParty MUST be false.`;
@@ -385,8 +387,8 @@ function buildCategoryBlueprintInstruction(category: LegalDocumentCategory): str
 - preambleText: Formal opening weaving ALL non-empty submitted issuer/premises/applicant fields: "TO WHOMSOEVER IT MAY CONCERN — I, [Owner / Issuer Name], owner / lawful holder of the premises situated at [Address], do hereby state, certify, and declare that I have no objection to [Applicant / Business Name] utilizing the said premises for [Purpose]..."
 - recital: "" (or concise 1-sentence ownership context).
 - operativeHeading: "TERMS & CONDITIONS OF NO OBJECTION:"
-- clauses: Spotless numbered legal clauses incorporating 100% of every non-empty detail and condition across ALL View pages (Page 1 through last page — ownership/authority confirmation, exact scope of permitted usage, business/applicant particulars, statutory/tax/municipal compliance, utility/maintenance terms, prohibition on unauthorized sub-letting/title transfer, revocation notice/validity, and jurisdiction).
-- particularsTable: Clean { label, value } rows summarizing all substantive submitted property/business/applicant particulars from View pages so zero View details are missed.
+- clauses: Spotless numbered legal clauses weaving 100% of every non-empty detail and condition across ALL View pages into polished legal English.
+- particularsTable: Concise 4 to 7 short factual rows (never duplicate Preamble/Party/Verification fields or long paragraphs).
 - verificationClause: "".
 - closingStatement: "Issued and signed voluntarily by the Owner / Issuer at [Place] on [Date]."
 - includeSecondParty MUST be false.`;
@@ -395,30 +397,25 @@ function buildCategoryBlueprintInstruction(category: LegalDocumentCategory): str
       return `MANDATORY INSTRUMENT CATEGORY: STATUTORY DECLARATION / CONSENT / RELEASE DEED
 - Tailor strictly to the exact instrument (e.g., Sole Proprietorship Declaration, Old Vehicle Sale & Purchase Declaration, Self-Declaration, Video / Audio / Media Consent & Release Form, Indemnity Undertaking).
 - documentTitle: Formal uppercase Declaration / Consent title.
-- preambleText: Authoritative formal Declarant opening weaving ALL submitted non-empty identifiers (plus Counterparty/Recipient if submitted).
+- preambleText: Authoritative formal Declarant opening weaving ALL submitted non-empty identifiers (plus Counterparty/Recipient if submitted) with exact date/DOB/ID fidelity.
 - recital: Concise "WHEREAS" or background statement matching the transaction.
 - operativeHeading: "NOW THIS DECLARATION RECORDS AND CONFIRMS AS FOLLOWS:"
-- clauses: Polished, numbered legal paragraphs capturing 100% of every non-empty submitted detail, undertaking, representation, liability, and governing law across ALL View pages (Page 1 through last page).
-- particularsTable: Clean { label, value } rows for ALL substantive asset, personal, financial, or transaction particulars from View pages (never omit filled View fields!).
+- clauses: Polished, numbered legal paragraphs capturing 100% of every non-empty submitted detail, undertaking, representation, liability, and governing law across ALL View pages in spotless formal English.
+- particularsTable: Concise 4 to 7 short factual rows (never duplicate Preamble/Party fields or long narrative paragraphs).
 - verificationClause: Include clean Verification statement if it is a factual declaration; otherwise "".
 - closingStatement: Authoritative execution clause without referencing unsubmitted witnesses.`;
 
     case 'agreement':
     default:
       return `MANDATORY INSTRUMENT CATEGORY: FORMAL INDIAN LEGAL AGREEMENT / DEED
-- Match the exact Indian legal instrument format from the form title and submitted View pages:
-  • Residential Rent / Commercial Lease / Leave & License Agreement (Landlord/Lessor & Tenant/Lessee, Premises Schedule, Rent, Security Deposit, Tenure, Lock-in, Notice Period, Utilities, Maintenance, Permitted Use, Subletting, Inspection, Termination & Handover)
-  • Used Electronics / Gadget / Vehicle Sale & Purchase Agreement (Seller & Buyer, Asset Brand/Model/IMEI/Serial/Registration/Chassis, Consideration Price & Payment Mode, Physical Inspection, Non-Stolen Clear Title Warranty, Data Erasure / RC Transfer, Risk & Liability)
-  • Non-Disclosure Agreement (NDA) (Disclosing & Receiving Party, Confidential Information Scope, Purpose, Exclusions, Term & Survival, Injunctive Relief)
-  • Freelancer / Service / Vendor / Consultancy / Sponsorship Agreement (Client & Service Provider, Scope of Services/Deliverables, Fees/Milestones/TDS, IP Ownership, Confidentiality, Indemnity, Termination)
-  • Partnership Deed / MOU / Co-Founder Agreement (Capital Contribution, Profit/Loss Ratio, Management, Bank Authority, Dispute Resolution)
+- Match the exact Indian legal instrument format from the form title and submitted View pages (Rent/Lease, Sale/Gadget/Vehicle, NDA, Service/Freelancer/Vendor, Partnership/MOU/Sponsorship).
 - documentTitle: Formal uppercase Agreement title matching the exact transaction.
 - statutoryArticle: Appropriate Indian Act/Stamp reference (e.g., "Indian Contract Act, 1872 • Art. 5 Indian Stamp Act").
 - preambleText: Formal execution header naming Place, Date, Stamp Duty (only if > 0), and Stamp Paid By (only if submitted), introducing the Parties cleanly.
 - recital: Cohesive "WHEREAS" recitals setting out transaction background using real submitted details.
 - operativeHeading: "NOW THEREFORE THIS AGREEMENT WITNESSETH AND IT IS HEREBY MUTUALLY AGREED AS UNDER:"
-- clauses: Exhaustive, crisp, non-repetitive numbered legal clauses incorporating 100% of EVERY non-empty detail submitted across ALL View pages (Page 1 through last page — financial terms, dates, property/asset/service terms, Yes/No selections, accepted covenants, default/remedies, force majeure where appropriate, governing law & city jurisdiction). Expand clause count as needed so ZERO View page details are left out!
-- particularsTable: Clean { label, value } rows summarizing ALL substantive asset, property, vehicle, financial, or transaction particulars submitted across ALL View pages — omit ONLY Proof logs, customer Total Price, and missing/blank fields!
+- clauses: Exhaustive, crisp, non-repetitive numbered legal clauses weaving 100% of EVERY non-empty detail submitted across ALL View pages into formal, spotless Indian legal English (no raw typos or unformatted slang).
+- particularsTable: Concise 5 to 8 short factual rows for key commercial/asset/property terms (never duplicate Party 1/Party 2 personal details or cram long paragraphs into table cells).
 - verificationClause: "".
 - closingStatement: "IN WITNESS WHEREOF, the parties hereto have set their respective hands hereunto at [Place] on [Date]..." (mention witnesses ONLY if submitted).`;
   }
@@ -485,20 +482,21 @@ export async function structureLegalDraftWithGemini(
 
 ${categoryBlueprint}
 
-MANDATORY DATA COMPLETENESS & LANGUAGE PERFECTION RULES:
-1. ZERO OMISSION — INCLUDE 100% OF VIEW FORM DETAILS (PAGE 1 THROUGH LAST PAGE):
-   - You are given \`completeViewFormPages\` (every page shown in the user's View screen: Page 1, Page 2, Page 3, Page 4, Page 5, Page 6, Page 7+, including admin edits), \`confirmedDeclarations\`, and \`submittedOrderPayload\`.
-   - EVERY SINGLE non-empty item across ALL pages (names, relations, ages, PAN, Aadhaar, contacts, addresses, dates, ₹ amounts, durations, Yes/No options, asset/vehicle/property/service/affidavit/NOC specifics, conditions, jurisdiction) MUST be written into the legal draft (\`preambleText\`, \`recital\`, \`particularsTable\`, and \`clauses\`). Do NOT summarize away, skip, or drop any field from any page!
-   - Exclude ONLY: Proof logs / Consent Proof / Platform Indemnity, Customer Billing Total (\`Total Price\` / platform order fee), raw UI flags, and missing/blank fields.
-2. STRICT ZERO-MISSING-FIELD / ZERO-PLACEHOLDER RULE:
-   - NEVER output "Not Provided", "Not Applicable", "Not Mentioned", "Not Specified", "Not Available", "N/A", "TBD", "Unknown", "None", "Nil", "____", "[Insert ...]", or empty labels like "PAN:" or "Father Name:".
-   - If a field is missing or omitted from \`completeViewFormPages\` / \`submittedOrderPayload\`, SEAMLESSLY OMIT that phrase from the sentence so the prose reads naturally and grammatically intact.
-3. SPOTLESS SPELLING, GRAMMAR & AUTHENTIC INDIAN LEGAL FORMAT:
-   - Write crisp, formal, authoritative Indian legal English with flawless spelling, punctuation, capitalization, and syntax.
-   - NEVER dump raw code keys (no \`camelCase\`, no \`snake_case\`, no \`topic: ... answer: ...\`), UI markers ("(Mandatory)", "(Optional)", "Ticked (Checked)", "Terms Responses", "Covenant 37", "Is Above18", "Filled", "Confirmed", "Page Number", "Section Title", "Total Amount Payable Post-Delivery"), or internal IDs ("cot_har_...").
-   - NEVER include platform clickwrap indemnity text ("Cotrix Tax & Compliance Group Immunity", "Important Legal Notice & User Indemnity", IP address, User-Agent, Record Hash).
-4. DEDUPLICATION & STRUCTURAL FLAGS:
-   - Merge overlapping confirmations cleanly so each covenant/fact appears ONCE in cohesive, authoritative prose.
+MANDATORY DATA COMPLETENESS, PROSE POLISHING & ZERO-CONTRADICTION RULES:
+1. REWRITE & POLISH USER INPUTS (NO RAW TYPOS OR SLANG):
+   - Users frequently submit rough English, spelling errors, or Hinglish phrases (e.g., "thife cut my pokit and my 2000 cash and pan lost", "School use py pan card for scholarship", "no police complaint yet").
+   - You MUST rewrite all narrative text into grammatically spotless, authoritative Indian legal English with clean sentence case and punctuation (e.g., "During a journey near Mainpuri Railway Station, my pocket was picked, resulting in the loss of ₹2,000/- in cash and my original PAN Card"; "submission before the concerned school/scholarship authority for scholarship verification"). NEVER copy spelling typos or broken phrasing verbatim!
+2. EXACT FACTUAL CONSISTENCY & ZERO CONTRADICTIONS:
+   - \`completeViewFormPages\` is the single authoritative source of truth. Copy EVERY Date of Birth, date, year, document number, PAN, Aadhaar, phone, ₹ amount, and location CHARACTER-FOR-CHARACTER identically everywhere in the document (e.g., NEVER write 2008 in one place and 2009 in another!).
+   - Synthesize related facts logically without contradiction (e.g., connect theft/pickpocketing circumstances + diligent search + no formal police complaint lodged yet + request for duplicate/re-issued PAN Card for school scholarship smoothly in clear legal sequence).
+3. ZERO GENERIC TEMPLATE PLACEHOLDERS & ZERO MISSING TOKENS:
+   - FORBIDDEN to write generic phrases like "a certain original document" when real document details exist! Weave exact submitted names, numbers, dates, and places directly into the operative clauses.
+   - NEVER output "Not Provided", "Not Applicable", "Not Mentioned", "Not Specified", "Not Available", "N/A", "TBD", "Unknown", "None", "Nil", "____", or "[Insert ...]". Omit missing fields seamlessly.
+   - NEVER dump raw code keys, UI flags ("(Mandatory)", "(Optional)", "Ticked (Checked)", "Terms Responses", "Is Above18", "Filled", "Confirmed", "Page Number", "Section Title", "Total Price"), internal IDs ("cot_har_..."), or platform indemnity text.
+4. ZERO OMISSION WITHOUT TABLE BLOAT:
+   - Cover 100% of every non-empty detail across ALL pages in \`completeViewFormPages\` (omitting ONLY Proof logs, customer billing Total Price, and missing fields).
+   - Keep \`particularsTable\` concise (4 to 8 short key-value factual rows max so it fits cleanly on one page without splitting into "Schedule Particulars (Continued)"). Put narrative descriptions inside numbered \`clauses\`.
+5. STRUCTURAL FLAGS:
    - WITNESSES: \`hasSubmittedWitnesses\` is ${presence.hasSubmittedWitnesses ? 'TRUE (include submitted witnesses cleanly)' : 'FALSE — set includeWitnesses = false and NEVER mention witnesses anywhere'}.
    - SECOND PARTY: \`hasSubmittedSecondParty\` is ${presence.hasSubmittedSecondParty ? 'TRUE' : 'FALSE — set includeSecondParty = false and NEVER mention Second Party'}.
    - PROPERTY TERMS: \`hasSubmittedPropertyTerms\` is ${presence.hasSubmittedPropertyTerms ? 'TRUE' : 'FALSE — set includePropertySchedule = false and DO NOT invent lease/rent boilerplate'}.`;
@@ -517,7 +515,7 @@ MANDATORY DATA COMPLETENESS & LANGUAGE PERFECTION RULES:
     submittedOrderPayload: sanitizedInput,
   };
 
-  const prompt = `Draft the complete, court-ready Indian ${presence.docCategory.toUpperCase()} legal instrument in structured JSON. You MUST analyze and include EVERY SINGLE non-empty detail from ALL pages in \`completeViewFormPages\` plus \`confirmedDeclarations\` and \`submittedOrderPayload\`, omitting ONLY Proof logs, customer billing total, and missing/blank fields:\n\n${JSON.stringify(promptPayload, null, 2)}`;
+  const prompt = `Draft the complete, contradiction-free, court-ready Indian ${presence.docCategory.toUpperCase()} legal instrument in structured JSON. Polish any user spelling/grammar errors into formal legal English while keeping ALL exact dates, DOBs, numbers, IDs, amounts, and places 100% identical across all sections, weaving 100% of \`completeViewFormPages\` cleanly (concise 4-8 row particularsTable + full fact-woven clauses):\n\n${JSON.stringify(promptPayload, null, 2)}`;
 
   const timeoutMs = Math.max(2500, Number(options.timeoutMs) || DEFAULT_GEMINI_TIMEOUT_MS);
   const modelsToTry = options.singleAttempt ? ['gemini-4-hydrogen'] : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
@@ -696,10 +694,12 @@ MANDATORY DATA COMPLETENESS & LANGUAGE PERFECTION RULES:
     for (const entry of allViewEntries) {
       if (isViewEntryCoveredInText(entry, searchableText, searchableNorm)) continue;
       if (entry.kind === 'declaration') {
+        const cleanQ = polishUserSubmittedProse(entry.question);
+        if (!cleanQ) continue;
         const bodyTxt =
-          presence.docCategory === 'affidavit' && !/^(that|i)\b/i.test(entry.question)
-            ? `That ${entry.question.charAt(0).toLowerCase()}${entry.question.slice(1)}`
-            : entry.question;
+          presence.docCategory === 'affidavit' && !/^(that|i)\b/i.test(cleanQ)
+            ? `That ${cleanQ.charAt(0).toLowerCase()}${cleanQ.slice(1)}`
+            : cleanQ;
         extraDeclClauses.push({
           id: `view-decl-${extraDeclClauses.length + 1}`,
           title: 'Confirmed Undertaking & Declaration',
@@ -708,12 +708,29 @@ MANDATORY DATA COMPLETENESS & LANGUAGE PERFECTION RULES:
         searchableText += ` ${bodyTxt}`;
         searchableNorm = normKey(searchableText);
       } else {
-        const lblNorm = normKey(entry.question);
-        if (!seenTableLabels.has(lblNorm)) {
-          seenTableLabels.add(lblNorm);
-          cleanedParticulars.push({ label: entry.question, value: entry.answer });
-          searchableText += ` ${entry.question} ${entry.answer}`;
+        const polishedVal = polishUserSubmittedProse(entry.answer);
+        if (!polishedVal) continue;
+        // Long narrative fields go cleanly into Clauses instead of bloating particularsTable across pages
+        if (polishedVal.length > 65 || cleanedParticulars.length >= 10) {
+          const bodyTxt =
+            presence.docCategory === 'affidavit'
+              ? `That regarding ${entry.question}, it is affirmed that ${polishedVal.charAt(0).toLowerCase()}${polishedVal.slice(1)}.`
+              : `${entry.question}: ${polishedVal}.`;
+          extraDeclClauses.push({
+            id: `view-field-${extraDeclClauses.length + 1}`,
+            title: entry.question,
+            body: bodyTxt
+          });
+          searchableText += ` ${entry.question} ${polishedVal}`;
           searchableNorm = normKey(searchableText);
+        } else {
+          const lblNorm = normKey(entry.question);
+          if (!seenTableLabels.has(lblNorm)) {
+            seenTableLabels.add(lblNorm);
+            cleanedParticulars.push({ label: entry.question, value: polishedVal });
+            searchableText += ` ${entry.question} ${polishedVal}`;
+            searchableNorm = normKey(searchableText);
+          }
         }
       }
     }

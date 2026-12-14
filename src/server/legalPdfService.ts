@@ -15,19 +15,25 @@ import { fileURLToPath } from 'url';
 import { extractCompleteOrderInspection, extractNestedOrderContext, isValueEmpty } from '../utils/formFieldExtractor.ts';
 import { extractOrderQaDocument } from '../utils/qaPayloadUtils.ts';
 import {
+  buildRichCategoryFallbackClauses,
   classifyLegalDocumentCategory,
   cleanLegalProseText,
   collectCompleteViewQaEntries,
   deduplicateAndCleanClauses,
   extractCleanParticularsRows,
+  findAuthoritativeViewField,
+  formatAgeOrDobSegment,
   getPartyRoleLabels,
   isBannedNoiseKey,
   isBannedNoiseText,
+  isGenericBoilerplateClauses,
   isMissingPlaceholderValue,
   isPlatformIndemnityText,
   isViewEntryCoveredInText,
   LegalDocumentCategory,
-  ParticularsRow
+  ParticularsRow,
+  polishUserSubmittedProse,
+  shouldDiscardPrebuiltPreamble
 } from '../utils/legalDocumentHelpers.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -328,6 +334,19 @@ export async function generateLegalAgreementPdf(
 
       const nestedCtx = extractNestedOrderContext(order as any);
       const inspection = extractCompleteOrderInspection(order as any);
+      const viewQaEntries = collectCompleteViewQaEntries(extractOrderQaDocument(order as any, 'view').sections || []);
+      const viewDobOrAge = findAuthoritativeViewField(viewQaEntries, [
+        /^dob$/i,
+        /^dateofbirth$/i,
+        /^deponentdob$/i,
+        /^birthdate$/i,
+        /\bdate\s*of\s*birth\b/i,
+        /\bdob\b/i,
+        /\bbirth\s*date\b/i,
+        /^age$/i,
+        /^ageordob$/i,
+        /\bdeponent.*age\b/i
+      ]);
 
       const docCategory: LegalDocumentCategory = classifyLegalDocumentCategory(order as any, order.legalData, nestedCtx);
       const safeFormTitle = cleanLegalProseText(pickVal(order.legalData?.documentTitle, order.formName, order.documentTitle)) || 'LEGAL INSTRUMENT';
@@ -344,7 +363,7 @@ export async function generateLegalAgreementPdf(
         fullName: pickVal(p1Raw.fullName, p1Raw.name, nestedCtx.party1.fullName, order.clientName) || 'Deponent / Executant',
         relationshipType: pickVal(p1Raw.relationshipType, nestedCtx.party1.relationshipType) || 'S/o',
         relativeName: pickVal(p1Raw.relativeName, p1Raw.fatherName, p1Raw.fatherHusbandName, nestedCtx.party1.relativeName),
-        age: pickVal(p1Raw.age, nestedCtx.party1.ageOrDob, nestedCtx.party1.age),
+        age: pickVal(viewDobOrAge, p1Raw.age, nestedCtx.party1.ageOrDob, nestedCtx.party1.age),
         pan: pickVal(p1Raw.pan, p1Raw.panNumber, nestedCtx.party1.pan),
         phone: pickVal(p1Raw.phone, p1Raw.mobile, nestedCtx.party1.phone, order.clientPhone),
         email: pickVal(p1Raw.email, nestedCtx.party1.email, order.clientEmail, raw.clientEmail, raw.email),
@@ -434,7 +453,6 @@ export async function generateLegalAgreementPdf(
       const isUnilateralDoc = !hasValidP2 && (isAffidavitDoc || isNocDoc || isDeclarationDoc || order.legalData?.includeSecondParty === false);
 
       const submittedWitnesses = order.legalData?.includeWitnesses === false ? [] : nestedCtx.witnesses;
-      const viewQaEntries = collectCompleteViewQaEntries(extractOrderQaDocument(order as any, 'view').sections || []);
 
       const confirmedDeclarationTexts: string[] = [];
       const seenDeclNorm = new Set<string>();
@@ -453,7 +471,7 @@ export async function generateLegalAgreementPdf(
         .filter((entry) => entry.kind === 'declaration')
         .forEach((entry) => pushDeclText(entry.question));
 
-      // Pre-clean saved/AI clauses first so coverage reconciliation checks against them
+      // Pre-clean saved/AI clauses first and discard stale generic boilerplate ("a certain original document")
       let rawClausesList: Array<{ id?: string; title?: string; body?: string }> = [];
       if (Array.isArray(order.legalData?.clauses) && order.legalData.clauses.length > 0) {
         rawClausesList = order.legalData.clauses.map((c: any, idx: number) => ({
@@ -468,18 +486,43 @@ export async function generateLegalAgreementPdf(
           body: safePdfStr(c?.body || c?.text || c)
         }));
       }
-      const prebuiltAiClauses = deduplicateAndCleanClauses(rawClausesList);
+      const cleanedPrebuilt = deduplicateAndCleanClauses(rawClausesList);
+      const hasBoilerplateClauses = isGenericBoilerplateClauses(cleanedPrebuilt);
+      const prebuiltAiClauses = hasBoilerplateClauses ? [] : cleanedPrebuilt;
 
-      // Extract clean particulars rows and reconcile 100% of View Pages 1..N (zero omissions)
+      const rawPreambleCandidate = safePdfStr(order.legalData?.preambleText);
+      const effectivePreambleText = rawPreambleCandidate.trim() && !shouldDiscardPrebuiltPreamble(rawPreambleCandidate, viewDobOrAge || p1.age, hasBoilerplateClauses)
+        ? cleanLegalProseText(rawPreambleCandidate)
+        : '';
+
+      const coreSkipNorms = new Set([
+        'state', 'stateut', 'stampdutypaidby', 'stamppapermode', 'stamppaperoverride',
+        'stampdutyvalue', 'stampdutyamount', 'executiondate', 'executionplace',
+        'verificationdate', 'verificationplace', 'verificationcity', 'verificationstate',
+        'verificationcitycityplace', 'verificationcitystateut',
+        'fullname', 'name', 'entitytype', 'fatherhusbandname', 'fathername', 'husbandname',
+        'relativename', 'relationshiptype', 'age', 'dob', 'dateofbirth', 'birthdate',
+        'ageordob', 'deponentdob', 'pan', 'pannumber', 'aadhaar', 'aadhaarnumber', 'aadhaarlast4',
+        'phone', 'mobile', 'email', 'address', 'fulladdress', 'pincode', 'witnesses',
+        'witness1', 'witness2', 'secondpartyname', 'secondpartyfullname', 'party2name',
+        'firstpartyname', 'party1name', 'landlordname', 'tenantname', 'lessorname',
+        'lesseename', 'deponentname'
+      ]);
+
+      // Extract clean, concise particulars rows (short key-value facts only; narratives go into Clauses)
       const particularsRows: ParticularsRow[] = [];
       const seenPartNorm = new Set<string>();
+      const isFreshV4Ai = Boolean(order.legalData?.aiFormatted && Number(order.legalData?.aiDraftVersion || 0) >= 4 && !hasBoilerplateClauses);
+
       if (Array.isArray(order.legalData?.particularsTable) && order.legalData.particularsTable.length > 0) {
         for (const r of order.legalData.particularsTable) {
           const lbl = cleanLegalProseText(safePdfStr(r?.label));
-          const val = cleanLegalProseText(safePdfStr(r?.value));
+          const val = polishUserSubmittedProse(safePdfStr(r?.value));
           if (!lbl || !val || isMissingPlaceholderValue(val) || isBannedNoiseKey(lbl) || isBannedNoiseText(val) || isPlatformIndemnityText(val)) continue;
           const nl = normalizePdfDedupKey(lbl);
-          if (!nl || seenPartNorm.has(nl)) continue;
+          if (!nl || seenPartNorm.has(nl) || coreSkipNorms.has(nl)) continue;
+          if (!isFreshV4Ai && val.length > 70) continue;
+          if (particularsRows.length >= 9) break;
           seenPartNorm.add(nl);
           particularsRows.push({ label: lbl, value: val });
         }
@@ -487,7 +530,7 @@ export async function generateLegalAgreementPdf(
 
       let searchableText = [
         docTitle,
-        safePdfStr(order.legalData?.preambleText),
+        effectivePreambleText,
         safePdfStr(order.legalData?.recital),
         safePdfStr(order.legalData?.operativeHeading),
         safePdfStr(order.legalData?.verificationClause),
@@ -521,30 +564,25 @@ export async function generateLegalAgreementPdf(
         if (entry.kind !== 'field') continue;
         if (isBannedNoiseKey(entry.question) || isBannedNoiseKey(entry.key)) continue;
         const nl = normalizePdfDedupKey(entry.question);
-        if (!nl || seenPartNorm.has(nl)) continue;
+        const kl = normalizePdfDedupKey(entry.key);
+        if (!nl || seenPartNorm.has(nl) || coreSkipNorms.has(nl) || coreSkipNorms.has(kl)) continue;
         if (isViewEntryCoveredInText(entry, searchableText, searchableNorm)) continue;
 
+        const polishedVal = polishUserSubmittedProse(entry.answer);
+        if (!polishedVal || polishedVal.length > 70 || particularsRows.length >= 9) continue;
+
         seenPartNorm.add(nl);
-        particularsRows.push({ label: entry.question, value: entry.answer });
-        searchableText += ` ${entry.question} ${entry.answer}`;
+        particularsRows.push({ label: entry.question, value: polishedVal });
+        searchableText += ` ${entry.question} ${polishedVal}`;
         searchableNorm = normalizePdfDedupKey(searchableText);
       }
 
       if (particularsRows.length === 0 || !order.legalData?.particularsTable?.length) {
-        const alreadyCoveredNorm = new Set([
-          'state', 'stateut', 'stampdutypaidby', 'stamppapermode', 'stamppaperoverride',
-          'stampdutyvalue', 'stampdutyamount', 'executiondate', 'executionplace',
-          'verificationdate', 'verificationplace', 'fullname', 'name', 'entitytype',
-          'fatherhusbandname', 'relativename', 'relationshiptype', 'age', 'dob', 'ageordob',
-          'pan', 'pannumber', 'aadhaar', 'aadhaarnumber', 'aadhaarlast4', 'phone', 'mobile',
-          'email', 'address', 'fulladdress', 'pincode', 'witnesses', 'witness1', 'witness2',
-          'secondpartyname', 'secondpartyfullname', 'party2name', 'firstpartyname', 'party1name',
-          'landlordname', 'tenantname', 'lessorname', 'lesseename', 'deponentname'
-        ]);
         const pushFallbackRows = (rows: ParticularsRow[]) => {
           for (const r of rows) {
             const nl = normalizePdfDedupKey(r.label);
-            if (!nl || seenPartNorm.has(nl)) continue;
+            if (!nl || seenPartNorm.has(nl) || coreSkipNorms.has(nl)) continue;
+            if (r.value.length > 70 || particularsRows.length >= 9) continue;
             const covered = isViewEntryCoveredInText(
               { kind: 'field', pageTitle: '', key: r.label, question: r.label, answer: r.value },
               searchableText,
@@ -557,8 +595,8 @@ export async function generateLegalAgreementPdf(
             searchableNorm = normalizePdfDedupKey(searchableText);
           }
         };
-        pushFallbackRows(extractCleanParticularsRows(nestedCtx.block4Entries, alreadyCoveredNorm));
-        pushFallbackRows(extractCleanParticularsRows(nestedCtx.allCleanFields, alreadyCoveredNorm));
+        pushFallbackRows(extractCleanParticularsRows(nestedCtx.block4Entries, coreSkipNorms));
+        pushFallbackRows(extractCleanParticularsRows(nestedCtx.allCleanFields, coreSkipNorms));
       }
 
       // Embed uploaded e-Stamp image across Page 1 if available (PNG / JPEG buffer)
@@ -625,28 +663,28 @@ export async function generateLegalAgreementPdf(
       ensurePageSpace(60);
       if (isAffidavitDoc) {
         const openingSentence = cleanLegalProseText(
-          pickVal(order.legalData?.preambleText) ||
-            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, aged ${p1.age}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.aadhaar ? `, Aadhaar No. ${p1.aadhaar.length <= 4 ? `XXXX-XXXX-${p1.aadhaar}` : p1.aadhaar}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}${p1.email ? ` (Email: ${p1.email})` : ''}, do hereby solemnly affirm and declare on oath at ${execPlace}, ${state} on this ${execDate} as under:`
+          pickVal(effectivePreambleText) ||
+            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.aadhaar ? `, Aadhaar No. ${p1.aadhaar.length <= 4 ? `XXXX-XXXX-${p1.aadhaar}` : p1.aadhaar}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}${p1.email ? ` (Email: ${p1.email})` : ''}, do hereby solemnly affirm and declare on oath at ${execPlace}, ${state} on this ${execDate} as under:`
         );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(openingSentence, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
         doc.moveDown(0.65);
       } else if (isNocDoc) {
         const nocIntro = cleanLegalProseText(
-          pickVal(order.legalData?.preambleText) ||
-            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, aged ${p1.age}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.address ? `, owner / authorized signatory residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}, do hereby issue this No Objection Certificate at ${execPlace}, ${state} on this ${execDate}${nocRecipientName ? ` in favour of ${nocRecipientName}` : ''}${prop?.fullAddress ? ` in respect of premises situated at ${prop.fullAddress}` : ''}, and confirm as follows:`
+          pickVal(effectivePreambleText) ||
+            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.address ? `, owner / authorized signatory residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}, do hereby issue this No Objection Certificate at ${execPlace}, ${state} on this ${execDate}${nocRecipientName ? ` in favour of ${nocRecipientName}` : ''}${prop?.fullAddress ? ` in respect of premises situated at ${prop.fullAddress}` : ''}, and confirm as follows:`
         );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(nocIntro, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
         doc.moveDown(0.65);
       } else if (isUnilateralDoc) {
         const declIntro = cleanLegalProseText(
-          pickVal(order.legalData?.preambleText) ||
-            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, aged ${p1.age}` : ''}${p1.pan ? `, PAN: ${p1.pan}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? `, Mobile: ${p1.phone}` : ''}${p1.email ? `, Email: ${p1.email}` : ''}, do hereby execute and declare this ${docTitle} at ${execPlace}, ${state} on this ${execDate} as follows:`
+          pickVal(effectivePreambleText) ||
+            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, PAN: ${p1.pan}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? `, Mobile: ${p1.phone}` : ''}${p1.email ? `, Email: ${p1.email}` : ''}, do hereby execute and declare this ${docTitle} at ${execPlace}, ${state} on this ${execDate} as follows:`
         );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(declIntro, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
         doc.moveDown(0.65);
       } else {
         const preambleStr = cleanLegalProseText(
-          pickVal(order.legalData?.preambleText) ||
+          pickVal(effectivePreambleText) ||
             `THIS ${docTitle} is made and executed at ${execPlace} (${state}) on this ${execDate}${duty > 0 ? ` (Non-Judicial Stamp Duty: ₹${duty}/-${stampDutyPaidBy ? `, paid by ${stampDutyPaidBy}` : ''})` : ''}${hasValidP2 ? ', BETWEEN:' : ':'}`
         );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(preambleStr, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
@@ -656,7 +694,7 @@ export async function generateLegalAgreementPdf(
         const p1Parts: string[] = [p1.fullName];
         if (p1.entityType) p1Parts.push(`(${p1.entityType})`);
         if (p1.relativeName) p1Parts.push(`${p1.relationshipType} ${p1.relativeName}`);
-        if (p1.age) p1Parts.push(`aged ${p1.age}`);
+        if (p1.age) p1Parts.push(formatAgeOrDobSegment(p1.age));
         if (p1.pan) p1Parts.push(`PAN: ${p1.pan}`);
         if (p1.aadhaar) p1Parts.push(`Aadhaar No.: ${p1.aadhaar.length <= 4 ? `XXXX-XXXX-${p1.aadhaar}` : p1.aadhaar}`);
         if (p1.phone) p1Parts.push(`Mobile: ${p1.phone}`);
@@ -682,7 +720,7 @@ export async function generateLegalAgreementPdf(
           const p2Parts: string[] = [p2.fullName || roleLabels.party2Short];
           if (p2.entityType) p2Parts.push(`(${p2.entityType})`);
           if (p2.relativeName) p2Parts.push(`${p2.relationshipType} ${p2.relativeName}`);
-          if (p2.age) p2Parts.push(`aged ${p2.age}`);
+          if (p2.age) p2Parts.push(formatAgeOrDobSegment(p2.age));
           if (p2.pan) p2Parts.push(`PAN: ${p2.pan}`);
           if (p2.aadhaar) p2Parts.push(`Aadhaar No.: ${p2.aadhaar.length <= 4 ? `XXXX-XXXX-${p2.aadhaar}` : p2.aadhaar}`);
           if (p2.phone) p2Parts.push(`Mobile: ${p2.phone}`);
@@ -775,18 +813,38 @@ export async function generateLegalAgreementPdf(
       );
       doc.moveDown(0.45);
 
-      // Clauses / Statements (AI-formatted reconciled with View declarations OR clean deduplicated category fallback)
+      // Clauses / Statements (AI-formatted reconciled with View fields/declarations OR fact-woven fallback)
       let clausesToPrint = prebuiltAiClauses;
 
       if (clausesToPrint.length > 0) {
         let coveredText = [
           ...clausesToPrint.map((c) => `${c.title} ${c.body}`),
           ...particularsRows.map((r) => `${r.label} ${r.value}`),
-          safePdfStr(order.legalData?.preambleText),
-          safePdfStr(order.legalData?.recital)
+          effectivePreambleText,
+          safePdfStr(order.legalData?.recital),
+          JSON.stringify(p1),
+          p2 ? JSON.stringify(p2) : '',
+          prop ? JSON.stringify(prop) : ''
         ].join(' ');
         let coveredNorm = normalizePdfDedupKey(coveredText);
-        const extraDeclClauses: Array<{ id?: string; title?: string; body?: string }> = [];
+        const extraClauses: Array<{ id?: string; title?: string; body?: string }> = [];
+
+        for (const entry of viewQaEntries) {
+          if (entry.kind !== 'field') continue;
+          if (isBannedNoiseKey(entry.question) || isBannedNoiseKey(entry.key)) continue;
+          if (isViewEntryCoveredInText(entry, coveredText, coveredNorm)) continue;
+          const polishedAns = polishUserSubmittedProse(entry.answer);
+          if (!polishedAns) continue;
+          extraClauses.push({
+            id: `view-field-${extraClauses.length + 1}`,
+            title: entry.question,
+            body: isAffidavitDoc
+              ? `That regarding ${entry.question}, ${polishedAns.charAt(0).toLowerCase()}${polishedAns.slice(1)}.`
+              : `${entry.question}: ${polishedAns}.`
+          });
+          coveredText += ` ${entry.question} ${polishedAns}`;
+          coveredNorm = normalizePdfDedupKey(coveredText);
+        }
 
         for (const declText of confirmedDeclarationTexts) {
           const entry = { kind: 'declaration' as const, pageTitle: '', key: declText, question: declText, answer: 'Confirmed' };
@@ -794,8 +852,8 @@ export async function generateLegalAgreementPdf(
           const bodyStr = isAffidavitDoc && !/^(that|i)\b/i.test(declText)
             ? `That ${declText.charAt(0).toLowerCase()}${declText.slice(1)}`
             : declText;
-          extraDeclClauses.push({
-            id: `view-decl-${extraDeclClauses.length + 1}`,
+          extraClauses.push({
+            id: `view-decl-${extraClauses.length + 1}`,
             title: derivePdfTopicTitle(declText, docCategory),
             body: bodyStr
           });
@@ -803,79 +861,36 @@ export async function generateLegalAgreementPdf(
           coveredNorm = normalizePdfDedupKey(coveredText);
         }
 
-        if (extraDeclClauses.length > 0) {
-          clausesToPrint = deduplicateAndCleanClauses([...clausesToPrint, ...extraDeclClauses]);
+        if (extraClauses.length > 0) {
+          clausesToPrint = deduplicateAndCleanClauses([...clausesToPrint, ...extraClauses]);
         }
       }
 
       if (clausesToPrint.length === 0) {
-        const fallbackList: Array<{ id?: string; title?: string; body?: string }> = [];
-        if (isAffidavitDoc) {
-          fallbackList.push({
-            id: 'aff-id',
-            title: 'Identity & Competency',
-            body: 'That I am a citizen of India, major by age, and competent to swear and execute this Affidavit on oath.'
-          });
-          if (aff?.oldName || aff?.newName) {
-            fallbackList.push({
-              id: 'aff-nc',
-              title: 'Particulars of Name Change',
-              body: `That my former name recorded earlier is "${aff.oldName || 'Previous Name'}" and I have adopted and shall henceforth be known as "${aff.newName || p1.fullName}" for all official and personal purposes.`
-            });
-          }
-          if (aff?.reasonForAffidavit) {
-            fallbackList.push({
-              id: 'aff-rsn',
-              title: 'Purpose & Facts',
-              body: `That this Affidavit is executed for ${aff.reasonForAffidavit} and all particulars stated herein are true to my personal knowledge.`
-            });
-          }
-        } else if (isNocDoc) {
-          fallbackList.push({
-            id: 'noc-grant',
-            title: 'Grant of No Objection',
-            body: `That I, ${p1.fullName}, being the lawful owner / authorized signatory of the scheduled premises${prop?.fullAddress ? ` at ${prop.fullAddress}` : ''}, grant my unequivocal No Objection to ${nocRecipientName || 'the Applicant'} for using the said premises for ${nestedCtx.purpose || 'lawful commercial / GST / business registration purposes'}.`
-          });
-          fallbackList.push({
-            id: 'noc-comp',
-            title: 'Statutory Compliance',
-            body: 'That the Applicant shall conduct operations strictly in accordance with municipal, GST, and statutory regulations without unauthorized structural alteration.'
-          });
-        } else if (particularsRows.length > 0) {
-          const summary = particularsRows.map((r) => `${r.label}: ${r.value}`).join('; ');
-          fallbackList.push({
-            id: 'subj-part',
-            title: 'Subject Matter & Material Particulars',
-            body: `${isDeclarationDoc ? 'The Declarant records and confirms the material particulars of this declaration: ' : 'The Parties agree that the material particulars governing this Agreement are: '}${summary}.`
-          });
-        }
-
-        confirmedDeclarationTexts.forEach((declText, idx) => {
-          const bodyStr = isAffidavitDoc && !/^(that|i)\b/i.test(declText)
-            ? `That ${declText.charAt(0).toLowerCase()}${declText.slice(1)}`
-            : declText;
-          fallbackList.push({
-            id: `decl-${idx}`,
-            title: derivePdfTopicTitle(declText, docCategory),
-            body: bodyStr
-          });
+        clausesToPrint = buildRichCategoryFallbackClauses({
+          docCategory,
+          docTitle: safeFormTitle,
+          party1Name: p1.fullName,
+          party1Address: p1.address,
+          nocRecipientName,
+          purpose: nestedCtx.purpose,
+          execPlace,
+          propAddress: prop?.fullAddress,
+          affidavit: aff
+            ? {
+                oldName: aff.oldName,
+                newName: aff.newName,
+                reasonForAffidavit: aff.reasonForAffidavit,
+                gapDuration: aff.gapDuration,
+                educationalInstitution: aff.educationalInstitution,
+                declarationStatements: Array.isArray(aff.declarationStatements) ? aff.declarationStatements : undefined
+              }
+            : undefined,
+          particularsRows,
+          viewQaEntries,
+          confirmedDeclarationTexts,
+          actReference: order.legalData?.statutoryArticle
         });
-
-        if (isAffidavitDoc) {
-          fallbackList.push({
-            id: 'aff-truth',
-            title: 'Truth & Non-Concealment',
-            body: 'That nothing material has been concealed or misrepresented herein, and this Affidavit is executed voluntarily without coercion or undue influence.'
-          });
-        } else if (docCategory === 'agreement') {
-          fallbackList.push({
-            id: 'gov-law',
-            title: 'Governing Law & Jurisdiction',
-            body: `This Agreement shall be governed by the laws of India and any dispute arising hereunder shall be subject to the exclusive jurisdiction of competent civil courts at ${execPlace}.`
-          });
-        }
-
-        clausesToPrint = deduplicateAndCleanClauses(fallbackList);
       }
 
       clausesToPrint.forEach((cl, index) => {
@@ -890,7 +905,7 @@ export async function generateLegalAgreementPdf(
 
       // Mandatory Verification Paragraph (Affidavits / Verified Declarations)
       const verClauseText = pickVal(
-        cleanLegalProseText(order.legalData?.verificationClause || ''),
+        !hasBoilerplateClauses ? cleanLegalProseText(order.legalData?.verificationClause || '') : '',
         isAffidavitDoc
           ? `VERIFICATION: Verified at ${nestedCtx.verificationPlace || execPlace}, ${state} on this ${nestedCtx.verificationDate || execDate} that the contents of paragraphs 1 to ${clausesToPrint.length} of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom.`
           : ''

@@ -152,7 +152,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
     if (
       oid &&
       currentWatchingOrder.category !== 'registration' &&
-      (!currentWatchingOrder.legalData?.aiFormatted || aiVersion < 3) &&
+      (!currentWatchingOrder.legalData?.aiFormatted || aiVersion < 4) &&
       !autoFormattedIdsRef.current.has(oid)
     ) {
       autoFormattedIdsRef.current.add(oid);
