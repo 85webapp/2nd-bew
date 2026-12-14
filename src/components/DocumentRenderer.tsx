@@ -17,11 +17,13 @@ import { LEGAL_TEMPLATES, STATUTORY_FORMAT_TEMPLATES } from '../utils/templates'
 import { extractCompleteOrderInspection, extractNestedOrderContext, isValueEmpty } from '../utils/formFieldExtractor';
 import { extractOrderQaDocument } from '../utils/qaPayloadUtils';
 import {
+  assembleSplitAddresses,
   buildRichCategoryFallbackClauses,
   classifyLegalDocumentCategory,
   cleanLegalProseText,
   collectCompleteViewQaEntries,
   deduplicateAndCleanClauses,
+  entrySignature,
   extractCleanParticularsRows,
   findAuthoritativeViewField,
   formatAgeOrDobSegment,
@@ -33,9 +35,12 @@ import {
   isPlatformIndemnityText,
   isViewEntryCoveredInText,
   LegalDocumentCategory,
+  mergeAddressSegments,
   ParticularsRow,
   polishUserSubmittedProse,
-  shouldDiscardPrebuiltPreamble
+  shouldDiscardPrebuiltPreamble,
+  syncVerificationClauseCount,
+  synthesizeNaturalClauseFromEntry
 } from '../utils/legalDocumentHelpers';
 import { Printer, Download, CheckCircle, Shield, Stamp, FileText, Layers, ArrowLeft, AlertTriangle } from 'lucide-react';
 import { IndianNonJudicialStampBackdrop } from './IndianNonJudicialStampBackdrop';
@@ -256,10 +261,15 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     };
   }, [order, raw, nestedCtx]);
 
-  // Complete Page 1..N View Q&A entries extracted upfront so View edits (like DOB) are authoritative everywhere
+  // Complete Page 1..N View Q&A entries extracted upfront so View edits (like DOB) & split addresses are authoritative everywhere
   const viewQaEntries = useMemo(
     () => collectCompleteViewQaEntries(extractOrderQaDocument(order, 'view').sections || []),
     [order]
+  );
+
+  const assembledAddresses = useMemo(
+    () => assembleSplitAddresses(viewQaEntries),
+    [viewQaEntries]
   );
 
   const viewDobOrAge = useMemo(
@@ -315,15 +325,18 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       pan: pickVal(party1Raw.pan, party1Raw.panNumber, nestedCtx.party1.pan),
       phone: pickVal(party1Raw.phone, party1Raw.mobile, nestedCtx.party1.phone, order?.clientPhone),
       email: pickVal(party1Raw.email, nestedCtx.party1.email, order?.clientEmail),
-      address: pickVal(party1Raw.address, party1Raw.fullAddress, nestedCtx.party1.address, raw.address),
+      address: mergeAddressSegments([
+        pickVal(party1Raw.address, party1Raw.fullAddress, nestedCtx.party1.address, raw.address),
+        assembledAddresses.party1FullAddress
+      ]),
       entityType: pickVal(party1Raw.entityType, nestedCtx.party1.entityType),
       aadhaar: pickVal(party1Raw.aadhaar, party1Raw.aadhaarNumber, party1Raw.aadhaarLast4, nestedCtx.party1.aadhaar),
-      pincode: pickVal(party1Raw.pincode, nestedCtx.party1.pincode),
+      pincode: pickVal(party1Raw.pincode, nestedCtx.party1.pincode, assembledAddresses.party1Pincode),
       signedByPoa: Boolean(party1Raw.signedByPoa ?? nestedCtx.party1.signedByPoa),
       poaHolderName: pickVal(party1Raw.poaHolderName, nestedCtx.party1.poaHolderName),
       propertyOwnershipProofType: pickVal(party1Raw.propertyOwnershipProofType, nestedCtx.party1.propertyOwnershipProofType)
     }),
-    [viewDobOrAge, party1Raw, nestedCtx, order?.clientName, order?.clientPhone, order?.clientEmail, raw.address]
+    [viewDobOrAge, party1Raw, nestedCtx, assembledAddresses.party1FullAddress, assembledAddresses.party1Pincode, order?.clientName, order?.clientPhone, order?.clientEmail, raw.address]
   );
 
   // Affidavit & NOC are strictly unilateral — never force Second Party onto them
@@ -339,7 +352,10 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     const fullName = pickVal(p2.fullName, p2.name, nestedCtx.party2?.fullName);
     const phone = pickVal(p2.phone, p2.mobile, nestedCtx.party2?.phone);
     const email = pickVal(p2.email, nestedCtx.party2?.email);
-    const address = pickVal(p2.address, p2.fullAddress, nestedCtx.party2?.address);
+    const address = mergeAddressSegments([
+      pickVal(p2.address, p2.fullAddress, nestedCtx.party2?.address),
+      assembledAddresses.party2FullAddress
+    ]);
     if (!fullName && !phone && !email && !address) return undefined;
     return {
       ...p2,
@@ -353,9 +369,9 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       address,
       entityType: pickVal(p2.entityType, nestedCtx.party2?.entityType),
       aadhaar: pickVal(p2.aadhaar, p2.aadhaarNumber, p2.aadhaarLast4, nestedCtx.party2?.aadhaar),
-      pincode: pickVal(p2.pincode, nestedCtx.party2?.pincode)
+      pincode: pickVal(p2.pincode, nestedCtx.party2?.pincode, assembledAddresses.party2Pincode)
     };
-  }, [shouldIncludeSecondParty, legalData.party2, nestedCtx.party2, roleLabels.party2Short]);
+  }, [shouldIncludeSecondParty, legalData.party2, nestedCtx.party2, assembledAddresses.party2FullAddress, assembledAddresses.party2Pincode, roleLabels.party2Short]);
 
   // Also capture Applicant/Business info for NOCs even when party2 block isn't bilateral
   const nocRecipientName = useMemo(() => {
@@ -372,14 +388,17 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
   const rawProp = useMemo(() => safeObj(legalData.propertyDetails), [legalData.propertyDetails]);
   const hasRealPropValues = useMemo(
-    () => Object.values(rawProp).some((v) => !isValueEmpty(v)),
-    [rawProp]
+    () => Object.values(rawProp).some((v) => !isValueEmpty(v)) || Boolean(assembledAddresses.premisesFullAddress),
+    [rawProp, assembledAddresses.premisesFullAddress]
   );
   const prop = useMemo(() => {
     if (!hasRealPropValues || legalData.includePropertySchedule === false) return undefined;
     return {
       ...rawProp,
-      fullAddress: pickVal(rawProp.fullAddress, rawProp.propertyAddress, rawProp.address),
+      fullAddress: mergeAddressSegments([
+        pickVal(rawProp.fullAddress, rawProp.propertyAddress, rawProp.address),
+        assembledAddresses.premisesFullAddress
+      ]),
       premisesType: pickVal(rawProp.premisesType, rawProp.propertyType),
       monthlyRentOrConsideration: pickVal(rawProp.monthlyRentOrConsideration, rawProp.monthlyRent, rawProp.rentAmount),
       securityDeposit: pickVal(rawProp.securityDeposit, rawProp.depositAmount),
@@ -388,7 +407,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       noticePeriodDays: pickVal(rawProp.noticePeriodDays, rawProp.noticePeriod),
       utilityChargesBorneBy: pickVal(rawProp.utilityChargesBorneBy, rawProp.electricityWaterCharges)
     };
-  }, [rawProp, hasRealPropValues, legalData.includePropertySchedule]);
+  }, [rawProp, hasRealPropValues, legalData.includePropertySchedule, assembledAddresses.premisesFullAddress]);
 
   const affidavit = useMemo(() => {
     const a = safeObj(legalData.affidavitDetails);
@@ -557,7 +576,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
     const mergedRows: ParticularsRow[] = [];
     const seen = new Set<string>();
-    const isFreshV4Ai = Boolean(legalData.aiFormatted && Number(legalData.aiDraftVersion || 0) >= 4 && !hasBoilerplateClauses);
+    const isFreshAi = Boolean(legalData.aiFormatted && Number(legalData.aiDraftVersion || 0) >= 5 && !hasBoilerplateClauses);
 
     if (Array.isArray(legalData.particularsTable) && legalData.particularsTable.length > 0) {
       for (const r of legalData.particularsTable) {
@@ -567,8 +586,8 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         const nl = normalizeDedupKey(lbl);
         if (!nl || seen.has(nl) || coreSkipNorms.has(nl)) continue;
         // Keep table concise: long prose narratives (>70 chars) belong in numbered Clauses, not a split table
-        if (!isFreshV4Ai && val.length > 70) continue;
-        if (mergedRows.length >= 9) break;
+        if (!isFreshAi && val.length > 70) continue;
+        if (mergedRows.length >= 8) break;
         seen.add(nl);
         mergedRows.push({ label: lbl, value: val });
       }
@@ -583,6 +602,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       safeStr(legalData.closingStatement),
       ...prebuiltAiClauses.map((c) => `${c.title} ${c.body}`),
       ...mergedRows.map((r) => `${r.label}: ${r.value}`),
+      ...assembledAddresses.assembledList.map((a) => a.fullAddress),
       JSON.stringify(party1),
       party2 ? JSON.stringify(party2) : '',
       prop ? JSON.stringify(prop) : '',
@@ -606,9 +626,10 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       .join(' ');
     let searchableNorm = normalizeDedupKey(searchableText);
 
-    // Reconcile short View fields into Schedule Particulars; long narrative fields (>70 chars) route to Clauses below
+    // Reconcile short View fields into Schedule Particulars; split address pieces & long narratives route away from table bloat
     for (const entry of viewQaEntries) {
       if (entry.kind !== 'field') continue;
+      if (assembledAddresses.consumedEntrySignatures.has(entrySignature(entry))) continue;
       if (isBannedNoiseKey(entry.question) || isBannedNoiseKey(entry.key)) continue;
       const nl = normalizeDedupKey(entry.question);
       const kl = normalizeDedupKey(entry.key);
@@ -616,7 +637,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       if (isViewEntryCoveredInText(entry, searchableText, searchableNorm)) continue;
 
       const polishedVal = polishUserSubmittedProse(entry.answer);
-      if (!polishedVal || polishedVal.length > 70 || mergedRows.length >= 9) continue;
+      if (!polishedVal || polishedVal.length > 70 || mergedRows.length >= 8) continue;
 
       seen.add(nl);
       mergedRows.push({ label: entry.question, value: polishedVal });
@@ -629,7 +650,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         for (const r of rows) {
           const nl = normalizeDedupKey(r.label);
           if (!nl || seen.has(nl) || coreSkipNorms.has(nl)) continue;
-          if (r.value.length > 70 || mergedRows.length >= 9) continue;
+          if (r.value.length > 70 || mergedRows.length >= 8) continue;
           const covered = isViewEntryCoveredInText(
             { kind: 'field', pageTitle: '', key: r.label, question: r.label, answer: r.value },
             searchableText,
@@ -652,18 +673,20 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     hasBoilerplateClauses, effectivePreambleText, legalData.recital,
     legalData.operativeHeading, legalData.verificationClause, legalData.closingStatement,
     legalData.state, rawDisplayTitle, prebuiltAiClauses, party1, party2, prop,
-    witnesses, affidavit, safeStampDutyVal, stampDutyPaidBy, stampPaperMode,
+    witnesses, affidavit, assembledAddresses.assembledList, assembledAddresses.consumedEntrySignatures,
+    safeStampDutyVal, stampDutyPaidBy, stampPaperMode,
     nocRecipientName, formattedOccupants, leaseCommencementDate, leaseEndDate,
     leaseTenure, maintenanceCharges, purposeOfTenancy, documentCategoryStr,
     confirmedDeclarationTexts, viewQaEntries, nestedCtx.block4Entries, nestedCtx.allCleanFields
   ]);
 
-  // Formal Clauses: AI-drafted reconciled against View fields/declarations OR fact-woven category fallback
+  // Formal Clauses: AI-drafted reconciled cleanly via natural legal prose synthesis OR fact-woven category fallback
   const clauses = useMemo(() => {
     if (prebuiltAiClauses.length > 0) {
       let combinedText = [
         ...prebuiltAiClauses.map((c) => `${c.title} ${c.body}`),
         ...particularsRows.map((r) => `${r.label} ${r.value}`),
+        ...assembledAddresses.assembledList.map((a) => a.fullAddress),
         effectivePreambleText,
         safeStr(legalData.recital),
         JSON.stringify(party1),
@@ -674,22 +697,20 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
       const extraClauses: Array<{ id: string; title: string; body: string }> = [];
 
-      // Ensure no View field (including >70 char narratives omitted from table) is ever dropped
+      // Ensure no View field is ever dropped, synthesizing spotless formal prose (ZERO robotic lines)
       for (const entry of viewQaEntries) {
         if (entry.kind !== 'field') continue;
+        if (assembledAddresses.consumedEntrySignatures.has(entrySignature(entry))) continue;
         if (isBannedNoiseKey(entry.question) || isBannedNoiseKey(entry.key)) continue;
         if (isViewEntryCoveredInText(entry, combinedText, coveredNorm)) continue;
-        const polishedAns = polishUserSubmittedProse(entry.answer);
-        if (!polishedAns) continue;
-        const stmt = isAffidavitDoc
-          ? `That regarding ${entry.question}, ${polishedAns.charAt(0).toLowerCase()}${polishedAns.slice(1)}.`
-          : `${entry.question}: ${polishedAns}.`;
+        const synthesized = synthesizeNaturalClauseFromEntry(entry, docCategory);
+        if (!synthesized) continue;
         extraClauses.push({
           id: `view-field-${extraClauses.length + 1}`,
-          title: entry.question,
-          body: stmt
+          title: synthesized.title,
+          body: synthesized.body
         });
-        combinedText += ` ${entry.question} ${polishedAns}`;
+        combinedText += ` ${entry.question} ${entry.answer} ${synthesized.body}`;
         coveredNorm = normalizeDedupKey(combinedText);
       }
 
@@ -734,6 +755,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     legalData.executionPlace, legalData.state,
     docCategory, isAffidavitDoc, rawDisplayTitle,
     affidavit, party1, party2, prop, nocRecipientName,
+    assembledAddresses.assembledList, assembledAddresses.consumedEntrySignatures,
     nestedCtx.purpose, particularsRows, viewQaEntries, confirmedDeclarationTexts,
     formatTemplateMeta, templateMeta
   ]);
@@ -1186,12 +1208,14 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       });
     });
 
-    // 7. Mandatory VERIFICATION Block (Strictly for Affidavits / Verified Declarations)
-    const verClauseText = pickVal(
-      !hasBoilerplateClauses ? cleanLegalProseText(safeStr(legalData.verificationClause)) : '',
-      isAffidavitDoc
-        ? `VERIFICATION: Verified at ${nestedCtx.verificationPlace || execPlace}, ${stateName} on this ${nestedCtx.verificationDate || execDate} that the contents of paragraphs 1 to ${clauses.length} of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom.`
-        : ''
+    // 7. Mandatory VERIFICATION Block (Strictly synced to final clauses.length)
+    const verClauseText = syncVerificationClauseCount(
+      !hasBoilerplateClauses ? safeStr(legalData.verificationClause) : '',
+      clauses.length,
+      docCategory,
+      nestedCtx.verificationPlace || execPlace,
+      stateName,
+      nestedCtx.verificationDate || execDate
     );
     if (verClauseText && (isAffidavitDoc || isDeclarationDoc)) {
       list.push({

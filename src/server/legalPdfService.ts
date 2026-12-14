@@ -15,11 +15,13 @@ import { fileURLToPath } from 'url';
 import { extractCompleteOrderInspection, extractNestedOrderContext, isValueEmpty } from '../utils/formFieldExtractor.ts';
 import { extractOrderQaDocument } from '../utils/qaPayloadUtils.ts';
 import {
+  assembleSplitAddresses,
   buildRichCategoryFallbackClauses,
   classifyLegalDocumentCategory,
   cleanLegalProseText,
   collectCompleteViewQaEntries,
   deduplicateAndCleanClauses,
+  entrySignature,
   extractCleanParticularsRows,
   findAuthoritativeViewField,
   formatAgeOrDobSegment,
@@ -31,9 +33,12 @@ import {
   isPlatformIndemnityText,
   isViewEntryCoveredInText,
   LegalDocumentCategory,
+  mergeAddressSegments,
   ParticularsRow,
   polishUserSubmittedProse,
-  shouldDiscardPrebuiltPreamble
+  shouldDiscardPrebuiltPreamble,
+  syncVerificationClauseCount,
+  synthesizeNaturalClauseFromEntry
 } from '../utils/legalDocumentHelpers.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -335,6 +340,7 @@ export async function generateLegalAgreementPdf(
       const nestedCtx = extractNestedOrderContext(order as any);
       const inspection = extractCompleteOrderInspection(order as any);
       const viewQaEntries = collectCompleteViewQaEntries(extractOrderQaDocument(order as any, 'view').sections || []);
+      const assembledAddresses = assembleSplitAddresses(viewQaEntries);
       const viewDobOrAge = findAuthoritativeViewField(viewQaEntries, [
         /^dob$/i,
         /^dateofbirth$/i,
@@ -367,10 +373,13 @@ export async function generateLegalAgreementPdf(
         pan: pickVal(p1Raw.pan, p1Raw.panNumber, nestedCtx.party1.pan),
         phone: pickVal(p1Raw.phone, p1Raw.mobile, nestedCtx.party1.phone, order.clientPhone),
         email: pickVal(p1Raw.email, nestedCtx.party1.email, order.clientEmail, raw.clientEmail, raw.email),
-        address: pickVal(p1Raw.address, p1Raw.fullAddress, nestedCtx.party1.address, raw.address),
+        address: mergeAddressSegments([
+          pickVal(p1Raw.address, p1Raw.fullAddress, nestedCtx.party1.address, raw.address),
+          assembledAddresses.party1FullAddress
+        ]),
         entityType: pickVal(p1Raw.entityType, nestedCtx.party1.entityType, raw.landlordEntityType, raw.firstPartyEntityType),
         aadhaar: pickVal(p1Raw.aadhaar, p1Raw.aadhaarNumber, p1Raw.aadhaarLast4, nestedCtx.party1.aadhaar),
-        pincode: pickVal(p1Raw.pincode, nestedCtx.party1.pincode, raw.landlordPincode, rawFormData.pincode),
+        pincode: pickVal(p1Raw.pincode, nestedCtx.party1.pincode, raw.landlordPincode, rawFormData.pincode, assembledAddresses.party1Pincode),
         signedByPoa: Boolean(p1Raw.signedByPoa ?? nestedCtx.party1.signedByPoa ?? raw.signedByPoa),
         poaHolderName: pickVal(p1Raw.poaHolderName, nestedCtx.party1.poaHolderName, raw.poaHolderName, raw.poaDetails),
         propertyOwnershipProofType: pickVal(p1Raw.propertyOwnershipProofType, nestedCtx.party1.propertyOwnershipProofType, raw.propertyOwnershipProofType)
@@ -389,10 +398,13 @@ export async function generateLegalAgreementPdf(
             pan: pickVal(p2Raw.pan, p2Raw.panNumber, nestedCtx.party2?.pan),
             phone: pickVal(p2Raw.phone, p2Raw.mobile, nestedCtx.party2?.phone),
             email: pickVal(p2Raw.email, nestedCtx.party2?.email, raw.tenantEmail),
-            address: pickVal(p2Raw.address, p2Raw.fullAddress, nestedCtx.party2?.address),
+            address: mergeAddressSegments([
+              pickVal(p2Raw.address, p2Raw.fullAddress, nestedCtx.party2?.address),
+              assembledAddresses.party2FullAddress
+            ]),
             entityType: pickVal(p2Raw.entityType, nestedCtx.party2?.entityType, raw.lesseeEntityType),
             aadhaar: pickVal(p2Raw.aadhaar, p2Raw.aadhaarNumber, p2Raw.aadhaarLast4, nestedCtx.party2?.aadhaar),
-            pincode: pickVal(p2Raw.pincode, nestedCtx.party2?.pincode, raw.tenantPincode)
+            pincode: pickVal(p2Raw.pincode, nestedCtx.party2?.pincode, raw.tenantPincode, assembledAddresses.party2Pincode)
           }
         : null;
       const hasValidP2 = Boolean(p2 && (p2.fullName || p2.phone || p2.email || p2.address));
@@ -403,12 +415,18 @@ export async function generateLegalAgreementPdf(
 
       const rawProp: any = order.legalData?.propertyDetails || order.propertyDetails || raw.propertyDetails || null;
       const hasRealProp = Boolean(
-        rawProp &&
-          typeof rawProp === 'object' &&
-          Object.values(rawProp).some((v) => !isValueEmpty(v)) &&
+        ((rawProp && typeof rawProp === 'object' && Object.values(rawProp).some((v) => !isValueEmpty(v))) || assembledAddresses.premisesFullAddress) &&
           order.legalData?.includePropertySchedule !== false
       );
-      const prop = hasRealProp ? rawProp : null;
+      const prop = hasRealProp
+        ? {
+            ...(rawProp || {}),
+            fullAddress: mergeAddressSegments([
+              pickVal(rawProp?.fullAddress, rawProp?.propertyAddress, rawProp?.address),
+              assembledAddresses.premisesFullAddress
+            ])
+          }
+        : null;
       const aff: any = order.legalData?.affidavitDetails || order.affidavitDetails || raw.affidavitDetails || null;
 
       const state = pickVal(order.legalData?.state, nestedCtx.state, order.state, raw.state) || 'Delhi';
@@ -512,7 +530,7 @@ export async function generateLegalAgreementPdf(
       // Extract clean, concise particulars rows (short key-value facts only; narratives go into Clauses)
       const particularsRows: ParticularsRow[] = [];
       const seenPartNorm = new Set<string>();
-      const isFreshV4Ai = Boolean(order.legalData?.aiFormatted && Number(order.legalData?.aiDraftVersion || 0) >= 4 && !hasBoilerplateClauses);
+      const isFreshAi = Boolean(order.legalData?.aiFormatted && Number(order.legalData?.aiDraftVersion || 0) >= 5 && !hasBoilerplateClauses);
 
       if (Array.isArray(order.legalData?.particularsTable) && order.legalData.particularsTable.length > 0) {
         for (const r of order.legalData.particularsTable) {
@@ -521,8 +539,8 @@ export async function generateLegalAgreementPdf(
           if (!lbl || !val || isMissingPlaceholderValue(val) || isBannedNoiseKey(lbl) || isBannedNoiseText(val) || isPlatformIndemnityText(val)) continue;
           const nl = normalizePdfDedupKey(lbl);
           if (!nl || seenPartNorm.has(nl) || coreSkipNorms.has(nl)) continue;
-          if (!isFreshV4Ai && val.length > 70) continue;
-          if (particularsRows.length >= 9) break;
+          if (!isFreshAi && val.length > 70) continue;
+          if (particularsRows.length >= 8) break;
           seenPartNorm.add(nl);
           particularsRows.push({ label: lbl, value: val });
         }
@@ -537,6 +555,7 @@ export async function generateLegalAgreementPdf(
         safePdfStr(order.legalData?.closingStatement),
         ...prebuiltAiClauses.map((c) => `${c.title} ${c.body}`),
         ...particularsRows.map((r) => `${r.label}: ${r.value}`),
+        ...assembledAddresses.assembledList.map((a) => a.fullAddress),
         JSON.stringify(p1),
         p2 ? JSON.stringify(p2) : '',
         prop ? JSON.stringify(prop) : '',
@@ -562,6 +581,7 @@ export async function generateLegalAgreementPdf(
 
       for (const entry of viewQaEntries) {
         if (entry.kind !== 'field') continue;
+        if (assembledAddresses.consumedEntrySignatures.has(entrySignature(entry))) continue;
         if (isBannedNoiseKey(entry.question) || isBannedNoiseKey(entry.key)) continue;
         const nl = normalizePdfDedupKey(entry.question);
         const kl = normalizePdfDedupKey(entry.key);
@@ -569,7 +589,7 @@ export async function generateLegalAgreementPdf(
         if (isViewEntryCoveredInText(entry, searchableText, searchableNorm)) continue;
 
         const polishedVal = polishUserSubmittedProse(entry.answer);
-        if (!polishedVal || polishedVal.length > 70 || particularsRows.length >= 9) continue;
+        if (!polishedVal || polishedVal.length > 70 || particularsRows.length >= 8) continue;
 
         seenPartNorm.add(nl);
         particularsRows.push({ label: entry.question, value: polishedVal });
@@ -582,7 +602,7 @@ export async function generateLegalAgreementPdf(
           for (const r of rows) {
             const nl = normalizePdfDedupKey(r.label);
             if (!nl || seenPartNorm.has(nl) || coreSkipNorms.has(nl)) continue;
-            if (r.value.length > 70 || particularsRows.length >= 9) continue;
+            if (r.value.length > 70 || particularsRows.length >= 8) continue;
             const covered = isViewEntryCoveredInText(
               { kind: 'field', pageTitle: '', key: r.label, question: r.label, answer: r.value },
               searchableText,
@@ -820,6 +840,7 @@ export async function generateLegalAgreementPdf(
         let coveredText = [
           ...clausesToPrint.map((c) => `${c.title} ${c.body}`),
           ...particularsRows.map((r) => `${r.label} ${r.value}`),
+          ...assembledAddresses.assembledList.map((a) => a.fullAddress),
           effectivePreambleText,
           safePdfStr(order.legalData?.recital),
           JSON.stringify(p1),
@@ -831,18 +852,17 @@ export async function generateLegalAgreementPdf(
 
         for (const entry of viewQaEntries) {
           if (entry.kind !== 'field') continue;
+          if (assembledAddresses.consumedEntrySignatures.has(entrySignature(entry))) continue;
           if (isBannedNoiseKey(entry.question) || isBannedNoiseKey(entry.key)) continue;
           if (isViewEntryCoveredInText(entry, coveredText, coveredNorm)) continue;
-          const polishedAns = polishUserSubmittedProse(entry.answer);
-          if (!polishedAns) continue;
+          const synthesized = synthesizeNaturalClauseFromEntry(entry, docCategory);
+          if (!synthesized) continue;
           extraClauses.push({
             id: `view-field-${extraClauses.length + 1}`,
-            title: entry.question,
-            body: isAffidavitDoc
-              ? `That regarding ${entry.question}, ${polishedAns.charAt(0).toLowerCase()}${polishedAns.slice(1)}.`
-              : `${entry.question}: ${polishedAns}.`
+            title: synthesized.title,
+            body: synthesized.body
           });
-          coveredText += ` ${entry.question} ${polishedAns}`;
+          coveredText += ` ${entry.question} ${entry.answer} ${synthesized.body}`;
           coveredNorm = normalizePdfDedupKey(coveredText);
         }
 
@@ -903,12 +923,14 @@ export async function generateLegalAgreementPdf(
         doc.moveDown(0.45);
       });
 
-      // Mandatory Verification Paragraph (Affidavits / Verified Declarations)
-      const verClauseText = pickVal(
-        !hasBoilerplateClauses ? cleanLegalProseText(order.legalData?.verificationClause || '') : '',
-        isAffidavitDoc
-          ? `VERIFICATION: Verified at ${nestedCtx.verificationPlace || execPlace}, ${state} on this ${nestedCtx.verificationDate || execDate} that the contents of paragraphs 1 to ${clausesToPrint.length} of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom.`
-          : ''
+      // Mandatory Verification Paragraph (Strictly synced to final clausesToPrint.length)
+      const verClauseText = syncVerificationClauseCount(
+        !hasBoilerplateClauses ? order.legalData?.verificationClause || '' : '',
+        clausesToPrint.length,
+        docCategory,
+        nestedCtx.verificationPlace || execPlace,
+        state,
+        nestedCtx.verificationDate || execDate
       );
       if (verClauseText && (isAffidavitDoc || isDeclarationDoc)) {
         ensurePageSpace(55);

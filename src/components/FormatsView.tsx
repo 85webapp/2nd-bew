@@ -109,8 +109,12 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success || !data.legalData) {
-        if (forceRegenerate || res.status !== 503) {
-          setAiFormatError(data.error || 'AI Legal formatting is currently unavailable.');
+        if (forceRegenerate) {
+          const friendlyMsg =
+            res.status === 429
+              ? 'AI drafting service is temporarily busy. Clean structured format is displayed; please retry in a moment.'
+              : data.error || 'AI Legal formatting is currently unavailable; clean structured format is displayed.';
+          setAiFormatError(friendlyMsg);
         }
         return;
       }
@@ -140,7 +144,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
     }
   }, [onUpdateOrder]);
 
-  // Automatically format once with Gemini AI when opening an unformatted legal order
+  // Automatically format once with Gemini AI when opening an unformatted or older (<v5) legal order
   useEffect(() => {
     if (!currentWatchingOrder) {
       setAiFormatError(null);
@@ -152,7 +156,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
     if (
       oid &&
       currentWatchingOrder.category !== 'registration' &&
-      (!currentWatchingOrder.legalData?.aiFormatted || aiVersion < 4) &&
+      (!currentWatchingOrder.legalData?.aiFormatted || aiVersion < 5) &&
       !autoFormattedIdsRef.current.has(oid)
     ) {
       autoFormattedIdsRef.current.add(oid);

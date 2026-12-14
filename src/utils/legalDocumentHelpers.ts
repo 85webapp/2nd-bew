@@ -747,10 +747,197 @@ export function collectCompleteViewQaEntries(
   return results;
 }
 
+const SPLIT_ADDRESS_SLOT_PATTERNS: Array<{ slot: 'line1' | 'street' | 'landmark' | 'locality' | 'city' | 'state' | 'pincode'; re: RegExp }> = [
+  { slot: 'pincode', re: /\b(?:pin\s*code|pincode|postal\s*code|zip\s*code|zip)\b|^pin$/i },
+  { slot: 'line1', re: /\b(?:house|flat|apartment|apt|door|plot|building|bldg|tower|floor|room|shop|unit|suite|khasra|khatauni|address\s*line\s*1)\b/i },
+  { slot: 'street', re: /\b(?:street|road|lane|marg|gali|chowk|avenue|highway|sector\s*road|address\s*line\s*2)\b/i },
+  { slot: 'landmark', re: /\b(?:landmark|near\s*by|opposite|adj(?:acent)?)\b/i },
+  { slot: 'locality', re: /\b(?:locality|area|colony|sector|phase|ward|mohalla|nagar|vihar|enclave|village|gram|post\s*office|tehsil|taluka|block|sub\s*district)\b/i },
+  { slot: 'city', re: /\b(?:city|town|district|dist|municipality)\b/i },
+  { slot: 'state', re: /\b(?:state|state\s*\/?\s*ut|province)\b/i }
+];
+
+type AddressScope = 'party1' | 'party2' | 'premises' | 'witness1' | 'witness2';
+
+export interface AssembledSplitAddresses {
+  party1FullAddress: string;
+  party1Pincode: string;
+  party2FullAddress: string;
+  party2Pincode: string;
+  premisesFullAddress: string;
+  witness1Address: string;
+  witness2Address: string;
+  assembledList: Array<{ scope: string; fullAddress: string }>;
+  consumedEntrySignatures: Set<string>;
+}
+
+export function entrySignature(entry: ViewQaEntry): string {
+  return `${normStr(entry.key || entry.question)}::${normStr(entry.answer)}`;
+}
+
+function classifyAddressEntry(entry: ViewQaEntry): {
+  scope: AddressScope;
+  slot: 'line1' | 'street' | 'landmark' | 'locality' | 'city' | 'state' | 'pincode' | 'full';
+} | null {
+  if (entry.kind !== 'field' || isMissingPlaceholderValue(entry.answer)) return null;
+  const combined = `${entry.key} ${entry.question}`;
+  const pageCtx = `${entry.pageTitle} ${entry.key} ${entry.question}`.toLowerCase();
+
+  // Skip incident/loss place or jurisdiction-only state fields so they stay in their narrative/header role
+  if (/\b(?:lost|loss|incident|birth|execution|verification|jurisdiction|police\s*station|newspaper|court)\b/i.test(combined)) {
+    return null;
+  }
+
+  let slot: 'line1' | 'street' | 'landmark' | 'locality' | 'city' | 'state' | 'pincode' | 'full' | null = null;
+  if (/\b(?:full\s*address|residential\s*address|permanent\s*address|current\s*address|registered\s*address|premises\s*address|property\s*address|correspondence\s*address)\b|^address$/i.test(combined.trim())) {
+    slot = 'full';
+  } else {
+    for (const pat of SPLIT_ADDRESS_SLOT_PATTERNS) {
+      if (pat.re.test(combined)) {
+        slot = pat.slot;
+        break;
+      }
+    }
+  }
+  if (!slot) return null;
+
+  let scope: AddressScope = 'party1';
+  if (/\bwitness\s*2\b/i.test(pageCtx)) scope = 'witness2';
+  else if (/\bwitness(?:\s*1)?\b/i.test(pageCtx)) scope = 'witness1';
+  else if (/\b(?:property|premises|rented|leased|shop|office|commercial|business|site|registered\s*office|scheduled)\b/i.test(pageCtx)) {
+    scope = 'premises';
+  } else if (/\b(?:party\s*2|second\s*party|tenant|lessee|buyer|purchaser|receiving\s*party|counterparty|vendor|service\s*provider)\b/i.test(pageCtx)) {
+    scope = 'party2';
+  }
+
+  return { scope, slot };
+}
+
+/**
+ * Merges base address text with split address components and PIN without duplicating segments.
+ */
+export function mergeAddressSegments(
+  parts: Array<string | undefined | null>,
+  pincode?: string | null
+): string {
+  const cleanParts: string[] = [];
+  const seenLower = new Set<string>();
+
+  const pushUnique = (raw?: string | null) => {
+    const val = cleanLegalProseText(String(raw || '').replace(/^[,\s-]+|[,\s]+$/g, ''));
+    if (!val || isMissingPlaceholderValue(val)) return;
+    const normVal = normStr(val);
+    if (!normVal) return;
+    if (seenLower.has(normVal)) return;
+    // Avoid adding a standalone smaller part if already cleanly inside a previously added fuller part
+    if (cleanParts.some((prev) => normStr(prev).includes(normVal))) return;
+    seenLower.add(normVal);
+    cleanParts.push(val);
+  };
+
+  for (const p of parts) {
+    pushUnique(p);
+  }
+
+  let combined = cleanParts.join(', ').replace(/,\s*,+/g, ', ').trim();
+  const cleanPin = String(pincode || '').replace(/[^0-9A-Za-z-]/g, '').trim();
+  if (cleanPin && cleanPin.length >= 4 && !normStr(combined).includes(normStr(cleanPin))) {
+    combined = combined ? `${combined} - ${cleanPin}` : cleanPin;
+  }
+  return combined;
+}
+
+/**
+ * Detects fragmented address fields across View Q&A entries (House/Flat, Street/Road, Landmark,
+ * Area/Locality, City/District, State, PIN Code) for Party 1, Party 2, Premises, and Witnesses,
+ * and assembles them cleanly into full addresses without losing parts or leaking pieces into tables.
+ */
+export function assembleSplitAddresses(entries: ViewQaEntry[]): AssembledSplitAddresses {
+  type Bucket = {
+    full?: string;
+    line1?: string;
+    street?: string;
+    landmark?: string;
+    locality?: string;
+    city?: string;
+    state?: string;
+    pincode?: string;
+    sigs: string[];
+    nonStateCount: number;
+  };
+  const makeBucket = (): Bucket => ({ sigs: [], nonStateCount: 0 });
+  const buckets: Record<AddressScope, Bucket> = {
+    party1: makeBucket(),
+    party2: makeBucket(),
+    premises: makeBucket(),
+    witness1: makeBucket(),
+    witness2: makeBucket()
+  };
+
+  for (const entry of entries || []) {
+    const cls = classifyAddressEntry(entry);
+    if (!cls) continue;
+    const b = buckets[cls.scope];
+    const ans = cleanLegalProseText(entry.answer);
+    if (!ans || isMissingPlaceholderValue(ans)) continue;
+
+    if (cls.slot === 'landmark' && !/^(?:near|opp(?:osite)?|behind|adj(?:acent)?|beside)\b/i.test(ans)) {
+      if (!b.landmark) b.landmark = `Near ${ans}`;
+    } else if (!b[cls.slot]) {
+      b[cls.slot] = ans;
+    }
+    b.sigs.push(entrySignature(entry));
+    if (cls.slot !== 'state') {
+      b.nonStateCount += 1;
+    }
+  }
+
+  const consumedEntrySignatures = new Set<string>();
+  const finalizeBucket = (b: Bucket): { fullAddress: string; pincode: string } => {
+    // Only assemble if we have a real address or non-state local components (avoid turning standalone Jurisdiction State into an address)
+    if (!b.full && b.nonStateCount === 0) {
+      return { fullAddress: '', pincode: '' };
+    }
+    const orderedParts = b.full
+      ? [b.full, b.line1, b.street, b.landmark, b.locality, b.city, b.state]
+      : [b.line1, b.street, b.landmark, b.locality, b.city, b.state];
+    const fullAddress = mergeAddressSegments(orderedParts, b.pincode);
+    if (fullAddress) {
+      b.sigs.forEach((sig) => consumedEntrySignatures.add(sig));
+    }
+    return { fullAddress, pincode: b.pincode || '' };
+  };
+
+  const p1 = finalizeBucket(buckets.party1);
+  const p2 = finalizeBucket(buckets.party2);
+  const prem = finalizeBucket(buckets.premises);
+  const w1 = finalizeBucket(buckets.witness1);
+  const w2 = finalizeBucket(buckets.witness2);
+
+  const assembledList: Array<{ scope: string; fullAddress: string }> = [];
+  if (p1.fullAddress) assembledList.push({ scope: 'First Party / Deponent Residential Address', fullAddress: p1.fullAddress });
+  if (p2.fullAddress) assembledList.push({ scope: 'Second Party Address', fullAddress: p2.fullAddress });
+  if (prem.fullAddress) assembledList.push({ scope: 'Premises / Property Address', fullAddress: prem.fullAddress });
+  if (w1.fullAddress) assembledList.push({ scope: 'Witness 1 Address', fullAddress: w1.fullAddress });
+  if (w2.fullAddress) assembledList.push({ scope: 'Witness 2 Address', fullAddress: w2.fullAddress });
+
+  return {
+    party1FullAddress: p1.fullAddress,
+    party1Pincode: p1.pincode,
+    party2FullAddress: p2.fullAddress,
+    party2Pincode: p2.pincode,
+    premisesFullAddress: prem.fullAddress,
+    witness1Address: w1.fullAddress,
+    witness2Address: w2.fullAddress,
+    assembledList,
+    consumedEntrySignatures
+  };
+}
+
 /**
  * Checks whether a View Q&A item is already meaningfully represented in the rendered/AI text,
- * recognizing both verbatim values AND polished AI rewrites (using anchor numbers, codes & keywords)
- * so raw typo-ridden text is not re-dumped into duplicate tables.
+ * recognizing verbatim values, assembled split addresses, AND polished AI rewrites
+ * so raw or split fragments are never re-dumped into duplicate tables or clauses.
  */
 export function isViewEntryCoveredInText(
   entry: ViewQaEntry,
@@ -770,20 +957,24 @@ export function isViewEntryCoveredInText(
   const polishedNorm = normStr(polishedAns);
   if (!aNorm) return true;
 
+  // Split address fragments (House/Street/Locality/City/State/Pincode) are covered once present in assembled address/text
+  const addrCls = classifyAddressEntry(entry);
+  if (addrCls && (searchableNorm.includes(aNorm) || (polishedNorm && searchableNorm.includes(polishedNorm)))) {
+    return true;
+  }
+
   // Core personal/header/verification metadata is already rendered in Preamble/Party/Verification blocks
   const isCoreMappedKey = VIEW_CORE_PERSON_PROP_NORMS.has(kNorm) || VIEW_CORE_PERSON_PROP_NORMS.has(qNorm);
   if (isCoreMappedKey) {
     if (searchableNorm.includes(aNorm) || (polishedNorm && searchableNorm.includes(polishedNorm))) {
       return true;
     }
-    // Check date/numeric anchor for DOB / Stamp Duty / Phone
     const coreAnchors = (entry.answer.match(/\d{2,}/g) || []).filter(Boolean);
     if (coreAnchors.length > 0 && coreAnchors.every((num) => searchableNorm.includes(num))) {
       return true;
     }
   }
 
-  // Meaningful keywords from the question & polished answer
   const qKeywords = entry.question
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
@@ -795,8 +986,6 @@ export function isViewEntryCoveredInText(
     if (qKeywords.some((kw) => searchableNorm.includes(kw))) return true;
   }
 
-  // Narrative or multi-word answers (e.g. "thife cut my pokit..." polished by Gemini into clean legal prose):
-  // Consider covered if all numeric/ID anchors AND key polished words appear in the document!
   const answerTokens = polishedAns
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
@@ -821,7 +1010,6 @@ export function isViewEntryCoveredInText(
     }
   }
 
-  // Short answers like "Yes", "No", "2", "6": only count as covered if BOTH answer token and question topic appear
   if (!searchableNorm.includes(aNorm) && (!polishedNorm || !searchableNorm.includes(polishedNorm))) {
     return false;
   }
@@ -831,6 +1019,145 @@ export function isViewEntryCoveredInText(
     return matched >= Math.min(2, qKeywords.length);
   }
   return qKeywords.some((kw) => searchableNorm.includes(kw));
+}
+
+function stripQuestionPromptPrefix(rawQ: string): string {
+  return cleanLegalProseText(rawQ)
+    .replace(/^(?:please\s+)?(?:enter|specify|provide|select|mention|state|write|give|fill)\s+(?:the\s+|your\s+)?/i, '')
+    .replace(/^(?:what|which)\s+(?:is|are|was|were)\s+(?:the\s+|your\s+)?/i, '')
+    .replace(/^(?:details?|particulars?|description)\s+of\s+(?:the\s+)?/i, '')
+    .replace(/^(?:whether|do\s+you|have\s+you|has\s+the|are\s+you|is\s+the|did\s+you|will\s+you|can\s+the)\s+/i, '')
+    .replace(/\?+$/g, '')
+    .trim();
+}
+
+function lowerFirst(str: string): string {
+  if (!str) return '';
+  if (/^[A-Z]{2,}/.test(str)) return str; // preserve acronyms like PAN, GST, NOC, FIR
+  return str.charAt(0).toLowerCase() + str.slice(1);
+}
+
+/**
+ * Dynamically converts ANY form Q&A pair across all 28-30 form types into natural,
+ * authoritative Indian legal prose (NEVER robotic "That regarding X, it is confirmed that Y" text).
+ */
+export function synthesizeNaturalClauseFromEntry(
+  entry: ViewQaEntry,
+  category: LegalDocumentCategory
+): { title: string; body: string } | null {
+  const isAff = category === 'affidavit';
+  const isNoc = category === 'noc';
+  const lead = isAff ? 'That ' : '';
+
+  if (entry.kind === 'declaration') {
+    const cleanQ = polishUserSubmittedProse(entry.question);
+    if (!cleanQ) return null;
+    const body = isAff && !/^(that|i)\b/i.test(cleanQ) ? `That ${lowerFirst(cleanQ)}` : cleanQ;
+    return {
+      title: deriveClauseTopicTitle(cleanQ, category),
+      body: /[.।]$/.test(body) ? body : `${body}.`
+    };
+  }
+
+  const topicClean = stripQuestionPromptPrefix(entry.question) || cleanLegalProseText(entry.question);
+  const ans = polishUserSubmittedProse(entry.answer);
+  if (!topicClean || !ans) return null;
+
+  const titleCaseTopic = topicClean.replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
+  const topicLower = lowerFirst(topicClean);
+
+  if (/^(yes|confirmed|true)$/i.test(ans)) {
+    const body = `${lead}it is hereby affirmed and confirmed that ${topicLower} applies and stands verified in the affirmative.`;
+    return { title: titleCaseTopic, body };
+  }
+  if (/^(no|false)$/i.test(ans)) {
+    const body = `${lead}it is expressly declared that ${topicLower} is not applicable ("No") as per true facts.`;
+    return { title: titleCaseTopic, body };
+  }
+
+  // Narrative sentence answer (>= 5 words or ends with a period)
+  const wordCount = ans.split(/\s+/).filter(Boolean).length;
+  const hasClauseVerb = /\b(is|are|was|were|has|have|had|shall|will|agreed|lost|paid|residing|born|working|studying|carried|executed|authorized|undertake|declare)\b/i.test(ans);
+
+  if (wordCount >= 5 && hasClauseVerb) {
+    const body = isAff
+      ? (/^(that|i)\b/i.test(ans) ? ans : `That for ${topicLower}, ${lowerFirst(ans)}`)
+      : (isNoc ? `I confirm that for ${topicLower}, ${lowerFirst(ans)}` : ans);
+    return {
+      title: titleCaseTopic,
+      body: /[.।]$/.test(body) ? body : `${body}.`
+    };
+  }
+
+  // Semantic framing by field topic pattern
+  if (/\b(?:purpose|reason|cause|ground|objective|intention)\b/i.test(topicClean)) {
+    const body = `${lead}the ${topicLower} is expressly stated to be ${lowerFirst(ans)}.`;
+    return { title: titleCaseTopic, body };
+  }
+  if (/\b(?:date|period|duration|tenure|year|month|day|gap|validity|effective)\b/i.test(topicClean)) {
+    const body = `${lead}the ${topicLower} is duly recorded as ${ans}.`;
+    return { title: titleCaseTopic, body };
+  }
+  if (/\b(?:amount|fee|price|rent|deposit|income|turnover|salary|value|consideration|compensation|sum|cost)\b/i.test(topicClean)) {
+    const body = `${lead}the ${topicLower} stands fixed and recorded at ${ans}.`;
+    return { title: titleCaseTopic, body };
+  }
+  if (/\b(?:institution|school|college|university|company|employer|organization|organisation|bank|department|office|authority)\b/i.test(topicClean)) {
+    const body = `${lead}the concerned ${topicLower} is ${ans}.`;
+    return { title: titleCaseTopic, body };
+  }
+  if (/\b(?:number|no|id|registration|serial|imei|chassis|engine|account|ifsc|license|licence|certificate|reference)\b/i.test(topicClean)) {
+    const body = `${lead}the ${topicLower} bears reference/particulars ${ans}.`;
+    return { title: titleCaseTopic, body };
+  }
+
+  const body = isAff
+    ? `That the ${topicLower} stands specifically recorded on oath as ${ans}.`
+    : isNoc
+    ? `That the ${topicLower} is confirmed as ${ans}.`
+    : `The ${topicLower} is specifically agreed and recorded as ${ans}.`;
+  return { title: titleCaseTopic, body };
+}
+
+/**
+ * Ensures any Verification clause paragraph count ("paragraphs 1 to N") matches the exact
+ * final number of operative clauses so numbering contradictions never occur.
+ */
+export function syncVerificationClauseCount(
+  verificationClause: string,
+  totalClauses: number,
+  category: LegalDocumentCategory,
+  verificationPlace: string,
+  stateName: string,
+  verificationDate: string
+): string {
+  if (category !== 'affidavit' && category !== 'declaration') return '';
+  const n = Math.max(1, Math.floor(totalClauses || 1));
+  const raw = cleanLegalProseText(verificationClause);
+
+  if (!raw) {
+    if (category === 'affidavit') {
+      const placePart = [verificationPlace, stateName].filter(Boolean).join(', ');
+      const paraRef = n === 1 ? 'paragraph 1' : `paragraphs 1 to ${n}`;
+      return `VERIFICATION: Verified at ${placePart || 'the place of execution'} on this ${verificationDate || 'date'} that the contents of ${paraRef} of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom.`;
+    }
+    return '';
+  }
+
+  let synced = raw.replace(
+    /\b(paragraphs?|paras?|clauses?)\s*(\d+)\s*(?:to|[-–—])\s*\d+\b/gi,
+    (_m, word, startNum) => (n === 1 ? `${word.replace(/s$/i, '')} 1` : `${word} ${startNum} to ${n}`)
+  );
+  if (n > 1) {
+    synced = synced.replace(
+      /\b(paragraph|para|clause)\s+1\b(?!\s*(?:to|[-–—]))/gi,
+      (_m, w) => `${w}s 1 to ${n}`
+    );
+  }
+  if (category === 'affidavit' && !/^verification\s*:/i.test(synced)) {
+    synced = `VERIFICATION: ${synced}`;
+  }
+  return synced;
 }
 
 export interface FallbackClauseContext {
@@ -882,12 +1209,16 @@ function deriveClauseTopicTitle(text: string, category: LegalDocumentCategory): 
 }
 
 /**
- * Generates specific, fact-woven legal clauses directly from View Page 1..N entries
+ * Generates specific, natural, fact-woven legal clauses directly from View Page 1..N entries
  * when AI has not formatted yet (or when incoming clauses contain stale generic boilerplate).
  */
 export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): CleanClause[] {
   const built: Array<{ id: string; title: string; body: string }> = [];
   const entries = ctx.viewQaEntries || [];
+  const assembledAddrs = assembleSplitAddresses(entries);
+  const effectiveParty1Addr = mergeAddressSegments([ctx.party1Address, assembledAddrs.party1FullAddress], assembledAddrs.party1Pincode);
+  const effectivePropAddr = mergeAddressSegments([ctx.propAddress, assembledAddrs.premisesFullAddress]);
+
   const isAff = ctx.docCategory === 'affidavit';
   const isNoc = ctx.docCategory === 'noc';
   const isDecl = ctx.docCategory === 'declaration';
@@ -896,10 +1227,9 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
     built.push({
       id: 'aff-identity',
       title: 'Identity & Competency',
-      body: `That I am a citizen of India, ${ctx.party1Address ? `residing at ${ctx.party1Address}, ` : ''}and am legally competent to solemnly affirm and execute this Affidavit on oath.`
+      body: `That I am a citizen of India${effectiveParty1Addr ? `, residing at ${effectiveParty1Addr}` : ''}, and am legally competent to solemnly affirm and execute this Affidavit on oath.`
     });
 
-    // Loss of Document Affidavit weaving
     const lostDocName = polishUserSubmittedProse(findEntryVal(entries, [/lostdocumentname/i, /^lost\s*document\s*name/i, /name\s*of\s*(?:the\s*)?lost\s*document/i, /document\s*lost/i]));
     const lostDocNo = findEntryVal(entries, [/lostdocumentnumber/i, /^lost\s*document\s*number/i, /lost.*document.*no/i, /document\s*(?:number|no\.?)/i]);
     const lostDocDetails = polishUserSubmittedProse(findEntryVal(entries, [/lostdocumentdetails/i, /^lost\s*document\s*details/i]));
@@ -927,7 +1257,7 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
       const whenPart = dateOfLoss ? `on ${dateOfLoss}` : '';
       const wherePart = lostPlace ? `at ${lostPlace}` : '';
       const whenWhere = [whenPart, wherePart].filter(Boolean).join(' ');
-      const howPart = howLost ? `, under the circumstances that ${howLost.charAt(0).toLowerCase()}${howLost.slice(1)}` : '';
+      const howPart = howLost ? `, under the circumstances that ${lowerFirst(howLost)}` : '';
       built.push({
         id: 'loss-circumstances',
         title: 'Date, Place & Circumstances of Loss',
@@ -941,8 +1271,8 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
           ? policeStatus.replace(/^conducted\s+a\s+thorough\s+search,\s*(?:though|but)\s+/i, '').trim()
           : 'however, it remains untraceable';
         const policePhrase = /^(?:no|neither|not|never)\b/i.test(cleanedPolice)
-          ? `however, it remains untraceable, and ${cleanedPolice.charAt(0).toLowerCase()}${cleanedPolice.slice(1)}`
-          : `${cleanedPolice.charAt(0).toLowerCase()}${cleanedPolice.slice(1)}`;
+          ? `however, it remains untraceable, and ${lowerFirst(cleanedPolice)}`
+          : lowerFirst(cleanedPolice);
         built.push({
           id: 'loss-search-police',
           title: 'Search Efforts & Police Report Status',
@@ -952,20 +1282,15 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
 
       if (purposes || officeDept || exactPurpose) {
         const formatPurpose = (p: string) => {
-          const lowerP = `${p.charAt(0).toLowerCase()}${p.slice(1)}`;
-          if (/^to\s+/i.test(lowerP)) return `in order ${lowerP}`;
-          return `for the purpose of ${lowerP}`;
+          const lp = lowerFirst(p);
+          return /^to\s+/i.test(lp) ? `in order ${lp}` : `for the purpose of ${lp}`;
         };
-        const formatOffice = (o: string) => {
-          if (/school\s+scholarship\s+documentation/i.test(o)) {
-            return `for ${o.charAt(0).toLowerCase()}${o.slice(1)}`;
-          }
-          return `for submission before ${o}`;
-        };
+        const formatOffice = (o: string) =>
+          /school\s+scholarship\s+documentation/i.test(o) ? `for ${lowerFirst(o)}` : `for submission before ${o}`;
         const pParts = [
           purposes ? formatPurpose(purposes) : '',
           officeDept ? formatOffice(officeDept) : '',
-          exactPurpose ? `specifically in connection with ${exactPurpose.charAt(0).toLowerCase()}${exactPurpose.slice(1)}` : ''
+          exactPurpose ? `specifically in connection with ${lowerFirst(exactPurpose)}` : ''
         ].filter(Boolean);
         built.push({
           id: 'loss-purpose',
@@ -980,7 +1305,6 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
         body: `That my former name recorded in earlier documents is "${ctx.affidavit.oldName || 'Previous Name'}" and I have adopted and shall henceforth be known by the name "${ctx.affidavit.newName || ctx.party1Name}" for all official and personal purposes.`
       });
     } else {
-      // DOB Correction, Address Proof, Gap Year, Income, Unemployment, First Child, or General Affidavit
       const wrongDoc = polishUserSubmittedProse(findEntryVal(entries, [/wrongdocname/i, /id\s*or\s*document\s*name/i]));
       const wrongDocNo = findEntryVal(entries, [/wrongdocnumber/i, /id\s*or\s*document\s*number/i]);
       const wrongDob = findEntryVal(entries, [/wrongdob/i, /wrong\s*date\s*of\s*birth/i]);
@@ -1008,43 +1332,16 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
           built.push({
             id: `aff-stmt-${idx}`,
             title: deriveClauseTopicTitle(cleanSt, ctx.docCategory),
-            body: /^(that|i)\b/i.test(cleanSt) ? cleanSt : `That ${cleanSt.charAt(0).toLowerCase()}${cleanSt.slice(1)}`
+            body: /^(that|i)\b/i.test(cleanSt) ? cleanSt : `That ${lowerFirst(cleanSt)}`
           });
         }
       });
-    }
-
-    // Weave any remaining substantive View Q&A fields not already covered in clauses/particulars (skip core header/KYC/verification fields)
-    let soFarText = [
-      ctx.party1Name,
-      ctx.party1Address || '',
-      ctx.execPlace,
-      ...built.map((c) => `${c.title} ${c.body}`),
-      ...ctx.particularsRows.map((r) => `${r.label} ${r.value}`)
-    ].filter(Boolean).join(' ');
-    let soFarNorm = normStr(soFarText);
-    for (const entry of entries) {
-      if (entry.kind !== 'field') continue;
-      if (VIEW_CORE_PERSON_PROP_NORMS.has(normStr(entry.key)) || VIEW_CORE_PERSON_PROP_NORMS.has(normStr(entry.question))) {
-        continue;
-      }
-      if (isViewEntryCoveredInText(entry, soFarText, soFarNorm)) continue;
-      const polishedAns = polishUserSubmittedProse(entry.answer);
-      if (!polishedAns) continue;
-      const stmt = `That regarding ${entry.question}, it is confirmed that ${polishedAns}.`;
-      built.push({
-        id: `aff-extra-${built.length + 1}`,
-        title: entry.question,
-        body: stmt
-      });
-      soFarText += ` ${entry.question} ${polishedAns}`;
-      soFarNorm = normStr(soFarText);
     }
   } else if (isNoc) {
     built.push({
       id: 'noc-grant',
       title: 'Grant of No Objection',
-      body: `That I, ${ctx.party1Name}, being the lawful owner / authorized person of the scheduled premises${ctx.propAddress ? ` situated at ${ctx.propAddress}` : ''}, hereby grant my unequivocal No Objection to ${ctx.nocRecipientName || 'the Applicant'} for using the said premises for ${polishUserSubmittedProse(ctx.purpose || '') || 'lawful commercial / GST / business registration purposes'}.`
+      body: `That I, ${ctx.party1Name}, being the lawful owner / authorized person of the scheduled premises${effectivePropAddr ? ` situated at ${effectivePropAddr}` : ''}, hereby grant my unequivocal No Objection to ${ctx.nocRecipientName || 'the Applicant'} for using the said premises for ${polishUserSubmittedProse(ctx.purpose || '') || 'lawful commercial / GST / business registration purposes'}.`
     });
     built.push({
       id: 'noc-compliance',
@@ -1062,37 +1359,44 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
         body: `${isDecl ? 'The Declarant hereby records and confirms the material particulars of this declaration: ' : 'The Parties agree that the subject matter and material particulars governing this Agreement are: '}${inlineSummary}.`
       });
     }
-    let soFarText = [
-      ctx.party1Name,
-      ctx.party1Address || '',
-      ctx.execPlace,
-      ctx.propAddress || '',
-      ...built.map((c) => `${c.title} ${c.body}`)
-    ].filter(Boolean).join(' ');
-    let soFarNorm = normStr(soFarText);
-    for (const entry of entries) {
-      if (entry.kind !== 'field') continue;
-      if (VIEW_CORE_PERSON_PROP_NORMS.has(normStr(entry.key)) || VIEW_CORE_PERSON_PROP_NORMS.has(normStr(entry.question))) {
-        continue;
-      }
-      if (isViewEntryCoveredInText(entry, soFarText, soFarNorm)) continue;
-      const polishedAns = polishUserSubmittedProse(entry.answer);
-      if (!polishedAns) continue;
-      built.push({
-        id: `agree-extra-${built.length + 1}`,
-        title: entry.question,
-        body: `${entry.question}: ${polishedAns}.`
-      });
-      soFarText += ` ${entry.question} ${polishedAns}`;
-      soFarNorm = normStr(soFarText);
+  }
+
+  // Synthesize natural, non-robotic prose for ANY remaining uncovered Q&A fields across all 28-30 form types
+  let soFarText = [
+    ctx.party1Name,
+    effectiveParty1Addr || '',
+    ctx.execPlace,
+    effectivePropAddr || '',
+    ...assembledAddrs.assembledList.map((a) => a.fullAddress),
+    ...built.map((c) => `${c.title} ${c.body}`),
+    ...ctx.particularsRows.map((r) => `${r.label} ${r.value}`)
+  ].filter(Boolean).join(' ');
+  let soFarNorm = normStr(soFarText);
+
+  for (const entry of entries) {
+    if (entry.kind !== 'field') continue;
+    if (assembledAddrs.consumedEntrySignatures.has(entrySignature(entry))) continue;
+    if (VIEW_CORE_PERSON_PROP_NORMS.has(normStr(entry.key)) || VIEW_CORE_PERSON_PROP_NORMS.has(normStr(entry.question))) {
+      continue;
     }
+    if (isViewEntryCoveredInText(entry, soFarText, soFarNorm)) continue;
+
+    const synthesized = synthesizeNaturalClauseFromEntry(entry, ctx.docCategory);
+    if (!synthesized) continue;
+    built.push({
+      id: `dyn-clause-${built.length + 1}`,
+      title: synthesized.title,
+      body: synthesized.body
+    });
+    soFarText += ` ${synthesized.title} ${synthesized.body} ${entry.answer}`;
+    soFarNorm = normStr(soFarText);
   }
 
   ctx.confirmedDeclarationTexts.forEach((declText, idx) => {
     const cleanDecl = polishUserSubmittedProse(declText);
     if (!cleanDecl) return;
     const formattedBody = isAff && !/^(that|i)\b/i.test(cleanDecl)
-      ? `That ${cleanDecl.charAt(0).toLowerCase()}${cleanDecl.slice(1)}`
+      ? `That ${lowerFirst(cleanDecl)}`
       : cleanDecl;
     built.push({
       id: `accepted-${idx}`,
@@ -1180,4 +1484,5 @@ export function shouldDiscardPrebuiltPreamble(
   }
   return false;
 }
+
 

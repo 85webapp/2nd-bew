@@ -21,6 +21,7 @@ export default async function handler(req, res) {
   if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
     return res.status(503).json({
       success: false,
+      errorCode: 'MISSING_API_KEY',
       error: 'GEMINI_API_KEY is not configured in server environment.'
     });
   }
@@ -29,7 +30,7 @@ export default async function handler(req, res) {
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
     const order = body.order || body;
     if (!order || typeof order !== 'object') {
-      return res.status(400).json({ success: false, error: 'Order payload is required.' });
+      return res.status(400).json({ success: false, errorCode: 'INVALID_INPUT', error: 'Order payload is required.' });
     }
 
     const result = await structureLegalDraftWithGemini(order, {
@@ -37,8 +38,17 @@ export default async function handler(req, res) {
     });
 
     if (!result.aiFormatted) {
-      return res.status(502).json({
+      const status =
+        result.errorCode === 'RATE_LIMITED'
+          ? 429
+          : result.errorCode === 'MISSING_API_KEY'
+          ? 503
+          : result.errorCode === 'TIMEOUT'
+          ? 504
+          : 502;
+      return res.status(status).json({
         success: false,
+        errorCode: result.errorCode || 'UPSTREAM_ERROR',
         error: result.error || 'Gemini AI legal drafting failed.'
       });
     }
