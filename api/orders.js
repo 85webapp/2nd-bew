@@ -18,6 +18,7 @@ import {
   upsertMainDocumentOrderToNeon
 } from './_neonMainDoc.js';
 import { stripConsentFromOrderPayload } from './_consentProof.js';
+import { classifyOrderCategoryAndSubCategory, classifySubmissionKind } from './_orderClassification.js';
 
 export default async function handler(req, res) {
   const reqOrigin = req.headers['origin'] || '*';
@@ -177,7 +178,18 @@ export default async function handler(req, res) {
             }
           : null;
 
-        return {
+        const rawCat = r.category === 'registration' || (!r.category && p.category === 'registration') ? 'registration' : (rReg || pReg ? 'registration' : undefined);
+        const { category: classifiedCat, subCategory: classifiedSub } = classifyOrderCategoryAndSubCategory({
+          category: rawCat,
+          subCategory: p.subCategory,
+          formName: resolvedFormName,
+          formType: r.form_type || p.formType,
+          legalData: resolvedLegalData,
+          registrationData: rReg || pReg || null,
+          rawPayload: p
+        });
+
+        const mappedOrder = {
           id: String(resolvedId),
           referenceCode: String(r.reference_code || r.docket_id || p.referenceCode || resolvedId),
           clientName: resolvedClientName,
@@ -185,9 +197,9 @@ export default async function handler(req, res) {
           clientEmail: String(r.client_email || p.clientEmail || p.party1?.email || ''),
           formType: String(r.form_type || p.formType || 'custom_document'),
           formName: resolvedFormName,
-          category: r.category === 'registration' || (!r.category && p.category === 'registration') ? 'registration' : (rReg || pReg ? 'registration' : 'legal'),
+          category: classifiedCat,
           legalGroup: p.legalGroup,
-          subCategory: p.subCategory,
+          subCategory: classifiedSub || p.subCategory,
           stampDutyPaidBy: p.stampDutyPaidBy || p.stamp_duty_paid_by,
           state: resolvedState,
           stampDutyValue: Number(r.stamp_duty_value ?? p.stampDutyValue ?? p.stampDutyAmount ?? 0),
@@ -195,6 +207,7 @@ export default async function handler(req, res) {
           legalData: resolvedLegalData,
           registrationData: rReg || pReg || null,
           stampData: rStamp || pStamp || null,
+          esignStatus: p.esignStatus || undefined,
           photoUrl: r.photo_url || p.photoUrl || null,
           mediaUrls: Array.isArray(rMedia) ? rMedia : (Array.isArray(pMedia) ? pMedia : []),
           uploadedFiles: Array.isArray(p.uploadedFiles) ? p.uploadedFiles : [],
@@ -204,6 +217,8 @@ export default async function handler(req, res) {
           source: r.source || p.source || 'Website A',
           signatureVerified: Boolean(p.hmacVerified ?? true)
         };
+        mappedOrder.submissionKind = p.submissionKind || classifySubmissionKind(mappedOrder);
+        return mappedOrder;
       });
 
       return res.status(200).json({ success: true, configured: true, count: orders.length, orders });
@@ -242,7 +257,13 @@ export default async function handler(req, res) {
       return out;
     };
 
-    const sanitizedPayload = stripConsentFromOrderPayload(cleanRawInput(incoming.rawPayload || incoming));
+    const rawBase = cleanRawInput(incoming.rawPayload || incoming);
+    const sanitizedPayload = stripConsentFromOrderPayload({
+      ...(rawBase && typeof rawBase === 'object' && !Array.isArray(rawBase) ? rawBase : {}),
+      ...(incoming.submissionKind ? { submissionKind: incoming.submissionKind } : {}),
+      ...(incoming.subCategory ? { subCategory: incoming.subCategory } : {}),
+      ...(incoming.esignStatus ? { esignStatus: incoming.esignStatus } : {})
+    });
     const structuredBlocks =
       incoming.legalData?.structuredBlocks ||
       sanitizedPayload?.structuredBlocks ||

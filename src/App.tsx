@@ -214,6 +214,17 @@ export default function App() {
             setActiveTab('orders');
             setAutoDecryptNotice(`⚡ नया ऑर्डर आ चुका है: ${newOrder.id} (${newOrder.clientName})`);
             setTimeout(() => setAutoDecryptNotice(null), 8000);
+          } else if (data.type === 'ORDER_UPDATED' && data.order) {
+            const updatedOrder: Order = data.order;
+            setOrders(prev => {
+              const exists = prev.some(o => o.id === updatedOrder.id);
+              if (exists) {
+                return prev.map(o => o.id === updatedOrder.id ? updatedOrder : o);
+              }
+              return [updatedOrder, ...prev];
+            });
+            setSelectedOrder(prev => (prev?.id === updatedOrder.id ? updatedOrder : prev));
+            setViewingOrder(prev => (prev?.id === updatedOrder.id ? updatedOrder : prev));
           }
         } catch {}
       };
@@ -287,7 +298,8 @@ export default function App() {
             loc.stampData?.leftPaddingPercent === srv.stampData?.leftPaddingPercent &&
             loc.stampData?.rightPaddingPercent === srv.stampData?.rightPaddingPercent &&
             Boolean(loc.rawPayload?.originalReceivedPayload) === Boolean(srv.rawPayload?.originalReceivedPayload) &&
-            JSON.stringify(loc.rawPayload?.qaDocument || null) === JSON.stringify(srv.rawPayload?.qaDocument || null))
+            JSON.stringify(loc.rawPayload?.qaDocument || null) === JSON.stringify(srv.rawPayload?.qaDocument || null) &&
+            JSON.stringify(loc.esignStatus || null) === JSON.stringify(srv.esignStatus || null))
         ) {
           orderMap.set(srv.id, loc);
         } else {

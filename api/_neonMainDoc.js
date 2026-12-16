@@ -17,6 +17,7 @@
 
 import crypto from 'crypto';
 import pg from 'pg';
+import { classifyOrderCategoryAndSubCategory, classifySubmissionKind } from './_orderClassification.js';
 
 const { Pool } = pg;
 
@@ -988,7 +989,18 @@ export function mapNeonOrderRowToOrder(r) {
   const createdAtIso = safeToIso(r.created_at, p.createdAt);
   const updatedAtIso = safeToIso(r.updated_at || r.created_at, p.updatedAt || createdAtIso);
 
-  return {
+  const rawCategoryHint = r.category || p.category || (rReg || pReg ? 'registration' : undefined);
+  const { category: classifiedCategory, subCategory: classifiedSubCategory } = classifyOrderCategoryAndSubCategory({
+    category: rawCategoryHint,
+    subCategory: p.subCategory,
+    formName: resolvedFormName,
+    formType: r.form_type || p.formType,
+    legalData: resolvedLegalData,
+    registrationData: rReg || pReg || null,
+    rawPayload: p
+  });
+
+  const preliminaryOrder = {
     id: String(resolvedId),
     referenceCode: String(r.reference_code || r.docket_id || p.referenceCode || resolvedId),
     clientName: resolvedClientName,
@@ -996,9 +1008,9 @@ export function mapNeonOrderRowToOrder(r) {
     clientEmail: resolvedEmail,
     formType: String(r.form_type || p.formType || 'custom_document'),
     formName: resolvedFormName,
-    category: r.category === 'registration' || (!r.category && p.category === 'registration') ? 'registration' : (rReg || pReg ? 'registration' : 'legal'),
+    category: classifiedCategory,
     legalGroup: p.legalGroup,
-    subCategory: p.subCategory,
+    subCategory: classifiedSubCategory || p.subCategory,
     stampDutyPaidBy: resolvedStampDutyPaidBy,
     state: resolvedState,
     stampDutyValue: parsedDuty,
@@ -1006,6 +1018,7 @@ export function mapNeonOrderRowToOrder(r) {
     legalData: resolvedLegalData,
     registrationData: rReg || pReg || null,
     stampData: rStamp || pStamp || null,
+    esignStatus: p.esignStatus || undefined,
     ...(resolvedBlocks ? { structuredBlocks: resolvedBlocks } : {}),
     photoUrl: r.photo_url || p.photoUrl || null,
     mediaUrls: Array.isArray(rMedia) ? rMedia : Array.isArray(pMedia) ? pMedia : [],
@@ -1016,6 +1029,9 @@ export function mapNeonOrderRowToOrder(r) {
     source: r.source || p.source || 'Website A',
     signatureVerified: Boolean(p.hmacVerified ?? true)
   };
+
+  preliminaryOrder.submissionKind = p.submissionKind || classifySubmissionKind(preliminaryOrder);
+  return preliminaryOrder;
 }
 
 function adaptValueForPgColumn(rawVal, colMeta, contextValues) {

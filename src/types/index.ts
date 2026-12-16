@@ -203,6 +203,7 @@ export interface Order {
   id: string;                      // e.g. DOC-2026-8921
   referenceCode: string;           // Web-A Tracking Code
   category: OrderCategory;
+  submissionKind?: 'form' | 'request';
   legalGroup?: 'requests' | 'normal_doc';
   subCategory?: RegistrationSubCategory | string;
   stampDutyPaidBy?: 'First Party' | 'Second Party' | '50-50' | string;
@@ -228,9 +229,34 @@ export interface Order {
 
   // e-Sign / Automation Tracking
   esignStatus?: {
-    provider: 'Aadhaar e-Sign (DigiLocker / NSDL / eMudhra)';
+    provider: string;
+    status?: 'prepared' | 'sent' | 'pending' | 'completed' | 'signed' | 'failed' | 'expired';
+    rawStatus?: string;
+    groupId?: string;
+    requestId?: string;
+    signingUrl?: string;
+    signedPdfUrl?: string;
+    idempotencyKey?: string;
+    signerName?: string;
+    signerEmail?: string;
+    signerPhone?: string;
+    requests?: Array<{
+      request_id: string;
+      signer_name?: string;
+      signer_email?: string;
+      signer_mobile?: string;
+      signing_url?: string;
+      status?: string;
+      signed_document_url?: string;
+    }>;
     transactionId?: string;
     initiatedAt?: string;
+    sentAt?: string;
+    completedAt?: string;
+    failedAt?: string;
+    lastCheckedAt?: string;
+    failureReason?: string;
+    processedEventIds?: string[];
     party1Signed: boolean;
     party2Signed: boolean;
     certificateHash?: string;

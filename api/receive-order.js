@@ -25,6 +25,7 @@ import {
   upsertMainDocumentOrderToNeon
 } from './_neonMainDoc.js';
 import { structureLegalDraftWithGemini } from './_aiLegalDraft.js';
+import { classifyOrderCategoryAndSubCategory, classifySubmissionKind } from './_orderClassification.js';
 
 function deriveCandidate32ByteKeys(passphrase) {
   const trimmed = String(passphrase).trim();
@@ -753,10 +754,12 @@ export default async function handler(req, res) {
               500
           ).replace(/[^0-9.]/g, '')
         ) || 0;
-      const category =
-        sourceData.category === 'registration' || (sourceData.registrationData && !sourceData.legalData)
-          ? 'registration'
-          : 'legal';
+      const { category, subCategory: classifiedSubCategory } = classifyOrderCategoryAndSubCategory({
+        ...sourceData,
+        formName,
+        formType: sourceData.formType || sourceData.documentType || 'custom_document'
+      });
+      const resolvedSubCategory = classifiedSubCategory || sourceData.subCategory;
       const cleanParty1Overlay = {};
       if (party1 && typeof party1 === 'object') {
         for (const [pk, pv] of Object.entries(party1)) {
@@ -841,22 +844,42 @@ export default async function handler(req, res) {
         receivedAt: nowIso
       };
 
-      const normalizedLegalData = sourceData.legalData
-        ? {
-            ...sourceData.legalData,
-            state,
-            party1: enrichedParty1,
-            ...(Array.isArray(structuredBlocks) && !sourceData.legalData.structuredBlocks ? { structuredBlocks } : {})
-          }
-        : {
-            documentTitle: formName,
-            party1: enrichedParty1,
-            ...(party2 ? { party2 } : {}),
-            clauses: sourceData.clauses,
-            propertyDetails: sourceData.propertyDetails,
-            state,
-            ...(Array.isArray(structuredBlocks) ? { structuredBlocks } : {})
-          };
+      const normalizedLegalData =
+        category === 'legal' || sourceData.legalData || sourceData.party1 || sourceData.party2 || Array.isArray(structuredBlocks)
+          ? sourceData.legalData
+            ? {
+                ...sourceData.legalData,
+                state,
+                party1: enrichedParty1,
+                ...(Array.isArray(structuredBlocks) && !sourceData.legalData.structuredBlocks ? { structuredBlocks } : {})
+              }
+            : {
+                documentTitle: formName,
+                party1: enrichedParty1,
+                ...(party2 ? { party2 } : {}),
+                clauses: sourceData.clauses,
+                propertyDetails: sourceData.propertyDetails,
+                state,
+                ...(Array.isArray(structuredBlocks) ? { structuredBlocks } : {})
+              }
+          : null;
+
+      const submissionKind = classifySubmissionKind({
+        ...sourceData,
+        category,
+        subCategory: resolvedSubCategory,
+        formName,
+        legalData: normalizedLegalData,
+        registrationData: sourceData.registrationData || null,
+        mediaUrls: media.mediaUrls.length > 0 ? media.mediaUrls : (sourceData.mediaUrls || []),
+        uploadedFiles: media.uploadedFiles.length > 0 ? media.uploadedFiles : (sourceData.uploadedFiles || []),
+        photoUrl: media.photoUrl || sourceData.photoUrl || null,
+        rawPayload: completePayloadObject
+      });
+      completePayloadObject.submissionKind = submissionKind;
+      if (resolvedSubCategory && !completePayloadObject.subCategory) {
+        completePayloadObject.subCategory = resolvedSubCategory;
+      }
 
       const fullFieldMap = {
         id: orderId,
@@ -1129,6 +1152,8 @@ export default async function handler(req, res) {
         formType: finalNormalized.fullFieldMap.form_type,
         formName: finalNormalized.formName,
         category: finalNormalized.fullFieldMap.category,
+        subCategory: finalNormalized.completePayloadObject.subCategory,
+        submissionKind: finalNormalized.completePayloadObject.submissionKind,
         state: finalNormalized.state,
         stampDutyValue: finalNormalized.duty,
         status: 'received',

@@ -32,7 +32,7 @@ import {
   ensureProofTablesReady,
   isNeonProofConfigured
 } from './src/server/consentProofService.ts';
-import { structureLegalDraftWithGemini } from './src/server/aiLegalDraftService.ts';
+import { CURRENT_AI_DRAFT_VERSION, structureLegalDraftWithGemini } from './src/server/aiLegalDraftService.ts';
 import {
   isNeonMainDocConfigured,
   ensureMainDocumentTablesReady,
@@ -44,6 +44,22 @@ import {
 import {
   deleteOrdersFromPrimarySupabase as deleteOrdersFromPrimarySupabaseRest
 } from './api/_primarySupabase.js';
+import {
+  classifyOrderCategoryAndSubCategory,
+  classifySubmissionKind
+} from './api/_orderClassification.js';
+import {
+  getApiSathiConfig,
+  isValidHttpUrl,
+  sanitizeBase64Pdf,
+  normalizeSignersInput,
+  createApiSathiEsignRequest,
+  fetchApiSathiEsignStatus,
+  verifyApiSathiWebhookSignature,
+  markAndCheckWebhookEventMemory,
+  applyEsignWebhookToOrder
+} from './api/_apisathiEsign.js';
+import { doesOrderMatchEsignKeys } from './api/_orderDbHelper.js';
 
 dotenv.config();
 
@@ -611,6 +627,17 @@ function broadcastNewOrderSSE(order: any) {
   });
 }
 
+function broadcastOrderUpdatedSSE(order: any) {
+  const payload = `data: ${JSON.stringify({ type: 'ORDER_UPDATED', order })}\n\n`;
+  sseClients.forEach((client) => {
+    try {
+      client.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  });
+}
+
 // ======================== API ROUTES ======================== //
 
 // Sync runtime decryption key from admin UI if provided
@@ -646,10 +673,10 @@ app.get('/api/orders/stream', (req: Request, res: Response) => {
   });
 });
 
-// Dynamic on-demand PDF rendering stream (supports overlaid e-Stamp or clean A4)
-app.get('/api/documents/render-pdf', async (req: Request, res: Response) => {
-  const orderId = String(req.query.orderId || '');
-  const overlay = req.query.overlay === 'true';
+// Dynamic on-demand PDF rendering stream (supports GET/POST and overlaid e-Stamp or clean A4)
+async function handleRenderPdf(req: Request, res: Response) {
+  const orderId = String(req.query.orderId || req.body?.orderId || req.body?.order?.id || '').trim();
+  const overlay = req.query.overlay === 'true' || Boolean(req.body?.overlay);
   let order = activeOrdersStore.find((o) => o.id === orderId);
   if (!order && orderId && isNeonMainDocConfigured()) {
     order = await getMainDocumentOrderByIdFromNeon(orderId);
@@ -682,39 +709,66 @@ app.get('/api/documents/render-pdf', async (req: Request, res: Response) => {
       }
     }
   }
+  if (!order && req.body?.order && typeof req.body.order === 'object') {
+    order = req.body.order;
+  }
   if (!order) {
     return res.status(404).json({ success: false, error: `Order ${orderId} not found for PDF rendering` });
   }
   try {
-    const useOverlay = overlay || Boolean(order.stampData?.verified && (order.stampData?.scanUrl || order.stampData?.eStampPaperUrl));
-    const startPct = Number(order.stampData?.blankStartPercent) || 54;
-    const endPct = Number(order.stampData?.blankEndPercent) || 94;
-    const leftPctRaw = Number(order.stampData?.leftPaddingPercent);
-    const rightPctRaw = Number(order.stampData?.rightPaddingPercent);
+    let effectiveOrder = order;
+    const isReg = effectiveOrder.category === 'registration' || (effectiveOrder.registrationData && !effectiveOrder.legalData);
+    const aiVersion = Number(effectiveOrder.legalData?.aiDraftVersion || 0);
+    if (
+      !isReg &&
+      (!effectiveOrder.legalData?.aiFormatted || aiVersion < CURRENT_AI_DRAFT_VERSION) &&
+      process.env.GEMINI_API_KEY?.trim()
+    ) {
+      try {
+        const aiRes = await structureLegalDraftWithGemini(effectiveOrder, {
+          timeoutMs: 12000,
+          singleAttempt: true
+        });
+        if (aiRes?.aiFormatted && aiRes.orderData) {
+          effectiveOrder = aiRes.orderData;
+        }
+      } catch {
+        // Safely fall back to deterministic structured PDF generation
+      }
+    }
+
+    const useOverlay = overlay || Boolean(effectiveOrder.stampData?.verified && (effectiveOrder.stampData?.scanUrl || effectiveOrder.stampData?.eStampPaperUrl));
+    const startPct = Number(effectiveOrder.stampData?.blankStartPercent) || 54;
+    const endPct = Number(effectiveOrder.stampData?.blankEndPercent) || 94;
+    const leftPctRaw = Number(effectiveOrder.stampData?.leftPaddingPercent);
+    const rightPctRaw = Number(effectiveOrder.stampData?.rightPaddingPercent);
     const leftPct = Math.max(0, Math.min(35, Number.isFinite(leftPctRaw) ? leftPctRaw : 7));
     const rightPct = Math.max(0, Math.min(70 - leftPct, Math.min(35, Number.isFinite(rightPctRaw) ? rightPctRaw : 7)));
-    const topBlank = Number(order.stampData?.topOffsetPt) || Math.round((startPct / 100) * 841.89);
+    const topBlank = Number(effectiveOrder.stampData?.topOffsetPt) || Math.round((startPct / 100) * 841.89);
     const bottomBlank = Math.round((endPct / 100) * 841.89);
     const leftBlank = Math.round((leftPct / 100) * 595.28);
     const rightBlank = Math.round((rightPct / 100) * 595.28);
     const pdfBuffer = await generateLegalAgreementPdf(
-      { ...order, overlayProvision: useOverlay },
+      { ...effectiveOrder, overlayProvision: useOverlay },
       {
         overlayProvision: useOverlay,
         topBlankSpace: topBlank,
         bottomBlankSpace: bottomBlank,
         leftBlankSpace: leftBlank,
         rightBlankSpace: rightBlank,
-        stampImageBase64: useOverlay ? (order.stampData?.scanUrl || order.stampData?.eStampPaperUrl) : undefined
+        stampImageBase64: useOverlay ? (effectiveOrder.stampData?.scanUrl || effectiveOrder.stampData?.eStampPaperUrl) : undefined
       }
     );
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="Legal_Document_${orderId}.pdf"`);
+    res.setHeader('Content-Disposition', `inline; filename="Legal_Document_${orderId || 'CTC'}.pdf"`);
     res.send(pdfBuffer);
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
-});
+}
+
+app.get('/api/documents/render-pdf', handleRenderPdf);
+app.post('/api/documents/render-pdf', handleRenderPdf);
 
 // AI e-Stamp Blank-Space & Notice Line Analyzer (Gemini 4 Hydrogen Vision)
 app.post('/api/estamp/analyze', async (req: Request, res: Response) => {
@@ -1080,7 +1134,12 @@ async function getOrdersTableColumns(resolvedSupabase: string, supabaseKey: stri
 }
 
 async function saveOrderToSupabase(orderRecord: any): Promise<{ saved: boolean; networkError?: boolean; error?: any }> {
-  const fullPayloadObj = stripEncryptedGarbageServer(orderRecord.rawPayload || orderRecord);
+  const fullPayloadObj = stripEncryptedGarbageServer({
+    ...(orderRecord.rawPayload || orderRecord),
+    ...(orderRecord.submissionKind ? { submissionKind: orderRecord.submissionKind } : {}),
+    ...(orderRecord.subCategory ? { subCategory: orderRecord.subCategory } : {}),
+    ...(orderRecord.esignStatus ? { esignStatus: orderRecord.esignStatus } : {})
+  });
   const fullFieldMap: Record<string, any> = {
     id: orderRecord.id,
     docket_id: orderRecord.rawPayload?.docketId || orderRecord.id,
@@ -1575,11 +1634,6 @@ async function handleReceiveOrder(req: Request, res: Response) {
     initialOrderId;
   const orderId = String(incomingOrderId).trim();
 
-  const inferredCategory: 'legal' | 'registration' =
-    orderData.category === 'registration' || (orderData.registrationData && !orderData.legalData)
-      ? 'registration'
-      : 'legal';
-
   const formName =
     orderData.formName ||
     orderData.docType ||
@@ -1603,6 +1657,14 @@ async function handleReceiveOrder(req: Request, res: Response) {
     orderData.legalData?.documentType ||
     orderData.registrationData?.serviceType ||
     'custom_document';
+
+  const { category: classifiedCat, subCategory: classifiedSub } = classifyOrderCategoryAndSubCategory({
+    ...orderData,
+    formName,
+    formType
+  });
+  const inferredCategory: 'legal' | 'registration' = classifiedCat === 'registration' ? 'registration' : 'legal';
+  const resolvedSubCategory = classifiedSub || orderData.subCategory;
 
   const state =
     pickRealName(
@@ -1849,13 +1911,30 @@ async function handleReceiveOrder(req: Request, res: Response) {
   const hostUrl = req.headers.host ? `${req.protocol}://${req.headers.host}` : '';
   const fullPdfDownloadUrl = uploadResult.url.startsWith('http') ? uploadResult.url : `${hostUrl}${uploadResult.url}`;
 
+  const computedSubmissionKind = classifySubmissionKind({
+    ...orderData,
+    id: orderId,
+    category: inferredCategory,
+    subCategory: resolvedSubCategory,
+    formType,
+    formName,
+    stampDutyPaidBy: resolvedStampDutyPaidBy,
+    legalData: normalizedLegalData,
+    registrationData: normalizedRegistrationData,
+    photoUrl: mediaResult.photoUrl,
+    mediaUrls: mediaResult.mediaUrls,
+    uploadedFiles: mediaResult.uploadedFiles,
+    rawPayload: orderData
+  });
+
   // 7. Build Complete Persistent Order Record (All Described Data + Media + Files)
   const completeOrderRecord = {
     id: orderId,
     referenceCode: orderData.referenceCode || `WA-RECV-${Date.now()}`,
     category: inferredCategory,
+    submissionKind: computedSubmissionKind,
     legalGroup: orderData.legalGroup,
-    subCategory: orderData.subCategory,
+    subCategory: resolvedSubCategory,
     stampDutyPaidBy: resolvedStampDutyPaidBy,
     formType,
     formName,
@@ -1881,6 +1960,8 @@ async function handleReceiveOrder(req: Request, res: Response) {
       originalReceivedPayload: untouchedDecryptedSnapshot,
       state,
       clientEmail,
+      submissionKind: computedSubmissionKind,
+      ...(resolvedSubCategory ? { subCategory: resolvedSubCategory } : {}),
       uploadedFiles: mediaResult.uploadedFiles
     },
     createdAt: orderData.createdAt || new Date().toISOString(),
@@ -2108,12 +2189,23 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
       const resolvedFormName = r.form_name || r.doc_type || p.formName || p.docType || p.documentTitle || p.serviceName || p.serviceTitle || p.legalData?.documentTitle || existing?.formName || 'Legal Document';
       const resolvedState = r.state || r.legal_data?.state || p.state || p.legalData?.state || existing?.state || 'Delhi';
 
-      orderMap.set(resolvedId, {
+      const rawCatHint = r.category || p.category || existing?.category || (r.registration_data || p.registrationData ? 'registration' : undefined);
+      const { category: classifiedCategory, subCategory: classifiedSubCategory } = classifyOrderCategoryAndSubCategory({
+        category: rawCatHint,
+        subCategory: p.subCategory || existing?.subCategory,
+        formName: resolvedFormName,
+        formType: r.form_type || p.formType || existing?.formType,
+        legalData: stripEncryptedGarbageServer(r.legal_data) || p.legalData || existing?.legalData,
+        registrationData: stripEncryptedGarbageServer(r.registration_data) || p.registrationData || existing?.registrationData,
+        rawPayload: p
+      });
+
+      const mappedOrder: any = {
         id: resolvedId,
         referenceCode: r.reference_code || r.docket_id || p.referenceCode || resolvedId,
-        category: r.category || p.category || existing?.category || (r.registration_data || p.registrationData ? 'registration' : 'legal'),
+        category: classifiedCategory,
         legalGroup: p.legalGroup || existing?.legalGroup,
-        subCategory: p.subCategory || existing?.subCategory,
+        subCategory: classifiedSubCategory || p.subCategory || existing?.subCategory,
         stampDutyPaidBy: p.stampDutyPaidBy || p.stamp_duty_paid_by || existing?.stampDutyPaidBy,
         formType: r.form_type || p.formType || existing?.formType || 'custom_document',
         formName: resolvedFormName,
@@ -2138,6 +2230,7 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
         } : undefined),
         registrationData: stripEncryptedGarbageServer(r.registration_data) || p.registrationData || existing?.registrationData,
         stampData: r.stamp_data || p.stampData || existing?.stampData,
+        esignStatus: p.esignStatus || existing?.esignStatus,
         photoUrl: r.photo_url || p.photoUrl || existing?.photoUrl || null,
         mediaUrls: r.media_urls || p.mediaUrls || existing?.mediaUrls || [],
         uploadedFiles: p.uploadedFiles || existing?.uploadedFiles || [],
@@ -2146,7 +2239,9 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
         updatedAt: r.updated_at || r.created_at || existing?.updatedAt,
         source: r.source || p.source || existing?.source || 'Website A',
         signatureVerified: existing?.signatureVerified ?? Boolean(p.hmacVerified ?? true)
-      });
+      };
+      mappedOrder.submissionKind = p.submissionKind || existing?.submissionKind || classifySubmissionKind(mappedOrder);
+      orderMap.set(resolvedId, mappedOrder);
     });
     warning = null;
     break;
@@ -2762,9 +2857,632 @@ app.post('/api/notify', async (req: Request, res: Response) => {
   res.json({ success: true, notification: notificationEntry });
 });
 
-// Aadhaar e-Sign API trigger endpoint
+// Prepare & verify PDF for e-Sign ("Send This Form to e-Sign")
+app.post('/api/esign/prepare', async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const requestedOrderId = String(body.orderId || body.order?.id || '').trim();
+    if (!requestedOrderId) {
+      return res.status(400).json({ success: false, error: 'orderId is required' });
+    }
+
+    let order = activeOrdersStore.find((o) => o.id === requestedOrderId);
+    if (!order && isNeonMainDocConfigured()) {
+      order = await getMainDocumentOrderByIdFromNeon(requestedOrderId).catch(() => undefined);
+    }
+    if (!order && body.order && typeof body.order === 'object') {
+      order = body.order;
+    }
+    if (!order) {
+      return res.status(404).json({ success: false, error: `Order ${requestedOrderId} not found` });
+    }
+
+    if (!order.stampData?.verified) {
+      return res.status(400).json({
+        success: false,
+        error: 'e-Stamp paper must be attached before preparing for e-Sign.'
+      });
+    }
+
+    const existingPdfUrl = String(order.stampData?.pdfUrl || '').trim();
+    let hasValidExistingPdf = false;
+    if (existingPdfUrl) {
+      if (existingPdfUrl.startsWith('http://') || existingPdfUrl.startsWith('https://')) {
+        // Only treat HTTP URL pointing to /uploads/documents/ as valid if the local file still exists
+        const uploadPathMatch = existingPdfUrl.match(/\/uploads\/documents\/([^?#]+)/);
+        if (uploadPathMatch && uploadPathMatch[1]) {
+          const localFile = path.join(localDocPath, path.basename(decodeURIComponent(uploadPathMatch[1])));
+          hasValidExistingPdf = fs.existsSync(localFile);
+        } else {
+          hasValidExistingPdf = true;
+        }
+      } else if (existingPdfUrl.startsWith('/uploads/documents/')) {
+        const localFile = path.join(localDocPath, path.basename(decodeURIComponent(existingPdfUrl)));
+        hasValidExistingPdf = fs.existsSync(localFile);
+      }
+    }
+
+    let resolvedPdfUrl = existingPdfUrl;
+    let pdfSource: 'existing' | 'generated' = 'existing';
+
+    if (!hasValidExistingPdf) {
+      pdfSource = 'generated';
+      let effectiveOrder = { ...order };
+      const isReg =
+        effectiveOrder.category === 'registration' ||
+        (effectiveOrder.registrationData && !effectiveOrder.legalData);
+      const aiVersion = Number(effectiveOrder.legalData?.aiDraftVersion || 0);
+      if (
+        !isReg &&
+        (!effectiveOrder.legalData?.aiFormatted || aiVersion < CURRENT_AI_DRAFT_VERSION) &&
+        process.env.GEMINI_API_KEY?.trim()
+      ) {
+        try {
+          const aiRes = await structureLegalDraftWithGemini(effectiveOrder, {
+            timeoutMs: 9000,
+            singleAttempt: true
+          });
+          if (aiRes?.aiFormatted && aiRes.orderData) {
+            effectiveOrder = aiRes.orderData;
+          }
+        } catch {
+          // Proceed cleanly with deterministic PDF generation
+        }
+      }
+
+      const startPct = Number(effectiveOrder.stampData?.blankStartPercent) || 54;
+      const endPct = Number(effectiveOrder.stampData?.blankEndPercent) || 94;
+      const leftPctRaw = Number(effectiveOrder.stampData?.leftPaddingPercent);
+      const rightPctRaw = Number(effectiveOrder.stampData?.rightPaddingPercent);
+      const leftPct = Math.max(0, Math.min(35, Number.isFinite(leftPctRaw) ? leftPctRaw : 7));
+      const rightPct = Math.max(0, Math.min(70 - leftPct, Math.min(35, Number.isFinite(rightPctRaw) ? rightPctRaw : 7)));
+      const topBlank = Number(effectiveOrder.stampData?.topOffsetPt) || Math.round((startPct / 100) * 841.89);
+      const bottomBlank = Math.round((endPct / 100) * 841.89);
+      const leftBlank = Math.round((leftPct / 100) * 595.28);
+      const rightBlank = Math.round((rightPct / 100) * 595.28);
+      const stampImg = effectiveOrder.stampData?.scanUrl || effectiveOrder.stampData?.eStampPaperUrl;
+      const useOverlay = Boolean(stampImg);
+
+      const pdfBuffer = await generateLegalAgreementPdf(
+        { ...effectiveOrder, overlayProvision: useOverlay },
+        {
+          overlayProvision: useOverlay,
+          topBlankSpace: topBlank,
+          bottomBlankSpace: bottomBlank,
+          leftBlankSpace: leftBlank,
+          rightBlankSpace: rightBlank,
+          stampImageBase64: stampImg
+        }
+      );
+
+      const uploadResult = await uploadPdfToCloudinary(
+        pdfBuffer,
+        requestedOrderId,
+        `eSign_Document_${requestedOrderId}.pdf`
+      );
+      const hostUrl = req.headers.host ? `${req.protocol}://${req.headers.host}` : '';
+      resolvedPdfUrl = uploadResult.url.startsWith('http') ? uploadResult.url : `${hostUrl}${uploadResult.url}`;
+      order = effectiveOrder;
+    }
+
+    const txnId = order.esignStatus?.transactionId || `ESIGN-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+    const nowIso = new Date().toISOString();
+
+    const updatedOrder = {
+      ...order,
+      id: requestedOrderId,
+      stampData: {
+        ...(order.stampData || {}),
+        pdfUrl: resolvedPdfUrl,
+        verified: true
+      },
+      esignStatus: {
+        provider: 'Aadhaar e-Sign (DigiLocker / NSDL / eMudhra)' as const,
+        transactionId: txnId,
+        initiatedAt: nowIso,
+        party1Signed: Boolean(order.esignStatus?.party1Signed),
+        party2Signed: Boolean(order.esignStatus?.party2Signed),
+        certificateHash:
+          order.esignStatus?.certificateHash ||
+          `SHA256:${crypto.createHash('sha256').update(txnId + requestedOrderId).digest('hex')}`
+      },
+      status: 'esign_ready',
+      updatedAt: nowIso
+    };
+
+    const existingIdx = activeOrdersStore.findIndex((o) => o.id === requestedOrderId);
+    if (existingIdx >= 0) {
+      activeOrdersStore[existingIdx] = updatedOrder;
+    } else {
+      activeOrdersStore.unshift(updatedOrder);
+    }
+
+    await saveOrderToSupabase(updatedOrder).catch(() => {});
+
+    systemAuditTrail.unshift({
+      id: `log-${Date.now()}`,
+      timestamp: nowIso,
+      orderId: requestedOrderId,
+      type: 'esign_prepared',
+      message: `Form prepared for e-Sign (${pdfSource === 'existing' ? 'Reused existing PDF' : 'Generated new overlaid PDF'}). Txn: ${txnId}`,
+      status: 'success'
+    });
+
+    return res.json({
+      success: true,
+      orderId: requestedOrderId,
+      pdfUrl: resolvedPdfUrl,
+      pdfSource,
+      transactionId: txnId,
+      order: updatedOrder
+    });
+  } catch (err: any) {
+    console.error('Error in /api/esign/prepare:', err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to prepare form PDF for e-Sign'
+    });
+  }
+});
+
+async function findOrderForEsignServer(keys: { orderId?: string; groupId?: string; requestId?: string }) {
+  const memMatch = activeOrdersStore.find((o) => doesOrderMatchEsignKeys(o, keys));
+  if (memMatch) return memMatch;
+
+  if (isNeonMainDocConfigured()) {
+    if (keys.orderId) {
+      const direct = await getMainDocumentOrderByIdFromNeon(keys.orderId).catch(() => null);
+      if (direct) return direct;
+    }
+    const neonList = await fetchMainDocumentOrdersFromNeon().catch(() => ({ ok: false, orders: [] as any[] }));
+    if (neonList.ok && Array.isArray(neonList.orders)) {
+      const found = neonList.orders.find((o) => doesOrderMatchEsignKeys(o, keys));
+      if (found) return found;
+    }
+    return null;
+  }
+
+  const candidates = resolvePrimarySupabaseCandidates();
+  for (const { cleanUrl, key } of candidates) {
+    const fetchWrap = await safeSupabaseFetch(`${cleanUrl}/rest/v1/orders?select=*&order=created_at.desc&limit=300`, {
+      headers: { apikey: key, Authorization: `Bearer ${key}` }
+    });
+    if (!fetchWrap.ok || !fetchWrap.response.ok) continue;
+    const rows = await fetchWrap.response.json().catch(() => []);
+    if (!Array.isArray(rows)) continue;
+    for (const r of rows) {
+      const p = r.payload || r.order_data || r.raw_payload || r.data || {};
+      const candidateOrder = {
+        id: String(r.docket_id || p.id || p.orderId || r.reference_code || r.id),
+        referenceCode: String(r.reference_code || r.docket_id || p.referenceCode || r.id),
+        clientName: r.client_name || r.customer_name || p.clientName || 'Client',
+        clientPhone: r.client_phone || p.clientPhone || '',
+        clientEmail: r.client_email || p.clientEmail || '',
+        formType: r.form_type || p.formType || 'custom_document',
+        formName: r.form_name || r.doc_type || p.formName || 'Legal Document',
+        category: r.category || p.category || 'legal',
+        state: r.state || p.state || 'Delhi',
+        stampDutyValue: Number(r.stamp_duty_value ?? p.stampDutyValue ?? 0),
+        status: r.status || p.status || 'received',
+        legalData: r.legal_data || p.legalData || null,
+        registrationData: r.registration_data || p.registrationData || null,
+        stampData: r.stamp_data || p.stampData || null,
+        esignStatus: p.esignStatus || undefined,
+        rawPayload: p,
+        createdAt: r.created_at || p.createdAt,
+        updatedAt: r.updated_at || r.created_at,
+        source: r.source || p.source || 'Website A'
+      };
+      if (doesOrderMatchEsignKeys(candidateOrder, keys)) {
+        return candidateOrder;
+      }
+    }
+  }
+  return null;
+}
+
+function upsertOrderInMemoryStore(updatedOrder: any) {
+  if (!updatedOrder?.id) return;
+  const idx = activeOrdersStore.findIndex((o) => o.id === updatedOrder.id);
+  if (idx >= 0) {
+    activeOrdersStore[idx] = updatedOrder;
+  } else {
+    activeOrdersStore.unshift(updatedOrder);
+  }
+}
+
+function isValidPdfBase64Server(cleanB64: string): boolean {
+  if (!cleanB64 || cleanB64.length < 32) return false;
+  try {
+    const header = Buffer.from(cleanB64.slice(0, 16), 'base64').toString('ascii');
+    return header.startsWith('%PDF');
+  } catch {
+    return false;
+  }
+}
+
+// Live API Sathi e-Sign Creation Route
+app.post('/api/send-to-esign', async (req: Request, res: Response) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const orderId = String(body.orderId || body.order?.id || '').trim();
+    const forceResend = Boolean(body.forceResend);
+    const idempotencyKey = String(body.idempotencyKey || '').trim() || crypto.randomUUID();
+
+    const fallbackSigner = body.signer || {
+      name: body.name || body.signerName || body.order?.legalData?.party1?.fullName || body.order?.clientName,
+      email: body.email || body.signerEmail || body.order?.legalData?.party1?.email || body.order?.clientEmail,
+      phone: body.phone || body.signerPhone || body.order?.legalData?.party1?.phone || body.order?.clientPhone
+    };
+    const normalizedSigners = normalizeSignersInput(body.signers, fallbackSigner);
+    if (normalizedSigners.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'At least one signer with a valid full name is required.'
+      });
+    }
+
+    let existingOrder = orderId ? await findOrderForEsignServer({ orderId }) : null;
+    if (!existingOrder && body.order && typeof body.order === 'object') {
+      existingOrder = body.order;
+    }
+
+    const existingStatus = existingOrder?.esignStatus?.status;
+    if (
+      !forceResend &&
+      (existingStatus === 'sent' || existingStatus === 'completed') &&
+      existingOrder?.esignStatus?.signingUrl
+    ) {
+      return res.status(409).json({
+        success: false,
+        alreadySent: true,
+        error:
+          existingStatus === 'completed'
+            ? 'Document has already been e-Signed.'
+            : 'e-Sign link has already been generated for this form.',
+        signing_url: existingOrder.esignStatus.signingUrl,
+        group_id: existingOrder.esignStatus.groupId,
+        request_id: existingOrder.esignStatus.requestId,
+        status: existingStatus,
+        order: existingOrder
+      });
+    }
+
+    let cleanPdf = sanitizeBase64Pdf(body.pdfBase64 || body.documentData || '');
+    if (!cleanPdf && existingOrder?.stampData?.verified) {
+      // Server-side fallback render if caller omitted pdfBase64 for an e-Stamp verified order
+      const startPct = Number(existingOrder.stampData?.blankStartPercent) || 54;
+      const endPct = Number(existingOrder.stampData?.blankEndPercent) || 94;
+      const leftPctRaw = Number(existingOrder.stampData?.leftPaddingPercent);
+      const rightPctRaw = Number(existingOrder.stampData?.rightPaddingPercent);
+      const leftPct = Math.max(0, Math.min(35, Number.isFinite(leftPctRaw) ? leftPctRaw : 7));
+      const rightPct = Math.max(0, Math.min(70 - leftPct, Math.min(35, Number.isFinite(rightPctRaw) ? rightPctRaw : 7)));
+      const stampImg = existingOrder.stampData?.scanUrl || existingOrder.stampData?.eStampPaperUrl;
+      const pdfBuf = await generateLegalAgreementPdf(
+        { ...existingOrder, overlayProvision: Boolean(stampImg) },
+        {
+          overlayProvision: Boolean(stampImg),
+          topBlankSpace: Number(existingOrder.stampData?.topOffsetPt) || Math.round((startPct / 100) * 841.89),
+          bottomBlankSpace: Math.round((endPct / 100) * 841.89),
+          leftBlankSpace: Math.round((leftPct / 100) * 595.28),
+          rightBlankSpace: Math.round((rightPct / 100) * 595.28),
+          stampImageBase64: stampImg
+        }
+      );
+      cleanPdf = pdfBuf.toString('base64');
+    }
+
+    if (!isValidPdfBase64Server(cleanPdf)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Valid base64-encoded PDF document content is required.'
+      });
+    }
+
+    const documentName = String(
+      body.documentName ||
+        body.formName ||
+        existingOrder?.formName ||
+        `Legal_Document_${orderId || 'CTC'}.pdf`
+    ).trim();
+
+    const gatewayRes: any = await createApiSathiEsignRequest({
+      documentName,
+      pdfBase64: cleanPdf,
+      signers: normalizedSigners,
+      idempotencyKey
+    });
+
+    if (!gatewayRes.ok) {
+      return res.status(gatewayRes.statusCode || 502).json({
+        success: false,
+        error: gatewayRes.error || 'Failed to initiate e-Sign request'
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const mappedStatus = gatewayRes.normalizedStatus === 'completed' ? 'completed' : 'sent';
+    const nextEsignStatus = {
+      provider: 'API Sathi Aadhaar e-Sign',
+      transactionId: gatewayRes.group_id || gatewayRes.request_id || gatewayRes.idempotencyKey,
+      groupId: gatewayRes.group_id,
+      requestId: gatewayRes.request_id,
+      signingUrl: gatewayRes.signing_url,
+      idempotencyKey: gatewayRes.idempotencyKey,
+      status: mappedStatus,
+      rawStatus: gatewayRes.rawStatus || 'SENT',
+      signerName: normalizedSigners[0]?.signer_name,
+      signerEmail: normalizedSigners[0]?.signer_email,
+      signerPhone: normalizedSigners[0]?.signer_mobile,
+      requests: gatewayRes.requests,
+      sentAt: nowIso,
+      initiatedAt: nowIso,
+      lastCheckedAt: nowIso,
+      party1Signed: mappedStatus === 'completed' ? true : Boolean(existingOrder?.esignStatus?.party1Signed),
+      party2Signed: Boolean(existingOrder?.esignStatus?.party2Signed),
+      processedEventIds: Array.isArray(existingOrder?.esignStatus?.processedEventIds)
+        ? existingOrder.esignStatus.processedEventIds
+        : []
+    };
+
+    const updatedOrder = existingOrder
+      ? {
+          ...existingOrder,
+          id: existingOrder.id || orderId,
+          status: mappedStatus === 'completed' ? 'completed' : 'esign_ready',
+          esignStatus: nextEsignStatus,
+          updatedAt: nowIso
+        }
+      : undefined;
+
+    if (updatedOrder && updatedOrder.id) {
+      upsertOrderInMemoryStore(updatedOrder);
+      await saveOrderToSupabase(updatedOrder).catch(() => {});
+      broadcastOrderUpdatedSSE(updatedOrder);
+      systemAuditTrail.unshift({
+        id: `log-${Date.now()}`,
+        timestamp: nowIso,
+        orderId: updatedOrder.id,
+        type: 'esign_sent',
+        message: `e-Sign request created via API Sathi (Group: ${gatewayRes.group_id || 'N/A'}).`,
+        status: 'success'
+      });
+    }
+
+    return res.json({
+      success: true,
+      signing_url: gatewayRes.signing_url,
+      group_id: gatewayRes.group_id,
+      request_id: gatewayRes.request_id,
+      requests: gatewayRes.requests,
+      status: mappedStatus,
+      rawStatus: gatewayRes.rawStatus,
+      order: updatedOrder
+    });
+  } catch (err: any) {
+    console.error('[POST /api/send-to-esign] Unexpected error:', err?.message || 'Error');
+    return res.status(500).json({
+      success: false,
+      error: 'Unable to send document for e-Sign at this moment.'
+    });
+  }
+});
+
+// API Sathi Webhook Receiver (HMAC-SHA256 Verified + Idempotent)
+app.post('/api/esign-webhook', async (req: Request, res: Response) => {
+  try {
+    const rawBody =
+      typeof (req as any).rawBody === 'string'
+        ? (req as any).rawBody
+        : Buffer.isBuffer(req.body)
+          ? req.body.toString('utf8')
+          : JSON.stringify(req.body || {});
+    const cfg = getApiSathiConfig();
+
+    const sigCheck = verifyApiSathiWebhookSignature({
+      rawBody,
+      signatureHeader: req.headers['x-apisathi-signature'] as string,
+      timestampHeader: req.headers['x-apisathi-timestamp'] as string,
+      secret: cfg.webhookSecret
+    });
+
+    if (!sigCheck.ok) {
+      return res.status(401).json({
+        success: false,
+        error: sigCheck.error || 'Webhook signature verification failed'
+      });
+    }
+
+    let payload: any = req.body;
+    if (!payload || typeof payload !== 'object' || Object.keys(payload).length === 0) {
+      try {
+        payload = rawBody ? JSON.parse(rawBody) : null;
+      } catch {
+        return res.status(400).json({ success: false, error: 'Invalid JSON webhook payload' });
+      }
+    }
+
+    if (!payload || typeof payload !== 'object') {
+      return res.status(400).json({ success: false, error: 'Empty webhook payload' });
+    }
+
+    const dataObj = payload.data && typeof payload.data === 'object' ? payload.data : payload;
+    const eventId = String(payload.event_id || payload.eventId || payload.id || dataObj.event_id || '').trim();
+    const groupId = String(dataObj.group_id || payload.group_id || '').trim();
+    const requestId = String(dataObj.request_id || payload.request_id || '').trim();
+    const orderId = String(dataObj.order_id || dataObj.orderId || payload.order_id || payload.orderId || '').trim();
+
+    if (eventId) {
+      const memCheck = markAndCheckWebhookEventMemory(eventId);
+      if (memCheck.duplicate) {
+        return res.json({ success: true, duplicate: true });
+      }
+    }
+
+    const matchedOrder = await findOrderForEsignServer({ orderId, groupId, requestId });
+    if (!matchedOrder) {
+      return res.json({ success: true, matched: false });
+    }
+
+    const applied = applyEsignWebhookToOrder({ order: matchedOrder, eventPayload: payload });
+    if (applied.duplicate) {
+      return res.json({ success: true, duplicate: true, orderId: matchedOrder.id });
+    }
+
+    let updatedOrder = applied.order;
+    if (applied.nextStatus === 'completed' && !applied.signedPdfUrl && cfg.apiKey) {
+      const lookupReqId =
+        requestId ||
+        updatedOrder.esignStatus?.requestId ||
+        updatedOrder.esignStatus?.requests?.[0]?.request_id;
+      if (lookupReqId) {
+        const statusRes = await fetchApiSathiEsignStatus(lookupReqId).catch(() => null);
+        if (statusRes?.ok && statusRes.signedPdfUrl) {
+          updatedOrder = {
+            ...updatedOrder,
+            esignStatus: {
+              ...updatedOrder.esignStatus,
+              signedPdfUrl: statusRes.signedPdfUrl,
+              requests: Array.isArray(updatedOrder.esignStatus?.requests)
+                ? updatedOrder.esignStatus.requests.map((r: any) =>
+                    r.request_id === lookupReqId
+                      ? { ...r, signed_document_url: statusRes.signedPdfUrl, status: statusRes.rawStatus || 'COMPLETED' }
+                      : r
+                  )
+                : updatedOrder.esignStatus?.requests
+            }
+          };
+        }
+      }
+    }
+
+    upsertOrderInMemoryStore(updatedOrder);
+    await saveOrderToSupabase(updatedOrder).catch(() => {});
+    broadcastOrderUpdatedSSE(updatedOrder);
+    systemAuditTrail.unshift({
+      id: `log-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      orderId: updatedOrder.id,
+      type: 'esign_webhook',
+      message: `e-Sign webhook update (${updatedOrder.esignStatus?.status || 'updated'}) processed.`,
+      status: updatedOrder.esignStatus?.status === 'failed' || updatedOrder.esignStatus?.status === 'expired' ? 'failed' : 'success'
+    });
+
+    return res.json({
+      success: true,
+      matched: true,
+      orderId: updatedOrder.id,
+      status: updatedOrder.esignStatus?.status
+    });
+  } catch (err: any) {
+    console.error('[POST /api/esign-webhook] Processing error:', err?.message || 'Error');
+    return res.status(500).json({ success: false, error: 'Failed to process e-Sign webhook' });
+  }
+});
+
+// Live e-Sign Status Check Route (uses signer request_id)
+app.post('/api/esign-status', async (req: Request, res: Response) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const orderId = String(body.orderId || body.order?.id || '').trim();
+    const explicitReqId = String(body.requestId || body.request_id || '').trim();
+
+    let order = orderId || explicitReqId
+      ? await findOrderForEsignServer({ orderId, requestId: explicitReqId })
+      : null;
+    if (!order && body.order && typeof body.order === 'object') {
+      order = body.order;
+    }
+
+    const targetReqId = String(
+      explicitReqId ||
+        order?.esignStatus?.requestId ||
+        order?.esignStatus?.requests?.[0]?.request_id ||
+        ''
+    ).trim();
+
+    if (!targetReqId) {
+      return res.status(400).json({
+        success: false,
+        error: 'Signer request_id is required to refresh e-Sign status.'
+      });
+    }
+
+    const statusRes = await fetchApiSathiEsignStatus(targetReqId);
+    if (!statusRes.ok) {
+      return res.status(statusRes.statusCode || 502).json({
+        success: false,
+        error: statusRes.error || 'Failed to check e-Sign status'
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    let updatedOrder = order;
+    if (order && order.id) {
+      const nextStatus = statusRes.normalizedStatus;
+      const isCompleted = nextStatus === 'completed';
+      const isFailed = nextStatus === 'failed' || nextStatus === 'expired';
+      const prevRequests = Array.isArray(order.esignStatus?.requests) ? order.esignStatus.requests : [];
+      const updatedRequests = prevRequests.map((r: any) =>
+        r.request_id === targetReqId
+          ? {
+              ...r,
+              status: statusRes.rawStatus || r.status,
+              ...(statusRes.signedPdfUrl ? { signed_document_url: statusRes.signedPdfUrl } : {})
+            }
+          : r
+      );
+
+      updatedOrder = {
+        ...order,
+        status: isCompleted ? 'completed' : order.status,
+        esignStatus: {
+          ...(order.esignStatus || {
+            provider: 'API Sathi Aadhaar e-Sign',
+            party1Signed: false,
+            party2Signed: false
+          }),
+          requestId: targetReqId,
+          status: nextStatus,
+          rawStatus: statusRes.rawStatus,
+          ...(isValidHttpUrl(statusRes.signedPdfUrl) ? { signedPdfUrl: statusRes.signedPdfUrl } : {}),
+          ...(isValidHttpUrl(statusRes.signingUrl) && !order.esignStatus?.signingUrl
+            ? { signingUrl: statusRes.signingUrl }
+            : {}),
+          ...(updatedRequests.length > 0 ? { requests: updatedRequests } : {}),
+          ...(isCompleted ? { completedAt: order.esignStatus?.completedAt || nowIso, party1Signed: true } : {}),
+          ...(isFailed ? { failedAt: order.esignStatus?.failedAt || nowIso } : {}),
+          lastCheckedAt: nowIso
+        },
+        updatedAt: nowIso
+      };
+
+      upsertOrderInMemoryStore(updatedOrder);
+      await saveOrderToSupabase(updatedOrder).catch(() => {});
+      broadcastOrderUpdatedSSE(updatedOrder);
+    }
+
+    return res.json({
+      success: true,
+      request_id: statusRes.request_id,
+      status: statusRes.normalizedStatus,
+      rawStatus: statusRes.rawStatus,
+      signedPdfUrl: statusRes.signedPdfUrl,
+      signingUrl: statusRes.signingUrl,
+      order: updatedOrder || undefined
+    });
+  } catch (err: any) {
+    console.error('[POST /api/esign-status] Unexpected error:', err?.message || 'Error');
+    return res.status(500).json({
+      success: false,
+      error: 'Unable to check e-Sign status right now.'
+    });
+  }
+});
+
+// Aadhaar e-Sign API trigger endpoint (legacy alias preserved cleanly)
 app.post('/api/esign/trigger', (req: Request, res: Response) => {
-  const { orderId, signerName, signerAadhaarLast4, phone } = req.body;
+  const { orderId, signerName, signerAadhaarLast4 } = req.body;
 
   const txnId = `ESIGN-DL-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
   const certHash = `SHA256:${crypto.createHash('sha256').update(txnId + orderId).digest('hex')}`;

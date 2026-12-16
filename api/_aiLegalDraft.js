@@ -11,7 +11,7 @@
 import { GoogleGenAI, Type } from '@google/genai';
 
 const DEFAULT_GEMINI_TIMEOUT_MS = 30000;
-const CURRENT_AI_DRAFT_VERSION = 5;
+const CURRENT_AI_DRAFT_VERSION = 6;
 
 let cachedAiClient = null;
 let cachedKey = '';
@@ -185,6 +185,68 @@ function stripInlineMissingFragments(text) {
   return s;
 }
 
+const MONTHS_IST_FORMATTER =
+  typeof Intl !== 'undefined'
+    ? new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Kolkata',
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric'
+      })
+    : null;
+
+function getTodayDDMMYYYY() {
+  try {
+    if (MONTHS_IST_FORMATTER) {
+      const formatted = MONTHS_IST_FORMATTER.format(new Date());
+      if (/^\d{2}\/\d{2}\/\d{4}$/.test(formatted)) return formatted;
+    }
+  } catch {}
+  const now = new Date();
+  const istMs = now.getTime() + 330 * 60 * 1000;
+  const d = new Date(istMs);
+  return `${String(d.getUTCDate()).padStart(2, '0')}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${String(d.getUTCFullYear())}`;
+}
+
+function toValidDateParts(yearNum, monthNum, dayNum) {
+  if (yearNum < 1900 || yearNum > 2100 || monthNum < 1 || monthNum > 12 || dayNum < 1 || dayNum > 31) return '';
+  return `${String(dayNum).padStart(2, '0')}/${String(monthNum).padStart(2, '0')}/${String(yearNum)}`;
+}
+
+function formatDateDDMMYYYY(val) {
+  if (val instanceof Date) {
+    if (isNaN(val.getTime())) return '';
+    try {
+      if (MONTHS_IST_FORMATTER) {
+        const formatted = MONTHS_IST_FORMATTER.format(val);
+        if (/^\d{2}\/\d{2}\/\d{4}$/.test(formatted)) return formatted;
+      }
+    } catch {}
+    return toValidDateParts(val.getFullYear(), val.getMonth() + 1, val.getDate());
+  }
+  const s = String(val ?? '').trim();
+  if (!s) return '';
+  const isoMatch = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i);
+  if (isoMatch) return toValidDateParts(Number(isoMatch[1]), Number(isoMatch[2]), Number(isoMatch[3]));
+  const dmyMatch = s.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/);
+  if (dmyMatch) return toValidDateParts(Number(dmyMatch[3]), Number(dmyMatch[2]), Number(dmyMatch[1]));
+  return '';
+}
+
+function normalizeDatesInProse(text) {
+  let s = String(text || '');
+  if (!s) return '';
+  s = s.replace(
+    /(?<![A-Za-z0-9-])(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?(?![A-Za-z0-9-])/g,
+    (full, y, m, d) => toValidDateParts(Number(y), Number(m), Number(d)) || full
+  );
+  s = s.replace(
+    /(?<![A-Za-z0-9-])(\d{1,2})-(\d{1,2})-(\d{4})(?![A-Za-z0-9-])/g,
+    (full, d, m, y) => toValidDateParts(Number(y), Number(m), Number(d)) || full
+  );
+  return s;
+}
+
 function cleanLegalProseText(rawText) {
   let s = String(rawText || '').trim();
   if (!s) return '';
@@ -206,6 +268,7 @@ function cleanLegalProseText(rawText) {
       return `${t}: ${a}`;
     });
   s = stripInlineMissingFragments(s);
+  s = normalizeDatesInProse(s);
   s = s
     .replace(/\s{2,}/g, ' ')
     .replace(/\s+([.,;:])/g, '$1')
@@ -224,6 +287,9 @@ const COMMON_TYPO_REPLACEMENTS = [
   [/\bpocket\s+cut\b/gi, 'pocket was picked'],
   [/\bcut\s+my\s+pocket\b/gi, 'picked my pocket'],
   [/\bmy\s+pocket\s+was\s+cut\b/gi, 'my pocket was picked'],
+  [/(?<!\ba\s)\bthief\s+picked\s+my\s+pocket\b/gi, 'a thief picked my pocket'],
+  [/\b(\d[\d,]*)\s+cash\b/gi, '₹$1 in cash'],
+  [/\band\s+pan\s+lost\b/gi, 'along with my PAN Card were lost'],
   [/\bpancard\b/gi, 'PAN Card'],
   [/\bpan\s+card\b/gi, 'PAN Card'],
   [/\badhar\b/gi, 'Aadhaar'],
@@ -260,18 +326,20 @@ const COMMON_TYPO_REPLACEMENTS = [
   [/\bbcoz\b/gi, 'because'],
   [/\bdept\b/gi, 'Department'],
   [/\bschool\s+use\s+for\s+pan\s+card\s+for\s+scholarship\b/gi, 'school scholarship documentation and PAN Card verification'],
-  [/\byes,\s*searched\s*thoroughly\s*but\s*no\s*police\s*complaint\s*yet\b/gi, 'searched thoroughly, though no formal police complaint has been lodged thus far'],
+  [/\byes,\s*searched\s*thoroughly\s*but\s*no\s*police\s*complaint\s*yet\b/gi, 'conducted a thorough search, though no formal police complaint has been lodged thus far'],
   [/\bno\s*police\s*complaint\s*yet\b/gi, 'no formal police complaint has been lodged thus far'],
 ];
 
 function polishUserSubmittedProse(rawText) {
   let s = cleanLegalProseText(rawText);
   if (!s) return '';
+  const formattedDate = formatDateDDMMYYYY(s);
+  if (formattedDate) return formattedDate;
   if (/^[A-Z0-9\-\/]+$/.test(s) || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)) return s;
   for (const [pattern, replacement] of COMMON_TYPO_REPLACEMENTS) {
     s = s.replace(pattern, replacement);
   }
-  s = s.replace(/\bi\b/g, 'I').replace(/\s{2,}/g, ' ').replace(/\s+([.,;:])/g, '$1').trim();
+  s = normalizeDatesInProse(s).replace(/\bi\b/g, 'I').replace(/\s{2,}/g, ' ').replace(/\s+([.,;:])/g, '$1').trim();
   if (s && /^[a-z]/.test(s)) s = s.charAt(0).toUpperCase() + s.slice(1);
   return s;
 }
@@ -315,17 +383,19 @@ function isGenericBoilerplateClauses(clauses) {
   return (
     /\ba\s+certain\s+original\s+document\b/i.test(joined) ||
     /\ba\s+certain\s+(?:document|instrument|property)\b/i.test(joined) ||
+    /\boriginal\s+official\s+document\b/i.test(joined) ||
     /\[(?:insert|specify|enter|your)[^\]]*\]/i.test(joined)
   );
 }
 
 function shouldDiscardPrebuiltPreamble(preambleText, authoritativeDob, boilerplateClausesDetected) {
-  const text = String(preambleText || '').trim();
+  const text = normalizeDatesInProse(String(preambleText || '').trim());
   if (!text) return false;
   if (/\ba\s+certain\s+original\s+document\b/i.test(text)) return true;
   if (boilerplateClausesDetected) return true;
   if (/\baged\s+\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}/i.test(text)) return true;
-  const expectedDob = String(authoritativeDob || '').trim();
+  const rawDob = String(authoritativeDob || '').trim();
+  const expectedDob = formatDateDDMMYYYY(rawDob) || rawDob;
   if (expectedDob) {
     const dobYearMatch = expectedDob.match(/\b(19\d{2}|20\d{2})\b/);
     if (dobYearMatch) {
@@ -558,15 +628,16 @@ function syncVerificationClauseCount(verificationClause, totalClauses, category,
   if (category !== 'affidavit' && category !== 'declaration') return '';
   const n = Math.max(1, Math.floor(totalClauses || 1));
   const raw = cleanLegalProseText(verificationClause);
+  const formattedVerDate = formatDateDDMMYYYY(verificationDate) || normalizeDatesInProse(verificationDate) || getTodayDDMMYYYY();
   if (!raw) {
     if (category === 'affidavit') {
       const placePart = [verificationPlace, stateName].filter(Boolean).join(', ');
       const paraRef = n === 1 ? 'paragraph 1' : `paragraphs 1 to ${n}`;
-      return `VERIFICATION: Verified at ${placePart || 'the place of execution'} on this ${verificationDate || 'date'} that the contents of ${paraRef} of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom.`;
+      return `VERIFICATION: Verified at ${placePart || 'the place of execution'} on this ${formattedVerDate} that the contents of ${paraRef} of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom.`;
     }
     return '';
   }
-  let synced = raw.replace(
+  let synced = normalizeDatesInProse(raw).replace(
     /\b(paragraphs?|paras?|clauses?)\s*(\d+)\s*(?:to|[-–—])\s*\d+\b/gi,
     (_m, word, startNum) => (n === 1 ? `${word.replace(/s$/i, '')} 1` : `${word} ${startNum} to ${n}`)
   );
@@ -593,10 +664,10 @@ function classifyDocumentCategory(orderData, hasSecondParty) {
     .join(' ')
     .toLowerCase();
 
-  if (/\b(noc|no\s*objection|no-objection)\b/i.test(titleParts)) return 'noc';
+  if (/\b(noc|no\s*objection|no-objection|consent\s*letter)\b/i.test(titleParts)) return 'noc';
   if (/\b(affidavit|sworn\s*statement|deponent|on\s*oath)\b/i.test(titleParts)) return 'affidavit';
   if (
-    /\b(declaration|consent\s*form|consent\s*agreement|video\s*release|audio\s*release|release\s*form|self[\s-]declaration|proprietorship\s*declaration)\b/i.test(
+    /\b(declaration|consent\s*form|consent\s*agreement|video\s*release|audio\s*release|release\s*form|self[\s-]declaration|proprietorship\s*declaration|undertaking|indemnity\s*bond|authority\s*letter)\b/i.test(
       titleParts
     ) &&
     !/\b(rent\s*agreement|lease\s*agreement|service\s*agreement|vendor\s*agreement|nda|non-disclosure)\b/i.test(titleParts)
@@ -607,7 +678,7 @@ function classifyDocumentCategory(orderData, hasSecondParty) {
   if (style === 'noc' || style === 'affidavit' || style === 'declaration') return style;
   if (style === 'agreement' || style === 'bilateral_agreement' || style === 'deed') return 'agreement';
   if (
-    /\b(agreement|contract|lease|rent|leave\s*and\s*license|nda|non-disclosure|freelancer|vendor|sponsorship|co-founder|cofounder|sale|purchase|mou|memorandum|partnership\s*deed)\b/i.test(
+    /\b(agreement|contract|lease|rent|leave\s*and\s*license|nda|non-disclosure|freelancer|vendor|sponsorship|co-founder|cofounder|sale|purchase|mou|memorandum|partnership\s*deed|power\s*of\s*attorney)\b/i.test(
       titleParts
     )
   ) {
@@ -617,6 +688,123 @@ function classifyDocumentCategory(orderData, hasSecondParty) {
     return 'affidavit';
   }
   return hasSecondParty ? 'agreement' : 'declaration';
+}
+
+const GENERIC_DOC_TYPE_VALUES = /^(?:affidavit|noc|agreement|declaration|deed|legal|custom_document|residential|commercial)$/i;
+const VAGUE_ORIGINAL_DOC_RE = /\b(?:my|the\s+(?:said|aforesaid|above\s*mentioned)|a\s+certain|the|said)\s+(?:original|lost|misplaced|missing)\s+(?:official\s+)?document(?!\s+(?:affidavit|form|application|complaint|report|number|details|notice|declaration))\b|\bthe\s+(?:said|aforesaid)\s+document(?!\s+(?:affidavit|form|application|complaint|report|number|details|notice|declaration))\b|\boriginal\s+official\s+document\b/gi;
+
+function extractSubmittedDocumentSubject(entries, hints) {
+  const safeEntries = Array.isArray(entries) ? entries : [];
+  const findDocNameVal = (patterns) => {
+    for (const pat of patterns) {
+      const found = safeEntries.find(
+        (e) =>
+          e.kind === 'field' &&
+          (pat.test(e.key || '') || pat.test(e.question || '')) &&
+          !isMissingPlaceholderValue(e.answer) &&
+          !GENERIC_DOC_TYPE_VALUES.test(String(e.answer).trim())
+      );
+      if (found) return String(found.answer).trim();
+    }
+    return '';
+  };
+
+  let rawDocName = findDocNameVal([
+    /lostdocumentname/i, /lost\s*document\s*name/i, /name\s*of\s*(?:the\s*)?lost\s*document/i,
+    /which\s*document/i, /document\s*(?:lost|misplaced|missing)/i, /^lost\s*document$/i,
+    /^missing\s*document$/i, /original\s*document\s*(?:name|type)?/i,
+    /lost\s*(?:item|certificate|card|record)(?:\s*name|\s*type)?/i,
+    /^(?:document|certificate|id|card)\s*(?:name|type)$/i,
+    /lostdocname|missingdocument|documentname|docname|certificatename/i
+  ]);
+
+  let rawDocNumber = findAuthoritativeViewField(safeEntries, [
+    /lostdocumentnumber/i, /lost\s*document\s*(?:number|no\.?|id|ref)/i,
+    /lost.*document.*(?:no|num|number)/i, /lostdoc(?:num|no)/i,
+    /^(?:document|certificate|roll|registration|policy|folio|serial|reference|passport|licence|license|rc|dl|card)\s*(?:number|no\.?|id)$/i,
+    /\b(?:document|certificate|roll|registration)\s*(?:number|no\.?)\b/i,
+    /documentnumber|docnumber|docno|certificatenumber|rollnumber|registrationnumber|cardnumber/i
+  ]);
+
+  const rawDocDetails = polishUserSubmittedProse(
+    findAuthoritativeViewField(safeEntries, [
+      /lostdocumentdetails/i, /lost\s*document\s*details/i, /particulars\s*of\s*(?:the\s*)?(?:lost\s*)?document/i
+    ])
+  );
+
+  let docName = polishUserSubmittedProse(rawDocName);
+  let docNumber = String(rawDocNumber || '').trim();
+  const combinedHintText = `${docName} ${rawDocDetails} ${hints?.docTitle || ''}`;
+  if (!docName && rawDocDetails) {
+    const knownDocMatch = rawDocDetails.match(/\b(PAN\s*Card|Aadhaar\s*Card|Voter\s*ID|Driving\s*Licen[cs]e|Passport|Mark\s*sheet|Degree\s*Certificate|Share\s*Certificate|Sale\s*Deed|Registration\s*Certificate|RC\s*Book)\b/i);
+    if (knownDocMatch) docName = polishUserSubmittedProse(knownDocMatch[1]);
+  }
+  if (!docNumber && /\bpan\b/i.test(combinedHintText)) {
+    docNumber = findAuthoritativeViewField(safeEntries, [/\bpan\s*(?:card\s*)?(?:number|no\.?)\b/i, /^pan$/i, /^pannumber$/i]) || String(hints?.pan || '').trim();
+  }
+  if (!docNumber && /\b(?:aadhaar|aadhar)\b/i.test(combinedHintText)) {
+    docNumber = findAuthoritativeViewField(safeEntries, [/\b(?:aadhaar|aadhar)\s*(?:card\s*)?(?:number|no\.?)\b/i, /^aadhaar$/i, /^aadhaarnumber$/i]) || String(hints?.aadhaar || '').trim();
+  }
+  if (!docNumber && rawDocDetails) {
+    const codeMatch = rawDocDetails.match(/\b([A-Z]{5}\d{4}[A-Z]|[A-Z]{2,5}[0-9A-Z/-]{4,})\b/);
+    if (codeMatch) docNumber = codeMatch[1];
+  }
+  docName = docName.replace(/^(?:my|the|said)\s+/i, '').replace(/^original\s+/i, '').trim();
+  return { docName, docNumber, docDetails: rawDocDetails };
+}
+
+function refineClausesWithDocumentSpecifics(clauses, entries, hints) {
+  if (!Array.isArray(clauses) || clauses.length === 0) return [];
+  const { docName, docNumber } = extractSubmittedDocumentSubject(entries, hints);
+  if (!docName && !docNumber) return clauses;
+
+  const docNameNorm = normKey(docName);
+  const docNumNorm = normKey(docNumber);
+  let introducedFirst = clauses.some((c) => {
+    const n = normKey(`${c.title || ''} ${c.body || ''}`);
+    return (!docNameNorm || n.includes(docNameNorm)) && (!docNumNorm || n.includes(docNumNorm));
+  });
+
+  const buildReplacement = (matchedPhrase, clauseAlreadyHasNum) => {
+    const lower = String(matchedPhrase || '').toLowerCase();
+    const prefix = lower.startsWith('my ') ? 'my original ' : 'the said original ';
+    const labelPart = docName || 'document';
+    const includeNumber = Boolean(docNumber && !clauseAlreadyHasNum);
+    const numSuffix = includeNumber
+      ? introducedFirst
+        ? ` (No. ${docNumber})`
+        : ` (bearing Document No. ${docNumber})`
+      : '';
+    introducedFirst = true;
+    return `${prefix}${labelPart}${numSuffix}`;
+  };
+
+  return clauses.map((c) => {
+    const body = String(c.body || '');
+    const clauseNorm = normKey(body);
+    const hasName = Boolean(docNameNorm && clauseNorm.includes(docNameNorm));
+    const hasNum = Boolean(docNumNorm && clauseNorm.includes(docNumNorm));
+
+    if ((hasName && (hasNum || !docNumber)) || !VAGUE_ORIGINAL_DOC_RE.test(body)) {
+      VAGUE_ORIGINAL_DOC_RE.lastIndex = 0;
+      return c;
+    }
+    VAGUE_ORIGINAL_DOC_RE.lastIndex = 0;
+
+    let updatedBody = body.replace(VAGUE_ORIGINAL_DOC_RE, (match) => buildReplacement(match, hasNum));
+    if (docNumber) {
+      const escapedNum = docNumber.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      updatedBody = updatedBody.replace(
+        new RegExp(`\\((?:bearing\\s+Document\\s+)?No\\.\\s+${escapedNum}\\)\\s*(?:\\(\\s*(?:bearing\\s+)?(?:Document(?:\\/Reference)?\\s*)?No\\.?\\s*${escapedNum}\\s*\\)|bearing\\s+Document(?:\\/Reference)?\\s*No\\.?\\s*${escapedNum})`, 'gi'),
+        `bearing Document/Reference No. ${docNumber}`
+      );
+    }
+
+    return {
+      ...c,
+      body: updatedBody.replace(/\s{2,}/g, ' ').trim()
+    };
+  });
 }
 
 function tokenJaccard(a, b) {
@@ -690,7 +878,7 @@ const AI_SKIP_KEYS = new Set([
   'payableamount', 'orderamount', 'platformfee', 'servicefee', 'conveniencefee', 'totalpayable',
   'amountpaid', 'paymentamount', 'paymentstatus', 'paymentid', 'submitteddate', 'submittedtime',
   'submittedtimestampiso', 'submittedtimestampist', 'isabove18', 'above18',
-  'filled', 'confirmed', 'answer', 'ticked', 'checked', 'selected', 'optionalfields',
+  'filled', 'confirmed', 'ticked', 'checked', 'selected', 'optionalfields',
   'requiredfields', 'mandatoryfields', 'fieldschema', 'fieldsmetadata', 'uischema',
   'qadocument', 'originalreceivedpayload', 'uploadedfiles', 'mediaurls'
 ].map(normKey));
@@ -705,7 +893,8 @@ function sanitizePayloadForAi(input, depth = 0, insideFormBlock = false) {
     if (isPlatformIndemnityText(input) || isBannedNoiseText(input) || isMissingPlaceholderValue(input)) return undefined;
     const cleaned = cleanLegalProseText(input);
     if (!cleaned || isMissingPlaceholderValue(cleaned)) return undefined;
-    return cleaned.length > 2500 ? `${cleaned.slice(0, 2500)}... [truncated]` : cleaned;
+    const normalized = formatDateDDMMYYYY(cleaned) || cleaned;
+    return normalized.length > 2500 ? `${normalized.slice(0, 2500)}... [truncated]` : normalized;
   }
   if (Array.isArray(input)) {
     const mapped = input.slice(0, 60).map((item) => sanitizePayloadForAi(item, depth + 1, insideFormBlock)).filter((v) => !isEmptyVal(v));
@@ -716,7 +905,7 @@ function sanitizePayloadForAi(input, depth = 0, insideFormBlock = false) {
     for (const [k, v] of Object.entries(input)) {
       if (v === undefined || v === null || v === '') continue;
       const nk = normKey(k);
-      if (AI_SKIP_KEYS.has(nk) || isBannedNoiseKey(k)) continue;
+      if (AI_SKIP_KEYS.has(nk) || (nk !== 'answer' && isBannedNoiseKey(k))) continue;
       if (nk === 'proofdocument' && v && typeof v === 'object') continue;
       if (!insideFormBlock && AI_ROOT_CONSENT_BOX_KEYS.has(nk)) continue;
 
@@ -900,7 +1089,8 @@ function buildCompleteViewPagesForAi(orderData) {
     }
 
     const normalizedBool = /^true$/i.test(rawA) ? 'Yes' : /^false$/i.test(rawA) ? 'No' : rawA;
-    const aClean = cleanLegalProseText(normalizedBool) || normalizedBool;
+    const aCleanRaw = cleanLegalProseText(normalizedBool) || normalizedBool;
+    const aClean = formatDateDDMMYYYY(aCleanRaw) || normalizeDatesInProse(aCleanRaw);
     if (!aClean || isMissingPlaceholderValue(aClean) || isBannedNoiseText(aClean)) return;
     const sig = `field::${normKey(q)}::${normKey(aClean)}`;
     if (seenSig.has(sig)) return;
@@ -951,26 +1141,42 @@ function buildCompleteViewPagesForAi(orderData) {
       const secName = String(blk.pageTitle || blk.sectionTitle || blk.title || blk.heading || blk.sectionName || blk.name || '').trim();
       if (/proof|consent|available\s*options|submission\s*overview/i.test(secName)) continue;
       const entries = [];
-      const inspectNode = (node) => {
-        if (!node || typeof node !== 'object') return;
+      const inspectNode = (node, depth = 0) => {
+        if (!node || typeof node !== 'object' || depth > 4) return;
         if (Array.isArray(node)) {
           node.forEach((f) => {
             if (!f || typeof f !== 'object') return;
             const rawKey = String(f.key || f.fieldKey || f.name || f.id || '');
             const q = String(f.question || f.label || f.fieldLabel || f.topic || f.title || f.name || f.key || '');
             const v = f.answer ?? f.value ?? f.fieldValue ?? f.selectedValue ?? f.response;
-            if (q && v !== undefined) {
-              const strVal = typeof v === 'boolean' ? (v ? 'Yes' : 'No') : String(v);
-              pushCleanEntry(secName || `Page ${pages.length + 1}`, rawKey, q, strVal, entries);
+            if (q && v !== undefined && v !== null) {
+              if (typeof v === 'object') {
+                inspectNode(v, depth + 1);
+              } else {
+                const strVal = typeof v === 'boolean' ? (v ? 'Yes' : 'No') : String(v);
+                pushCleanEntry(secName || `Page ${pages.length + 1}`, rawKey, q, strVal, entries);
+              }
+            } else {
+              inspectNode(f, depth + 1);
             }
           });
         } else {
+          if (node.question || node.label || node.fieldLabel || node.topic) {
+            const rawKey = String(node.key || node.fieldKey || node.name || node.id || '');
+            const q = String(node.question || node.label || node.fieldLabel || node.topic || node.title || '');
+            const v = node.answer ?? node.value ?? node.fieldValue ?? node.selectedValue ?? node.response;
+            if (q && v !== undefined && v !== null && typeof v !== 'object') {
+              const strVal = typeof v === 'boolean' ? (v ? 'Yes' : 'No') : String(v);
+              pushCleanEntry(secName || `Page ${pages.length + 1}`, rawKey, q, strVal, entries);
+              return;
+            }
+          }
           for (const [k, v] of Object.entries(node)) {
             const nk = normKey(k);
-            if (AI_SKIP_KEYS.has(nk) || isBannedNoiseKey(k) || ['title', 'heading', 'sectionname', 'pagetitle', 'sectiontitle'].includes(nk)) continue;
-            if (['fields', 'items', 'rows', 'questions', 'qa', 'entries', 'inputs'].includes(nk)) {
-              inspectNode(v);
-            } else if (v !== null && v !== undefined && typeof v !== 'object') {
+            if (AI_SKIP_KEYS.has(nk) || (nk !== 'answer' && isBannedNoiseKey(k)) || ['title', 'heading', 'sectionname', 'pagetitle', 'sectiontitle', 'proofdocument', 'stampdata', 'esignstatus'].includes(nk)) continue;
+            if (v && typeof v === 'object') {
+              inspectNode(v, depth + 1);
+            } else if (v !== null && v !== undefined) {
               const q = k.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ');
               const strVal = typeof v === 'boolean' ? (v ? 'Yes' : 'No') : String(v);
               pushCleanEntry(secName || `Page ${pages.length + 1}`, k, q, strVal, entries);
@@ -1233,32 +1439,35 @@ export async function structureLegalDraftWithGemini(orderData, options = {}) {
     findAuthoritativeViewField(allViewEntries, [/verification\s*(?:city|place)/i]) ||
     cleanLegalProseText(String(orderData.legalData?.executionPlace || stateName)) ||
     'New Delhi';
-  const verificationDate =
+  const rawVerDate =
     findAuthoritativeViewField(allViewEntries, [/verification\s*date/i]) ||
-    cleanLegalProseText(String(orderData.legalData?.executionDate || new Date().toISOString().split('T')[0]));
+    cleanLegalProseText(String(orderData.legalData?.executionDate || ''));
+  const verificationDate = formatDateDDMMYYYY(rawVerDate) || normalizeDatesInProse(rawVerDate) || getTodayDDMMYYYY();
 
   const systemInstruction = `You are a Senior Advocate & Conveyancing Counsel in India preparing an authentic, spotless, court/notary-ready Indian legal instrument dynamically for ANY submitted legal form type.
 
 ${categoryBlueprint}
 
-MANDATORY DATA COMPLETENESS, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
+MANDATORY DATA COMPLETENESS, DATE FORMAT, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
 1. DYNAMIC COVERAGE ACROSS ALL ~28-30 FORMS (ZERO HARDCODED ASSUMPTIONS):
    - Inspect EVERY non-empty field, date, party detail, asset/property detail, checkbox, and narrative inside \`completeViewFormPages\` and \`submittedOrderPayload\`.
    - Weave EVERY meaningful user-submitted detail naturally into the instrument (omitting ONLY proof logs, billing total price, internal IDs, and unsubmitted/empty fields). NEVER invent facts not present in the input.
-2. NATURAL FORMAL INDIAN LEGAL PROSE (ZERO TYPOS, ZERO ROBOTIC LINES):
-   - Rewrite rough English, typos, broken grammar, or Hinglish fragments into grammatically spotless, authoritative Indian legal English with clean sentence case and punctuation.
+2. EXPLICIT SPECIFICS IN CLAUSES (NEVER VAGUE GENERIC BOILERPLATE):
+   - ALWAYS name the exact submitted document, certificate, property, vehicle, gadget, business, bank account, or reference number directly inside numbered clauses (e.g., write "my original PAN Card (bearing Document No. BIFY8AFJN8)" — NEVER write vague phrases like "my original document", "the original document", or "a certain original document").
+   - Rewrite rough English, typos, broken grammar, or Hinglish fragments into grammatically spotless, authoritative Indian legal prose with proper sentence case and punctuation.
    - STRICTLY BANNED: NEVER write robotic filler like "That regarding [Field], it is affirmed/confirmed that..." or raw "Field: Value." key-value dumps inside numbered clauses!
-   - FORBIDDEN: NEVER write vague boilerplate like "a certain original document" when real document particulars exist.
-3. SPLIT-ADDRESS ASSEMBLY (CRITICAL):
+3. INDIAN DATE FORMAT DD/MM/YYYY EVERYWHERE (CRITICAL):
+   - Format EVERY calendar date strictly as DD/MM/YYYY (day first, then month, then 4-digit year, e.g., 14/12/2026 or 14/10/2009) across preambleText, verificationClause, closingStatement, clauses, and particularsTable. NEVER output YYYY-MM-DD dates anywhere.
+4. SPLIT-ADDRESS ASSEMBLY (CRITICAL):
    - Use the consolidated full address(es) from \`assembledAddresses\` cleanly in Preamble / Party Introductions / Scheduled Premises / Witness blocks.
    - NEVER dump separate address parts ("House No", "Street", "Locality", "PIN Code") as leftover rows in \`particularsTable\` or extra clauses!
-4. EXACT FACTUAL CONSISTENCY & VERIFICATION SYNC:
-   - \`completeViewFormPages\` is the authoritative source of truth. Copy EVERY Date of Birth, date, year, document number, PAN, Aadhaar, phone, ₹ amount, and location CHARACTER-FOR-CHARACTER identically everywhere.
+5. EXACT FACTUAL CONSISTENCY & VERIFICATION SYNC:
+   - \`completeViewFormPages\` is the authoritative source of truth. Copy EVERY Date of Birth (in DD/MM/YYYY), date, year, document number, PAN, Aadhaar, phone, ₹ amount, and location CHARACTER-FOR-CHARACTER identically everywhere.
    - In \`verificationClause\` (for Affidavits/Verified Declarations), ensure "paragraphs 1 to [N]" matches the EXACT final count of items in your \`clauses\` array.
-5. CONCISE SCHEDULE & CLEAN OUTPUT:
+6. CONCISE SCHEDULE & CLEAN OUTPUT:
    - Keep \`particularsTable\` concise (4 to 8 short key-value factual rows max so it fits cleanly without spilling). Put narrative facts inside numbered \`clauses\`.
    - NEVER output "Not Provided", "Not Applicable", "N/A", "TBD", "Unknown", "None", "Nil", "____", "[Insert ...]", raw metadata flags ("(Mandatory)", "Ticked (Checked)", "Terms Responses", "Is Above18", "Page Number", "Section Title", "Total Price", "cot_har_..."), or platform indemnity text.
-6. STRUCTURAL FLAGS:
+7. STRUCTURAL FLAGS:
    - WITNESSES: \`hasSubmittedWitnesses\` is ${presence.hasSubmittedWitnesses ? 'TRUE' : 'FALSE (set includeWitnesses = false and omit witnesses completely)'}.
    - SECOND PARTY: \`hasSubmittedSecondParty\` is ${presence.hasSubmittedSecondParty ? 'TRUE' : 'FALSE (set includeSecondParty = false and never write Second Party)'}.
    - PROPERTY TERMS: \`hasSubmittedPropertyTerms\` is ${presence.hasSubmittedPropertyTerms ? 'TRUE' : 'FALSE (set includePropertySchedule = false)'}.`;
@@ -1266,6 +1475,7 @@ MANDATORY DATA COMPLETENESS, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
   const promptPayload = {
     detectedDocumentCategory: presence.docCategory,
     formTitleHint: cleanLegalProseText(String(orderData.legalData?.documentTitle || orderData.formName || orderData.documentTitle || '')),
+    defaultExecutionDateDDMMYYYY: verificationDate,
     submittedFlags: {
       hasSubmittedSecondParty: presence.hasSubmittedSecondParty,
       hasSubmittedPropertyTerms: presence.hasSubmittedPropertyTerms,
@@ -1278,7 +1488,7 @@ MANDATORY DATA COMPLETENESS, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
     submittedOrderPayload: sanitizedInput,
   };
 
-  const prompt = `Draft the complete, contradiction-free, court-ready Indian ${presence.docCategory.toUpperCase()} document in structured JSON. Rewrite any rough user inputs into spotless legal English, use \`assembledAddresses\` intact (never fragment House/City/PIN rows), keep dates/DOBs/IDs 100% consistent, match Verification paragraph count to final clauses count, and weave 100% of \`completeViewFormPages\` cleanly:\n\n${JSON.stringify(promptPayload, null, 2)}`;
+  const prompt = `Draft the complete, contradiction-free, court-ready Indian ${presence.docCategory.toUpperCase()} document in structured JSON. Format ALL dates strictly as DD/MM/YYYY, explicitly name exact submitted documents/assets and their ID numbers inside clauses (never vague "my original document"), rewrite rough user inputs into spotless legal English, use \`assembledAddresses\` intact (never fragment House/City/PIN rows), keep dates/DOBs/IDs 100% consistent, match Verification paragraph count to final clauses count, and weave 100% of \`completeViewFormPages\` cleanly:\n\n${JSON.stringify(promptPayload, null, 2)}`;
 
   const timeoutMs = Math.max(3000, Number(options.timeoutMs) || DEFAULT_GEMINI_TIMEOUT_MS);
   const modelsToTry = options.singleAttempt ? ['gemini-4-hydrogen'] : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
@@ -1476,7 +1686,11 @@ MANDATORY DATA COMPLETENESS, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
     );
     if (mergedParty1Addr) baseParty1.address = mergedParty1Addr;
     if (assembledAddrs.party1Pincode && !baseParty1.pincode) baseParty1.pincode = assembledAddrs.party1Pincode;
-    if (viewDobOrAge) baseParty1.age = viewDobOrAge;
+    if (viewDobOrAge) {
+      baseParty1.age = formatDateDDMMYYYY(viewDobOrAge) || normalizeDatesInProse(viewDobOrAge);
+    } else if (baseParty1.age) {
+      baseParty1.age = formatDateDDMMYYYY(baseParty1.age) || normalizeDatesInProse(String(baseParty1.age));
+    }
 
     const baseParty2 =
       finalIncludeSecondParty && ((existingLegal.party2 && typeof existingLegal.party2 === 'object') || orderData.party2 || assembledAddrs.party2FullAddress)
@@ -1489,6 +1703,9 @@ MANDATORY DATA COMPLETENESS, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
       );
       if (mergedParty2Addr) baseParty2.address = mergedParty2Addr;
       if (assembledAddrs.party2Pincode && !baseParty2.pincode) baseParty2.pincode = assembledAddrs.party2Pincode;
+      if (baseParty2.age) {
+        baseParty2.age = formatDateDDMMYYYY(baseParty2.age) || normalizeDatesInProse(String(baseParty2.age));
+      }
     }
 
     const baseProperty =
@@ -1498,6 +1715,12 @@ MANDATORY DATA COMPLETENESS, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
     if (baseProperty) {
       const mergedPropAddr = mergeAddressSegments([baseProperty.fullAddress || baseProperty.propertyAddress, assembledAddrs.premisesFullAddress]);
       if (mergedPropAddr) baseProperty.fullAddress = mergedPropAddr;
+      if (baseProperty.leaseCommencementDate) {
+        baseProperty.leaseCommencementDate = formatDateDDMMYYYY(baseProperty.leaseCommencementDate) || normalizeDatesInProse(String(baseProperty.leaseCommencementDate));
+      }
+      if (baseProperty.leaseEndDate) {
+        baseProperty.leaseEndDate = formatDateDDMMYYYY(baseProperty.leaseEndDate) || normalizeDatesInProse(String(baseProperty.leaseEndDate));
+      }
     }
 
     const searchableParts = [
@@ -1563,8 +1786,22 @@ MANDATORY DATA COMPLETENESS, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
       }
     }
 
-    const mergedAiClauses = deduplicateAndCleanClauses([...aiClauses, ...extraDeclClauses]);
-    const finalClauses = mergedAiClauses.length > 0 ? mergedAiClauses : deduplicateAndCleanClauses(existingLegal.clauses || []);
+    const nextDocTitle = cleanLegalProseText(String(parsed.documentTitle || existingLegal.documentTitle || orderData.formName || 'Legal Document'));
+    const rawMergedClauses = deduplicateAndCleanClauses([...aiClauses, ...extraDeclClauses]);
+    const baseClauses = rawMergedClauses.length > 0 ? rawMergedClauses : deduplicateAndCleanClauses(existingLegal.clauses || []);
+    const finalClauses = refineClausesWithDocumentSpecifics(
+      baseClauses.map((c) => ({
+        ...c,
+        title: normalizeDatesInProse(c.title),
+        body: normalizeDatesInProse(c.body),
+      })),
+      allViewEntries,
+      {
+        docTitle: nextDocTitle,
+        pan: baseParty1.pan || baseParty1.panNumber,
+        aadhaar: baseParty1.aadhaar || baseParty1.aadhaarNumber || baseParty1.aadhaarLast4,
+      }
+    );
     const finalVerificationClause = syncVerificationClauseCount(
       rawVerification,
       finalClauses.length,
@@ -1573,18 +1810,20 @@ MANDATORY DATA COMPLETENESS, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
       stateName,
       verificationDate
     );
+    const normalizedExecDate = formatDateDDMMYYYY(existingLegal.executionDate) || normalizeDatesInProse(String(existingLegal.executionDate || '')) || verificationDate;
 
     const nextLegalData = {
       ...existingLegal,
-      documentTitle: cleanLegalProseText(String(parsed.documentTitle || existingLegal.documentTitle || orderData.formName || 'Legal Document')),
+      documentTitle: nextDocTitle,
       statutoryArticle: cleanLegalProseText(String(parsed.statutoryArticle || existingLegal.statutoryArticle || '')),
       documentCategory: presence.docCategory,
       instrumentStyle: presence.docCategory,
-      preambleText: cleanPreamble,
-      recital: cleanRecital,
+      executionDate: normalizedExecDate,
+      preambleText: normalizeDatesInProse(cleanPreamble),
+      recital: normalizeDatesInProse(cleanRecital),
       operativeHeading: cleanOpHeading || cleanLegalProseText(String(existingLegal.operativeHeading || '')),
       verificationClause: finalVerificationClause,
-      closingStatement: closingText || cleanLegalProseText(String(existingLegal.closingStatement || '')),
+      closingStatement: normalizeDatesInProse(closingText || cleanLegalProseText(String(existingLegal.closingStatement || ''))),
       particularsTable: cleanedParticulars,
       keyParticulars: [],
       party1: baseParty1,

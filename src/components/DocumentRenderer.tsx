@@ -27,7 +27,9 @@ import {
   extractCleanParticularsRows,
   findAuthoritativeViewField,
   formatAgeOrDobSegment,
+  formatDateDDMMYYYY,
   getPartyRoleLabels,
+  getTodayDDMMYYYY,
   isBannedNoiseKey,
   isBannedNoiseText,
   isGenericBoilerplateClauses,
@@ -36,8 +38,10 @@ import {
   isViewEntryCoveredInText,
   LegalDocumentCategory,
   mergeAddressSegments,
+  normalizeDatesInProse,
   ParticularsRow,
   polishUserSubmittedProse,
+  refineClausesWithDocumentSpecifics,
   shouldDiscardPrebuiltPreamble,
   syncVerificationClauseCount,
   synthesizeNaturalClauseFromEntry
@@ -236,7 +240,10 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       documentTitle: safeStr(existingLegal.documentTitle || order?.formName, 'Legal Document'),
       stampDutyAmount: Number(existingLegal.stampDutyAmount ?? nestedCtx.stampDutyValue ?? order?.stampDutyValue ?? 0) || 0,
       state: safeStr(existingLegal.state || nestedCtx.state || order?.state || raw.state, 'Delhi'),
-      executionDate: safeStr(existingLegal.executionDate || nestedCtx.executionDate || raw.executionDate, new Date().toISOString().split('T')[0]),
+      executionDate: (() => {
+        const rawDate = safeStr(existingLegal.executionDate || nestedCtx.executionDate || raw.executionDate, '');
+        return formatDateDDMMYYYY(rawDate) || normalizeDatesInProse(rawDate) || getTodayDDMMYYYY();
+      })(),
       executionPlace: safeStr(existingLegal.executionPlace || nestedCtx.executionPlace || raw.executionPlace || existingLegal.state || order?.state, 'New Delhi'),
       party1: safeObj(existingLegal.party1 || raw.party1),
       party2: existingLegal.party2 || raw.party2 ? safeObj(existingLegal.party2 || raw.party2) : undefined,
@@ -473,8 +480,10 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     return safeStr(rawOccupants);
   }, [rawOccupants]);
 
-  const leaseCommencementDate = pickVal(rawProp.leaseCommencementDate, raw.leaseCommencementDate, raw.commencementDate, raw.startDate, rawFormData.leaseCommencementDate);
-  const leaseEndDate = pickVal(rawProp.leaseEndDate, raw.leaseEndDate, raw.expiryDate, raw.endDate, rawFormData.leaseEndDate);
+  const rawCommenceDate = pickVal(rawProp.leaseCommencementDate, raw.leaseCommencementDate, raw.commencementDate, raw.startDate, rawFormData.leaseCommencementDate);
+  const leaseCommencementDate = formatDateDDMMYYYY(rawCommenceDate) || normalizeDatesInProse(rawCommenceDate);
+  const rawEndDate = pickVal(rawProp.leaseEndDate, raw.leaseEndDate, raw.expiryDate, raw.endDate, rawFormData.leaseEndDate);
+  const leaseEndDate = formatDateDDMMYYYY(rawEndDate) || normalizeDatesInProse(rawEndDate);
   const leaseTenure = pickVal(rawProp.leaseTenure, prop?.agreementDurationMonths ? `${prop.agreementDurationMonths} Months` : '', raw.leaseTenure, raw.leaseDuration);
   const maintenanceCharges = pickVal(rawProp.maintenanceCharges, raw.maintenanceCharges, raw.monthlyMaintenance, rawFormData.maintenanceCharges);
   const purposeOfTenancy = pickVal(raw.purposeOfTenancy, raw.specificPurpose, raw.tenancyPurpose, rawFormData.purposeOfTenancy);
@@ -546,8 +555,13 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     if (isGenericBoilerplateClauses(cleaned)) {
       return { prebuiltAiClauses: [] as Array<{ id: string; title: string; body: string }>, hasBoilerplateClauses: true };
     }
-    return { prebuiltAiClauses: cleaned, hasBoilerplateClauses: false };
-  }, [legalData.clauses]);
+    const refinedPrebuilt = refineClausesWithDocumentSpecifics(cleaned, viewQaEntries, {
+      docTitle: rawDisplayTitle,
+      pan: party1.pan,
+      aadhaar: party1.aadhaar
+    });
+    return { prebuiltAiClauses: refinedPrebuilt, hasBoilerplateClauses: false };
+  }, [legalData.clauses, viewQaEntries, rawDisplayTitle, party1.pan, party1.aadhaar]);
 
   const effectivePreambleText = useMemo(() => {
     const candidate = safeStr(legalData.preambleText);
@@ -555,7 +569,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     if (shouldDiscardPrebuiltPreamble(candidate, viewDobOrAge || party1.age, hasBoilerplateClauses)) {
       return '';
     }
-    return cleanLegalProseText(candidate);
+    return normalizeDatesInProse(cleanLegalProseText(candidate));
   }, [legalData.preambleText, viewDobOrAge, party1.age, hasBoilerplateClauses]);
 
   // Clean, concise Material Particulars Rows (short key-value facts only; long narratives go into formal Clauses)
@@ -576,7 +590,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
     const mergedRows: ParticularsRow[] = [];
     const seen = new Set<string>();
-    const isFreshAi = Boolean(legalData.aiFormatted && Number(legalData.aiDraftVersion || 0) >= 5 && !hasBoilerplateClauses);
+    const isFreshAi = Boolean(legalData.aiFormatted && Number(legalData.aiDraftVersion || 0) >= 6 && !hasBoilerplateClauses);
 
     if (Array.isArray(legalData.particularsTable) && legalData.particularsTable.length > 0) {
       for (const r of legalData.particularsTable) {
@@ -729,9 +743,14 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         coveredNorm = normalizeDedupKey(combinedText);
       }
 
-      return extraClauses.length > 0
+      const mergedClauses = extraClauses.length > 0
         ? deduplicateAndCleanClauses([...prebuiltAiClauses, ...extraClauses])
         : prebuiltAiClauses;
+      return refineClausesWithDocumentSpecifics(mergedClauses, viewQaEntries, {
+        docTitle: rawDisplayTitle,
+        pan: party1.pan,
+        aadhaar: party1.aadhaar
+      });
     }
 
     return buildRichCategoryFallbackClauses({
@@ -824,7 +843,8 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
   // Build pure, category-aware Indian legal document blocks
   const blocks = useMemo(() => {
     const list: Array<{ id: string; estHeight: number; node: React.ReactNode }> = [];
-    const execDate = safeStr(legalData.executionDate, new Date().toISOString().split('T')[0]);
+    const rawExec = safeStr(legalData.executionDate, '');
+    const execDate = formatDateDDMMYYYY(rawExec) || normalizeDatesInProse(rawExec) || getTodayDDMMYYYY();
     const execPlace = safeStr(legalData.executionPlace || legalData.state, 'New Delhi');
     const stateName = safeStr(legalData.state, 'Delhi');
 
@@ -1080,7 +1100,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         )
       });
     } else if (legalData.recital && safeStr(legalData.recital).trim() && !isAffidavitDoc) {
-      const cleanedRecital = cleanLegalProseText(safeStr(legalData.recital));
+      const cleanedRecital = normalizeDatesInProse(cleanLegalProseText(safeStr(legalData.recital)));
       if (cleanedRecital) {
         if (!isUnilateralDoc && !isNocDoc) {
           list.push({
@@ -1240,7 +1260,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       ? `IN WITNESS WHEREOF, the First Party (${roleLabels.party1Short}) and the Second Party (${roleLabels.party2Short}) have executed and signed this Agreement at ${execPlace}, ${stateName} on this ${execDate}.`
       : `IN WITNESS WHEREOF, the Declarant has executed and signed this instrument at ${execPlace}, ${stateName} on this ${execDate}.`;
 
-    const closingStatement = cleanLegalProseText(pickVal(legalData.closingStatement)) || defaultClosing;
+    const closingStatement = normalizeDatesInProse(cleanLegalProseText(pickVal(legalData.closingStatement)) || defaultClosing);
 
     list.push({
       id: 'closing_statement',
@@ -1614,7 +1634,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                     {!hasUploadedStamp && isSampleEStamp ? (
                       <IndianNonJudicialStampBackdrop
                         certificateNo={sampleCertNo}
-                        issuedDate={safeStr(legalData.executionDate, new Date().toISOString().split('T')[0])}
+                        issuedDate={formatDateDDMMYYYY(legalData.executionDate) || normalizeDatesInProse(safeStr(legalData.executionDate)) || getTodayDDMMYYYY()}
                         accountReference={`SUB_BK-${sampleStateCode}-${sampleCityUpper}-01`}
                         uniqueDocReference={`SUBIN-${sampleStateCode}${sampleStateCode}852096${sampleIdTail}T`}
                         purchasedBy={party1.fullName}

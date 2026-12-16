@@ -193,8 +193,108 @@ export function stripInlineMissingFragments(text: string): string {
   return s;
 }
 
+const MONTHS_IST_FORMATTER =
+  typeof Intl !== 'undefined'
+    ? new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Kolkata',
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric'
+      })
+    : null;
+
 /**
- * Strips raw UI/form metadata artifacts while preserving clean legal prose.
+ * Returns today's calendar date in IST formatted strictly as DD/MM/YYYY (e.g., "14/12/2026").
+ */
+export function getTodayDDMMYYYY(): string {
+  try {
+    if (MONTHS_IST_FORMATTER) {
+      const formatted = MONTHS_IST_FORMATTER.format(new Date());
+      if (/^\d{2}\/\d{2}\/\d{4}$/.test(formatted)) {
+        return formatted;
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+  const now = new Date();
+  const istMs = now.getTime() + 330 * 60 * 1000;
+  const d = new Date(istMs);
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const yyyy = String(d.getUTCFullYear());
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+function toValidDateParts(yearNum: number, monthNum: number, dayNum: number): string {
+  if (yearNum < 1900 || yearNum > 2100 || monthNum < 1 || monthNum > 12 || dayNum < 1 || dayNum > 31) {
+    return '';
+  }
+  return `${String(dayNum).padStart(2, '0')}/${String(monthNum).padStart(2, '0')}/${String(yearNum)}`;
+}
+
+/**
+ * Converts ISO/YYYY-MM-DD/DD-MM-YYYY date strings or Date instances into Indian DD/MM/YYYY format.
+ * Returns empty string if input is not a recognized calendar date.
+ */
+export function formatDateDDMMYYYY(val: any): string {
+  if (val instanceof Date) {
+    if (isNaN(val.getTime())) return '';
+    try {
+      if (MONTHS_IST_FORMATTER) {
+        const formatted = MONTHS_IST_FORMATTER.format(val);
+        if (/^\d{2}\/\d{2}\/\d{4}$/.test(formatted)) return formatted;
+      }
+    } catch {
+      // Fallback below
+    }
+    return toValidDateParts(val.getFullYear(), val.getMonth() + 1, val.getDate());
+  }
+
+  const s = String(val ?? '').trim();
+  if (!s) return '';
+
+  // Match YYYY-MM-DD or YYYY/MM/DD or full ISO timestamp (2026-12-14T10:30:00Z)
+  const isoMatch = s.match(
+    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i
+  );
+  if (isoMatch) {
+    return toValidDateParts(Number(isoMatch[1]), Number(isoMatch[2]), Number(isoMatch[3]));
+  }
+
+  // Match DD/MM/YYYY, DD-MM-YYYY, or DD.MM.YYYY
+  const dmyMatch = s.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/);
+  if (dmyMatch) {
+    return toValidDateParts(Number(dmyMatch[3]), Number(dmyMatch[2]), Number(dmyMatch[1]));
+  }
+
+  return '';
+}
+
+/**
+ * Normalizes any embedded YYYY-MM-DD / YYYY/MM/DD / ISO timestamp / DD-MM-YYYY calendar dates
+ * inside legal prose into Indian DD/MM/YYYY format while preserving reference codes (e.g. CTC-2026-2001).
+ */
+export function normalizeDatesInProse(text: string): string {
+  let s = String(text || '');
+  if (!s) return '';
+
+  s = s.replace(
+    /(?<![A-Za-z0-9-])(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?(?![A-Za-z0-9-])/g,
+    (full, y, m, d) => toValidDateParts(Number(y), Number(m), Number(d)) || full
+  );
+
+  s = s.replace(
+    /(?<![A-Za-z0-9-])(\d{1,2})-(\d{1,2})-(\d{4})(?![A-Za-z0-9-])/g,
+    (full, d, m, y) => toValidDateParts(Number(y), Number(m), Number(d)) || full
+  );
+
+  return s;
+}
+
+/**
+ * Strips raw UI/form metadata artifacts while preserving clean legal prose
+ * and normalizing calendar dates to Indian DD/MM/YYYY format.
  */
 export function cleanLegalProseText(rawText: string): string {
   let s = String(rawText || '').trim();
@@ -224,6 +324,7 @@ export function cleanLegalProseText(rawText: string): string {
   });
 
   s = stripInlineMissingFragments(s);
+  s = normalizeDatesInProse(s);
 
   s = s
     .replace(/\s{2,}/g, ' ')
@@ -289,13 +390,16 @@ const COMMON_TYPO_REPLACEMENTS: Array<[RegExp, string]> = [
 
 /**
  * Polishes raw user-typed inputs into clean sentence-case prose for fallback rendering,
- * fixing common typos/Hinglish shortcuts without altering proper nouns, IDs, dates, or numbers.
+ * normalizing dates to DD/MM/YYYY and fixing common typos/Hinglish shortcuts without altering IDs.
  */
 export function polishUserSubmittedProse(rawText: string): string {
   let s = cleanLegalProseText(rawText);
   if (!s) return '';
 
-  // Skip polishing pure codes/IDs/emails/URLs/dates
+  const formattedDate = formatDateDDMMYYYY(s);
+  if (formattedDate) return formattedDate;
+
+  // Skip polishing pure codes/IDs/emails/URLs
   if (/^[A-Z0-9\-\/]+$/.test(s) || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)) {
     return s;
   }
@@ -304,7 +408,7 @@ export function polishUserSubmittedProse(rawText: string): string {
     s = s.replace(pattern, replacement);
   }
 
-  s = s
+  s = normalizeDatesInProse(s)
     .replace(/\bi\b/g, 'I')
     .replace(/\s{2,}/g, ' ')
     .replace(/\s+([.,;:])/g, '$1')
@@ -317,7 +421,7 @@ export function polishUserSubmittedProse(rawText: string): string {
 }
 
 /**
- * Detects stale generic boilerplate clauses (e.g. "a certain original document")
+ * Detects stale generic boilerplate clauses (e.g. "a certain original document", "original official document")
  * that lack real submitted facts and must be regenerated/rewoven.
  */
 export function isGenericBoilerplateClauses(
@@ -330,6 +434,7 @@ export function isGenericBoilerplateClauses(
   return (
     /\ba\s+certain\s+original\s+document\b/i.test(joined) ||
     /\ba\s+certain\s+(?:document|instrument|property)\b/i.test(joined) ||
+    /\boriginal\s+official\s+document\b/i.test(joined) ||
     /\[(?:insert|specify|enter|your)[^\]]*\]/i.test(joined)
   );
 }
@@ -363,7 +468,7 @@ export function classifyLegalDocumentCategory(
     return 'affidavit';
   }
   if (
-    /\b(declaration|consent\s*form|consent\s*agreement|video\s*release|audio\s*release|release\s*form|self[\s-]declaration|proprietorship\s*declaration)\b/i.test(
+    /\b(declaration|consent\s*form|consent\s*agreement|consent\s*letter|authority\s*letter|undertaking|indemnity\s*bond|power\s*of\s*attorney|video\s*release|audio\s*release|release\s*form|self[\s-]declaration|proprietorship\s*declaration)\b/i.test(
       titleParts
     )
   ) {
@@ -1134,17 +1239,18 @@ export function syncVerificationClauseCount(
   if (category !== 'affidavit' && category !== 'declaration') return '';
   const n = Math.max(1, Math.floor(totalClauses || 1));
   const raw = cleanLegalProseText(verificationClause);
+  const formattedVerDate = formatDateDDMMYYYY(verificationDate) || normalizeDatesInProse(verificationDate) || getTodayDDMMYYYY();
 
   if (!raw) {
     if (category === 'affidavit') {
       const placePart = [verificationPlace, stateName].filter(Boolean).join(', ');
       const paraRef = n === 1 ? 'paragraph 1' : `paragraphs 1 to ${n}`;
-      return `VERIFICATION: Verified at ${placePart || 'the place of execution'} on this ${verificationDate || 'date'} that the contents of ${paraRef} of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom.`;
+      return `VERIFICATION: Verified at ${placePart || 'the place of execution'} on this ${formattedVerDate} that the contents of ${paraRef} of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom.`;
     }
     return '';
   }
 
-  let synced = raw.replace(
+  let synced = normalizeDatesInProse(raw).replace(
     /\b(paragraphs?|paras?|clauses?)\s*(\d+)\s*(?:to|[-–—])\s*\d+\b/gi,
     (_m, word, startNum) => (n === 1 ? `${word.replace(/s$/i, '')} 1` : `${word} ${startNum} to ${n}`)
   );
@@ -1208,6 +1314,173 @@ function deriveClauseTopicTitle(text: string, category: LegalDocumentCategory): 
   return category === 'affidavit' ? 'Solemn Affirmation' : category === 'noc' ? 'Condition of No Objection' : 'Covenant';
 }
 
+export interface SubmittedDocumentSubject {
+  docName: string;
+  docNumber: string;
+  docDetails: string;
+}
+
+const GENERIC_DOC_TYPE_VALUES = /^(?:affidavit|noc|agreement|declaration|deed|legal|custom_document|residential|commercial)$/i;
+
+/**
+ * Dynamically extracts the specific document name and number/reference (e.g., "PAN Card", "BIFY8AFJN8")
+ * from View Q&A entries across varying form labels, never confusing category labels with document names.
+ */
+export function extractSubmittedDocumentSubject(
+  entries: ViewQaEntry[],
+  hints?: { docTitle?: string; pan?: string; aadhaar?: string }
+): SubmittedDocumentSubject {
+  const safeEntries = Array.isArray(entries) ? entries : [];
+
+  const findDocNameVal = (patterns: RegExp[]): string => {
+    for (const pat of patterns) {
+      const found = safeEntries.find(
+        (e) =>
+          e.kind === 'field' &&
+          (pat.test(e.key) || pat.test(e.question)) &&
+          !isMissingPlaceholderValue(e.answer) &&
+          !GENERIC_DOC_TYPE_VALUES.test(String(e.answer).trim())
+      );
+      if (found) return found.answer.trim();
+    }
+    return '';
+  };
+
+  let rawDocName = findDocNameVal([
+    /lostdocumentname/i,
+    /lost\s*document\s*name/i,
+    /name\s*of\s*(?:the\s*)?lost\s*document/i,
+    /which\s*document/i,
+    /document\s*(?:lost|misplaced|missing)/i,
+    /^lost\s*document$/i,
+    /^missing\s*document$/i,
+    /original\s*document\s*(?:name|type)?/i,
+    /lost\s*(?:item|certificate|card|record)(?:\s*name|\s*type)?/i,
+    /^(?:document|certificate|id|card)\s*(?:name|type)$/i,
+    /lostdocname|missingdocument|documentname|docname|certificatename/i
+  ]);
+
+  let rawDocNumber = findEntryVal(safeEntries, [
+    /lostdocumentnumber/i,
+    /lost\s*document\s*(?:number|no\.?|id|ref)/i,
+    /lost.*document.*(?:no|num|number)/i,
+    /lostdoc(?:num|no)/i,
+    /^(?:document|certificate|roll|registration|policy|folio|serial|reference|passport|licence|license|rc|dl|card)\s*(?:number|no\.?|id)$/i,
+    /\b(?:document|certificate|roll|registration)\s*(?:number|no\.?)\b/i,
+    /documentnumber|docnumber|docno|certificatenumber|rollnumber|registrationnumber|cardnumber/i
+  ]);
+
+  const rawDocDetails = polishUserSubmittedProse(
+    findEntryVal(safeEntries, [
+      /lostdocumentdetails/i,
+      /lost\s*document\s*details/i,
+      /particulars\s*of\s*(?:the\s*)?(?:lost\s*)?document/i
+    ])
+  );
+
+  let docName = polishUserSubmittedProse(rawDocName);
+  let docNumber = String(rawDocNumber || '').trim();
+
+  // Infer from details/purpose or PAN/Aadhaar fields if user entered PAN/Aadhaar loss without separate docName/docNumber
+  const combinedHintText = `${docName} ${rawDocDetails} ${hints?.docTitle || ''}`;
+  if (!docName && rawDocDetails) {
+    const knownDocMatch = rawDocDetails.match(/\b(PAN\s*Card|Aadhaar\s*Card|Voter\s*ID|Driving\s*Licen[cs]e|Passport|Mark\s*sheet|Degree\s*Certificate|Share\s*Certificate|Sale\s*Deed|Registration\s*Certificate|RC\s*Book)\b/i);
+    if (knownDocMatch) {
+      docName = polishUserSubmittedProse(knownDocMatch[1]);
+    }
+  }
+  if (!docNumber && /\bpan\b/i.test(combinedHintText)) {
+    docNumber =
+      findEntryVal(safeEntries, [/\bpan\s*(?:card\s*)?(?:number|no\.?)\b/i, /^pan$/i, /^pannumber$/i]) ||
+      String(hints?.pan || '').trim();
+  }
+  if (!docNumber && /\b(?:aadhaar|aadhar)\b/i.test(combinedHintText)) {
+    docNumber =
+      findEntryVal(safeEntries, [/\b(?:aadhaar|aadhar)\s*(?:card\s*)?(?:number|no\.?)\b/i, /^aadhaar$/i, /^aadhaarnumber$/i]) ||
+      String(hints?.aadhaar || '').trim();
+  }
+  if (!docNumber && rawDocDetails) {
+    const codeMatch = rawDocDetails.match(/\b([A-Z]{5}\d{4}[A-Z]|[A-Z]{2,5}[0-9A-Z/-]{4,})\b/);
+    if (codeMatch) docNumber = codeMatch[1];
+  }
+
+  // Strip redundant leading "my" / "original" so callers can format "my original PAN Card" cleanly
+  docName = docName.replace(/^(?:my|the|said)\s+/i, '').replace(/^original\s+/i, '').trim();
+
+  return {
+    docName,
+    docNumber,
+    docDetails: rawDocDetails
+  };
+}
+
+const VAGUE_ORIGINAL_DOC_RE = /\b(?:my|the\s+(?:said|aforesaid|above\s*mentioned)|a\s+certain|the|said)\s+(?:original|lost|misplaced|missing)\s+(?:official\s+)?document(?!\s+(?:affidavit|form|application|complaint|report|number|details|notice|declaration))\b|\bthe\s+(?:said|aforesaid)\s+document(?!\s+(?:affidavit|form|application|complaint|report|number|details|notice|declaration))\b|\boriginal\s+official\s+document\b/gi;
+
+/**
+ * Replaces any vague generic "my original document" / "the original document" wording in clauses
+ * with the exact submitted document name & number (e.g., "my original PAN Card (bearing No. BIFY8AFJN8)").
+ */
+export function refineClausesWithDocumentSpecifics(
+  clauses: CleanClause[],
+  entries: ViewQaEntry[],
+  hints?: { docTitle?: string; pan?: string; aadhaar?: string }
+): CleanClause[] {
+  if (!Array.isArray(clauses) || clauses.length === 0) return [];
+  const { docName, docNumber } = extractSubmittedDocumentSubject(entries, hints);
+  if (!docName && !docNumber) return clauses;
+
+  const docNameNorm = normStr(docName);
+  const docNumNorm = normStr(docNumber);
+  let introducedFirst = clauses.some((c) => {
+    const n = normStr(`${c.title} ${c.body}`);
+    return (!docNameNorm || n.includes(docNameNorm)) && (!docNumNorm || n.includes(docNumNorm));
+  });
+
+  const buildReplacement = (matchedPhrase: string, clauseAlreadyHasNum: boolean): string => {
+    const lower = matchedPhrase.toLowerCase();
+    const prefix = lower.startsWith('my ') ? 'my original ' : 'the said original ';
+    const labelPart = docName || 'document';
+    const includeNumber = Boolean(docNumber && !clauseAlreadyHasNum);
+    const numSuffix = includeNumber
+      ? introducedFirst
+        ? ` (No. ${docNumber})`
+        : ` (bearing Document No. ${docNumber})`
+      : '';
+    introducedFirst = true;
+    return `${prefix}${labelPart}${numSuffix}`;
+  };
+
+  return clauses.map((c) => {
+    const body = String(c.body || '');
+    const clauseNorm = normStr(body);
+    const hasName = Boolean(docNameNorm && clauseNorm.includes(docNameNorm));
+    const hasNum = Boolean(docNumNorm && clauseNorm.includes(docNumNorm));
+
+    if ((hasName && (hasNum || !docNumber)) || !VAGUE_ORIGINAL_DOC_RE.test(body)) {
+      VAGUE_ORIGINAL_DOC_RE.lastIndex = 0;
+      return c;
+    }
+    VAGUE_ORIGINAL_DOC_RE.lastIndex = 0;
+
+    let updatedBody = body.replace(VAGUE_ORIGINAL_DOC_RE, (match) =>
+      buildReplacement(match, hasNum)
+    );
+    // Avoid duplicate adjacent number if the sentence already appended "bearing Document/Reference No. XYZ"
+    if (docNumber) {
+      const escapedNum = docNumber.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      updatedBody = updatedBody.replace(
+        new RegExp(`\\((?:bearing\\s+Document\\s+)?No\\.\\s+${escapedNum}\\)\\s*(?:\\(\\s*(?:bearing\\s+)?(?:Document(?:\\/Reference)?\\s*)?No\\.?\\s*${escapedNum}\\s*\\)|bearing\\s+Document(?:\\/Reference)?\\s*No\\.?\\s*${escapedNum})`, 'gi'),
+        `bearing Document/Reference No. ${docNumber}`
+      );
+    }
+
+    return {
+      ...c,
+      body: updatedBody.replace(/\s{2,}/g, ' ').trim()
+    };
+  });
+}
+
 /**
  * Generates specific, natural, fact-woven legal clauses directly from View Page 1..N entries
  * when AI has not formatted yet (or when incoming clauses contain stale generic boilerplate).
@@ -1230,10 +1503,12 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
       body: `That I am a citizen of India${effectiveParty1Addr ? `, residing at ${effectiveParty1Addr}` : ''}, and am legally competent to solemnly affirm and execute this Affidavit on oath.`
     });
 
-    const lostDocName = polishUserSubmittedProse(findEntryVal(entries, [/lostdocumentname/i, /^lost\s*document\s*name/i, /name\s*of\s*(?:the\s*)?lost\s*document/i, /document\s*lost/i]));
-    const lostDocNo = findEntryVal(entries, [/lostdocumentnumber/i, /^lost\s*document\s*number/i, /lost.*document.*no/i, /document\s*(?:number|no\.?)/i]);
-    const lostDocDetails = polishUserSubmittedProse(findEntryVal(entries, [/lostdocumentdetails/i, /^lost\s*document\s*details/i]));
-    const dateOfLoss = findEntryVal(entries, [/dateofloss/i, /date\s*of\s*loss/i, /lost\s*date/i]);
+    const subject = extractSubmittedDocumentSubject(entries, { docTitle: ctx.docTitle });
+    const lostDocName = subject.docName;
+    const lostDocNo = subject.docNumber;
+    const lostDocDetails = subject.docDetails;
+    const rawDateOfLoss = findEntryVal(entries, [/dateofloss/i, /date\s*of\s*loss/i, /lost\s*date/i]);
+    const dateOfLoss = formatDateDDMMYYYY(rawDateOfLoss) || polishUserSubmittedProse(rawDateOfLoss);
     const lostPlace = polishUserSubmittedProse(findEntryVal(entries, [/lostplace/i, /lost\s*document\s*place/i, /place\s*of\s*loss/i]));
     const howLost = polishUserSubmittedProse(findEntryVal(entries, [/howlost/i, /how\s*(?:the\s*)?document\s*was\s*lost/i, /circumstances?\s*of\s*loss/i, /how\s*lost/i]));
     const policeStatus = polishUserSubmittedProse(findEntryVal(entries, [/searchandpolicestatus/i, /search\s*(?:&|and)?\s*police/i, /police\s*(?:report|complaint)\s*status/i]));
@@ -1245,12 +1520,12 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
 
     const isLossAff = Boolean(lostDocName || lostDocNo || /loss\s*of\s*document|lost\s*document/i.test(ctx.docTitle));
     if (isLossAff && (lostDocName || lostDocNo || howLost)) {
-      const docLabel = lostDocName || 'original official document';
-      const noPart = lostDocNo ? ` bearing Document/Reference No. ${lostDocNo}` : '';
-      const detailPart = lostDocDetails && normStr(lostDocDetails) !== normStr(lostDocName) ? ` (${lostDocDetails})` : '';
+      const docLabel = lostDocName || 'Document';
+      const noPart = lostDocNo ? ` (Document/Reference No. ${lostDocNo})` : '';
+      const detailPart = lostDocDetails && normStr(lostDocDetails) !== normStr(lostDocName) ? ` — ${lostDocDetails}` : '';
       built.push({
         id: 'loss-particulars',
-        title: 'Particulars of the Lost Document',
+        title: `Particulars of the Lost ${docLabel}`,
         body: `That I was the lawful holder and owner of my original ${docLabel}${noPart}${detailPart}, duly issued in my name.`
       });
 
@@ -1261,7 +1536,7 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
       built.push({
         id: 'loss-circumstances',
         title: 'Date, Place & Circumstances of Loss',
-        body: `That ${whenWhere ? `${whenWhere}, ` : ''}the aforesaid original ${docLabel}${noPart} was genuinely lost beyond retrieval${howPart}.`
+        body: `That ${whenWhere ? `${whenWhere}, ` : ''}my said original ${docLabel}${noPart} was genuinely lost beyond retrieval${howPart}.`
       });
 
       if (policeStatus || policeRef || searchNote) {
@@ -1276,7 +1551,7 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
         built.push({
           id: 'loss-search-police',
           title: 'Search Efforts & Police Report Status',
-          body: `That I made diligent and thorough efforts to locate the said ${docLabel}${noPart}; ${policePhrase}${refPart}.${notePart}`
+          body: `That I made diligent and thorough efforts to locate the said original ${docLabel}${noPart}; ${policePhrase}${refPart}.${notePart}`
         });
       }
 
@@ -1307,8 +1582,10 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
     } else {
       const wrongDoc = polishUserSubmittedProse(findEntryVal(entries, [/wrongdocname/i, /id\s*or\s*document\s*name/i]));
       const wrongDocNo = findEntryVal(entries, [/wrongdocnumber/i, /id\s*or\s*document\s*number/i]);
-      const wrongDob = findEntryVal(entries, [/wrongdob/i, /wrong\s*date\s*of\s*birth/i]);
-      const correctDob = findEntryVal(entries, [/correctdob/i, /correct\s*date\s*of\s*birth/i]);
+      const rawWrongDob = findEntryVal(entries, [/wrongdob/i, /wrong\s*date\s*of\s*birth/i]);
+      const rawCorrectDob = findEntryVal(entries, [/correctdob/i, /correct\s*date\s*of\s*birth/i]);
+      const wrongDob = formatDateDDMMYYYY(rawWrongDob) || polishUserSubmittedProse(rawWrongDob);
+      const correctDob = formatDateDDMMYYYY(rawCorrectDob) || polishUserSubmittedProse(rawCorrectDob);
       if (wrongDob || correctDob) {
         built.push({
           id: 'aff-dob-correction',
@@ -1429,24 +1706,32 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
     });
   }
 
-  return deduplicateAndCleanClauses(built);
+  return refineClausesWithDocumentSpecifics(
+    deduplicateAndCleanClauses(built),
+    entries,
+    { docTitle: ctx.docTitle }
+  );
 }
 
 /**
- * Formats an age number or calendar Date of Birth string idiomatically
- * (e.g. "14/10/2009" -> "Date of Birth: 14/10/2009", "28" -> "aged 28").
+ * Formats an age number or calendar Date of Birth string idiomatically in DD/MM/YYYY format
+ * (e.g. "2009-10-14" or "14/10/2009" -> "Date of Birth: 14/10/2009", "28" -> "aged 28").
  */
 export function formatAgeOrDobSegment(ageOrDobVal: string): string {
-  const v = String(ageOrDobVal || '').trim();
-  if (!v) return '';
-  if (
-    /^\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}$/.test(v) ||
-    /\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}/.test(v) ||
-    /\d{1,2}\s+[A-Za-z\u0900-\u097F]{3,}\s+\d{4}/.test(v)
-  ) {
-    return `Date of Birth: ${v}`;
+  const raw = String(ageOrDobVal || '').trim();
+  if (!raw) return '';
+  const dmy = formatDateDDMMYYYY(raw);
+  if (dmy) {
+    return `Date of Birth: ${dmy}`;
   }
-  return `aged ${v}`;
+  if (
+    /^\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}$/.test(raw) ||
+    /\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}/.test(raw) ||
+    /\d{1,2}\s+[A-Za-z\u0900-\u097F]{3,}\s+\d{4}/.test(raw)
+  ) {
+    return `Date of Birth: ${normalizeDatesInProse(raw)}`;
+  }
+  return `aged ${raw}`;
 }
 
 /**
@@ -1465,13 +1750,14 @@ export function shouldDiscardPrebuiltPreamble(
   authoritativeDob: string,
   boilerplateClausesDetected: boolean
 ): boolean {
-  const text = String(preambleText || '').trim();
+  const text = normalizeDatesInProse(String(preambleText || '').trim());
   if (!text) return false;
   if (/\ba\s+certain\s+original\s+document\b/i.test(text)) return true;
   if (boilerplateClausesDetected) return true;
   if (/\baged\s+\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}/i.test(text)) return true;
 
-  const expectedDob = String(authoritativeDob || '').trim();
+  const rawDob = String(authoritativeDob || '').trim();
+  const expectedDob = formatDateDDMMYYYY(rawDob) || rawDob;
   if (expectedDob) {
     const dobYearMatch = expectedDob.match(/\b(19\d{2}|20\d{2})\b/);
     if (dobYearMatch) {

@@ -25,7 +25,9 @@ import {
   extractCleanParticularsRows,
   findAuthoritativeViewField,
   formatAgeOrDobSegment,
+  formatDateDDMMYYYY,
   getPartyRoleLabels,
+  getTodayDDMMYYYY,
   isBannedNoiseKey,
   isBannedNoiseText,
   isGenericBoilerplateClauses,
@@ -34,8 +36,10 @@ import {
   isViewEntryCoveredInText,
   LegalDocumentCategory,
   mergeAddressSegments,
+  normalizeDatesInProse,
   ParticularsRow,
   polishUserSubmittedProse,
+  refineClausesWithDocumentSpecifics,
   shouldDiscardPrebuiltPreamble,
   syncVerificationClauseCount,
   synthesizeNaturalClauseFromEntry
@@ -431,7 +435,8 @@ export async function generateLegalAgreementPdf(
 
       const state = pickVal(order.legalData?.state, nestedCtx.state, order.state, raw.state) || 'Delhi';
       const duty = Number(order.stampDutyValue ?? order.stampDutyAmount ?? order.legalData?.stampDutyAmount ?? nestedCtx.stampDutyValue ?? 0) || 0;
-      const execDate = pickVal(order.legalData?.executionDate, nestedCtx.executionDate, raw.executionDate) || new Date().toISOString().split('T')[0];
+      const rawExecDate = pickVal(order.legalData?.executionDate, nestedCtx.executionDate, raw.executionDate);
+      const execDate = formatDateDDMMYYYY(rawExecDate) || normalizeDatesInProse(rawExecDate) || getTodayDDMMYYYY();
       const execPlace = pickVal(order.legalData?.executionPlace, nestedCtx.executionPlace, raw.executionPlace, state) || 'New Delhi';
 
       const documentCategoryStr = pickVal(nestedCtx.documentCategory, raw.documentCategory, raw.rentCategory, raw.leaseCategory, prop?.premisesType);
@@ -460,8 +465,10 @@ export async function generateLegalAgreementPdf(
           .join('; ');
       }
 
-      const leaseCommencementDate = pickVal(prop?.leaseCommencementDate, raw.leaseCommencementDate, raw.commencementDate, raw.startDate);
-      const leaseEndDate = pickVal(prop?.leaseEndDate, raw.leaseEndDate, raw.expiryDate, raw.endDate);
+      const rawLeaseCommence = pickVal(prop?.leaseCommencementDate, raw.leaseCommencementDate, raw.commencementDate, raw.startDate);
+      const leaseCommencementDate = formatDateDDMMYYYY(rawLeaseCommence) || normalizeDatesInProse(rawLeaseCommence);
+      const rawLeaseEnd = pickVal(prop?.leaseEndDate, raw.leaseEndDate, raw.expiryDate, raw.endDate);
+      const leaseEndDate = formatDateDDMMYYYY(rawLeaseEnd) || normalizeDatesInProse(rawLeaseEnd);
       const leaseTenure = pickVal(prop?.leaseTenure, prop?.agreementDurationMonths ? `${prop.agreementDurationMonths} Months` : '', raw.leaseTenure, raw.leaseDuration);
       const maintenanceCharges = pickVal(prop?.maintenanceCharges, raw.maintenanceCharges, raw.monthlyMaintenance);
 
@@ -506,11 +513,17 @@ export async function generateLegalAgreementPdf(
       }
       const cleanedPrebuilt = deduplicateAndCleanClauses(rawClausesList);
       const hasBoilerplateClauses = isGenericBoilerplateClauses(cleanedPrebuilt);
-      const prebuiltAiClauses = hasBoilerplateClauses ? [] : cleanedPrebuilt;
+      const prebuiltAiClauses = hasBoilerplateClauses
+        ? []
+        : refineClausesWithDocumentSpecifics(cleanedPrebuilt, viewQaEntries, {
+            docTitle: safeFormTitle,
+            pan: p1.pan,
+            aadhaar: p1.aadhaar
+          });
 
       const rawPreambleCandidate = safePdfStr(order.legalData?.preambleText);
       const effectivePreambleText = rawPreambleCandidate.trim() && !shouldDiscardPrebuiltPreamble(rawPreambleCandidate, viewDobOrAge || p1.age, hasBoilerplateClauses)
-        ? cleanLegalProseText(rawPreambleCandidate)
+        ? normalizeDatesInProse(cleanLegalProseText(rawPreambleCandidate))
         : '';
 
       const coreSkipNorms = new Set([
@@ -530,7 +543,7 @@ export async function generateLegalAgreementPdf(
       // Extract clean, concise particulars rows (short key-value facts only; narratives go into Clauses)
       const particularsRows: ParticularsRow[] = [];
       const seenPartNorm = new Set<string>();
-      const isFreshAi = Boolean(order.legalData?.aiFormatted && Number(order.legalData?.aiDraftVersion || 0) >= 5 && !hasBoilerplateClauses);
+      const isFreshAi = Boolean(order.legalData?.aiFormatted && Number(order.legalData?.aiDraftVersion || 0) >= 6 && !hasBoilerplateClauses);
 
       if (Array.isArray(order.legalData?.particularsTable) && order.legalData.particularsTable.length > 0) {
         for (const r of order.legalData.particularsTable) {
@@ -779,7 +792,7 @@ export async function generateLegalAgreementPdf(
         );
         doc.moveDown(0.55);
       } else if (order.legalData?.recital && String(order.legalData.recital).trim() && !isAffidavitDoc) {
-        const cleanRec = cleanLegalProseText(String(order.legalData.recital));
+        const cleanRec = normalizeDatesInProse(cleanLegalProseText(String(order.legalData.recital)));
         if (cleanRec) {
           ensurePageSpace(55);
           if (!isUnilateralDoc && !isNocDoc) {
@@ -884,6 +897,11 @@ export async function generateLegalAgreementPdf(
         if (extraClauses.length > 0) {
           clausesToPrint = deduplicateAndCleanClauses([...clausesToPrint, ...extraClauses]);
         }
+        clausesToPrint = refineClausesWithDocumentSpecifics(clausesToPrint, viewQaEntries, {
+          docTitle: safeFormTitle,
+          pan: p1.pan,
+          aadhaar: p1.aadhaar
+        });
       }
 
       if (clausesToPrint.length === 0) {
@@ -912,6 +930,20 @@ export async function generateLegalAgreementPdf(
           actReference: order.legalData?.statutoryArticle
         });
       }
+
+      clausesToPrint = refineClausesWithDocumentSpecifics(
+        clausesToPrint.map((cl) => ({
+          ...cl,
+          title: normalizeDatesInProse(cl.title || ''),
+          body: normalizeDatesInProse(cl.body || '')
+        })),
+        viewQaEntries,
+        {
+          docTitle: safeFormTitle,
+          pan: p1.pan,
+          aadhaar: p1.aadhaar
+        }
+      );
 
       clausesToPrint.forEach((cl, index) => {
         const title = cl.title && !/^clause\s*\d+$/i.test(cl.title) ? `${cl.title}: ` : '';
@@ -952,7 +984,7 @@ export async function generateLegalAgreementPdf(
         ? `IN WITNESS WHEREOF, the First Party (${roleLabels.party1Short}) and the Second Party (${roleLabels.party2Short}) have executed and signed this Agreement at ${execPlace}, ${state} on this ${execDate}.`
         : `IN WITNESS WHEREOF, the Declarant has signed and executed this instrument at ${execPlace}, ${state} on this ${execDate}.`;
 
-      const closingStatement = cleanLegalProseText(pickVal(order.legalData?.closingStatement)) || defaultClosing;
+      const closingStatement = normalizeDatesInProse(cleanLegalProseText(pickVal(order.legalData?.closingStatement)) || defaultClosing);
       doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(closingStatement, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
       doc.moveDown(1.8);
 

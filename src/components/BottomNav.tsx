@@ -6,11 +6,11 @@
  */
 
 import React from 'react';
-import { 
-  Inbox, 
-  FileEdit, 
+import {
+  Inbox,
+  FileEdit,
   UploadCloud,
-  ScrollText
+  FileSignature
 } from 'lucide-react';
 
 export type TabType = 'orders' | 'edit' | 'upload' | 'formats';
@@ -50,8 +50,8 @@ export const BottomNav: React.FC<BottomNavProps> = ({
     },
     {
       id: 'formats' as TabType,
-      label: 'Formats',
-      icon: ScrollText,
+      label: 'e-Sign',
+      icon: FileSignature,
       badge: null,
     },
   ];

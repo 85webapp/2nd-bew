@@ -19,6 +19,8 @@ import {
   deduplicateAndCleanClauses,
   entrySignature,
   findAuthoritativeViewField,
+  formatDateDDMMYYYY,
+  getTodayDDMMYYYY,
   isBannedNoiseKey,
   isBannedNoiseText,
   isGenericBoilerplateClauses,
@@ -27,7 +29,9 @@ import {
   isViewEntryCoveredInText,
   LegalDocumentCategory,
   mergeAddressSegments,
+  normalizeDatesInProse,
   polishUserSubmittedProse,
+  refineClausesWithDocumentSpecifics,
   shouldDiscardPrebuiltPreamble,
   syncVerificationClauseCount,
   synthesizeNaturalClauseFromEntry,
@@ -36,7 +40,7 @@ import {
 import { extractOrderQaDocument } from '../utils/qaPayloadUtils';
 
 const DEFAULT_GEMINI_TIMEOUT_MS = 30000;
-export const CURRENT_AI_DRAFT_VERSION = 5;
+export const CURRENT_AI_DRAFT_VERSION = 6;
 
 export type AiDraftErrorCode =
   | 'MISSING_API_KEY'
@@ -140,7 +144,7 @@ const AI_SKIP_KEYS = new Set([
   'payableamount', 'orderamount', 'platformfee', 'servicefee', 'conveniencefee', 'totalpayable',
   'amountpaid', 'paymentamount', 'paymentstatus', 'paymentid', 'submitteddate', 'submittedtime',
   'submittedtimestampiso', 'submittedtimestampist', 'isabove18', 'above18',
-  'filled', 'confirmed', 'answer', 'ticked', 'checked', 'selected', 'optionalfields',
+  'filled', 'confirmed', 'ticked', 'checked', 'selected', 'optionalfields',
   'requiredfields', 'mandatoryfields', 'fieldschema', 'fieldsmetadata', 'uischema',
   'qadocument', 'originalreceivedpayload', 'uploadedfiles', 'mediaurls'
 ].map(normKey));
@@ -155,7 +159,8 @@ function sanitizePayloadForAi(input: any, depth = 0, insideFormBlock = false): a
     if (isPlatformIndemnityText(input) || isBannedNoiseText(input) || isMissingPlaceholderValue(input)) return undefined;
     const cleaned = cleanLegalProseText(input);
     if (!cleaned || isMissingPlaceholderValue(cleaned)) return undefined;
-    return cleaned.length > 2500 ? `${cleaned.slice(0, 2500)}... [truncated]` : cleaned;
+    const normalized = formatDateDDMMYYYY(cleaned) || cleaned;
+    return normalized.length > 2500 ? `${normalized.slice(0, 2500)}... [truncated]` : normalized;
   }
   if (Array.isArray(input)) {
     const mapped = input
@@ -169,7 +174,7 @@ function sanitizePayloadForAi(input: any, depth = 0, insideFormBlock = false): a
     for (const [k, v] of Object.entries(input)) {
       if (v === undefined || v === null || v === '') continue;
       const nk = normKey(k);
-      if (AI_SKIP_KEYS.has(nk) || isBannedNoiseKey(k)) continue;
+      if (AI_SKIP_KEYS.has(nk) || (nk !== 'answer' && isBannedNoiseKey(k))) continue;
       if (nk === 'proofdocument' && v && typeof v === 'object') continue;
       if (!insideFormBlock && AI_ROOT_CONSENT_BOX_KEYS.has(nk)) continue;
 
@@ -265,9 +270,13 @@ function buildCompleteViewPagesForAi(orderData: Record<string, any>): {
     for (const entry of allEntries) {
       const pName = entry.pageTitle || 'Form Details';
       if (!pageMap.has(pName)) pageMap.set(pName, []);
+      const ansText =
+        entry.kind === 'field'
+          ? formatDateDDMMYYYY(entry.answer) || normalizeDatesInProse(entry.answer)
+          : entry.answer;
       pageMap.get(pName)!.push({
         question: entry.question,
-        answer: entry.answer
+        answer: ansText
       });
     }
 
@@ -560,33 +569,36 @@ export async function structureLegalDraftWithGemini(
     findAuthoritativeViewField(allViewEntries, [/verification\s*(?:city|place)/i]) ||
     cleanLegalProseText(String(orderData.legalData?.executionPlace || stateName)) ||
     'New Delhi';
-  const verificationDate =
+  const rawVerDate =
     findAuthoritativeViewField(allViewEntries, [/verification\s*date/i]) ||
-    cleanLegalProseText(String(orderData.legalData?.executionDate || new Date().toISOString().split('T')[0]));
+    cleanLegalProseText(String(orderData.legalData?.executionDate || ''));
+  const verificationDate = formatDateDDMMYYYY(rawVerDate) || normalizeDatesInProse(rawVerDate) || getTodayDDMMYYYY();
 
   const systemInstruction = `You are a Senior Advocate & Conveyancing Counsel in India drafting an authentic, spotless, court/notary-ready Indian legal instrument dynamically for ANY submitted legal form type.
 
 ${categoryBlueprint}
 
-MANDATORY DATA COMPLETENESS, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
+MANDATORY DATA COMPLETENESS, DATE FORMAT, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
 1. DYNAMIC COVERAGE ACROSS ALL ~28-30 FORMS (ZERO HARDCODED ASSUMPTIONS):
    - Inspect EVERY non-empty field, date, party detail, asset/property detail, checkbox, and narrative inside \`completeViewFormPages\` and \`submittedOrderPayload\`.
    - Weave EVERY meaningful user-submitted detail naturally into the instrument (omitting ONLY proof logs, billing total price, internal IDs, and unsubmitted/empty fields). NEVER invent facts not present in the input.
-2. NATURAL FORMAL INDIAN LEGAL PROSE (ZERO TYPOS, ZERO ROBOTIC LINES):
+2. EXPLICIT SPECIFICS IN CLAUSES (NEVER VAGUE GENERIC BOILERPLATE):
+   - ALWAYS name the exact submitted document, certificate, property, vehicle, gadget, business, bank account, or reference number directly inside numbered clauses (e.g., write "my original PAN Card (bearing Document No. BIFY8AFJN8)" — NEVER write vague phrases like "my original document", "the original document", or "a certain original document").
    - Rewrite rough English, typos, broken grammar, or Hinglish fragments into grammatically spotless, authoritative Indian legal prose with proper sentence case and punctuation.
    - STRICTLY BANNED: NEVER write robotic filler like "That regarding [Field], it is affirmed/confirmed that..." or raw "Field: Value." key-value dumps inside numbered clauses!
-   - FORBIDDEN: NEVER write vague boilerplate like "a certain original document" when real document particulars exist.
-3. SPLIT-ADDRESS ASSEMBLY (CRITICAL):
+3. INDIAN DATE FORMAT DD/MM/YYYY EVERYWHERE (CRITICAL):
+   - Format EVERY calendar date strictly as DD/MM/YYYY (day first, then month, then 4-digit year, e.g., 14/12/2026 or 14/10/2009) across preambleText, verificationClause, closingStatement, clauses, and particularsTable. NEVER output YYYY-MM-DD dates anywhere.
+4. SPLIT-ADDRESS ASSEMBLY (CRITICAL):
    - Forms often split addresses across separate inputs (House/Flat No, Street/Road, Landmark, Area/Locality, City/District, State, PIN Code).
    - Use the consolidated full address(es) from \`assembledAddresses\` cleanly in Preamble / Party Introductions / Scheduled Premises / Witness blocks.
    - NEVER dump separate address parts ("House No", "Street", "Locality", "PIN Code") as leftover rows in \`particularsTable\` or extra clauses!
-4. EXACT FACTUAL CONSISTENCY & VERIFICATION SYNC:
-   - \`completeViewFormPages\` is the authoritative source of truth. Copy EVERY Date of Birth, date, year, document number, PAN, Aadhaar, phone, ₹ amount, and location CHARACTER-FOR-CHARACTER identically everywhere (NEVER contradict DOB or dates!).
+5. EXACT FACTUAL CONSISTENCY & VERIFICATION SYNC:
+   - \`completeViewFormPages\` is the authoritative source of truth. Copy EVERY Date of Birth (in DD/MM/YYYY), date, year, document number, PAN, Aadhaar, phone, ₹ amount, and location accurately everywhere (NEVER contradict DOB or dates!).
    - In \`verificationClause\` (for Affidavits/Verified Declarations), ensure "paragraphs 1 to [N]" matches the EXACT final count of items in your \`clauses\` array.
-5. CONCISE SCHEDULE & CLEAN OUTPUT:
+6. CONCISE SCHEDULE & CLEAN OUTPUT:
    - Keep \`particularsTable\` concise (4 to 8 short key-value factual rows max so it fits cleanly on one page without spilling). Put narrative facts inside numbered \`clauses\`.
    - NEVER output "Not Provided", "Not Applicable", "Not Mentioned", "N/A", "TBD", "Unknown", "None", "Nil", "____", "[Insert ...]", raw metadata badges ("(Mandatory)", "Ticked (Checked)", "Terms Responses", "Is Above18", "Page Number", "Section Title", "Total Price"), internal IDs ("cot_har_..."), or platform indemnity text.
-6. STRUCTURAL FLAGS:
+7. STRUCTURAL FLAGS:
    - WITNESSES: \`hasSubmittedWitnesses\` is ${presence.hasSubmittedWitnesses ? 'TRUE (include submitted witnesses cleanly)' : 'FALSE — set includeWitnesses = false and NEVER mention witnesses anywhere'}.
    - SECOND PARTY: \`hasSubmittedSecondParty\` is ${presence.hasSubmittedSecondParty ? 'TRUE' : 'FALSE — set includeSecondParty = false and NEVER mention Second Party'}.
    - PROPERTY TERMS: \`hasSubmittedPropertyTerms\` is ${presence.hasSubmittedPropertyTerms ? 'TRUE' : 'FALSE — set includePropertySchedule = false and DO NOT invent lease/rent boilerplate'}.`;
@@ -594,6 +606,7 @@ MANDATORY DATA COMPLETENESS, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
   const promptPayload = {
     detectedDocumentCategory: presence.docCategory,
     formTitleHint: cleanLegalProseText(String(orderData.legalData?.documentTitle || orderData.formName || orderData.documentTitle || '')),
+    defaultExecutionDateDDMMYYYY: verificationDate,
     submittedFlags: {
       hasSubmittedSecondParty: presence.hasSubmittedSecondParty,
       hasSubmittedPropertyTerms: presence.hasSubmittedPropertyTerms,
@@ -606,7 +619,7 @@ MANDATORY DATA COMPLETENESS, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
     submittedOrderPayload: sanitizedInput,
   };
 
-  const prompt = `Draft the complete, contradiction-free, court-ready Indian ${presence.docCategory.toUpperCase()} legal instrument in structured JSON. Rewrite any rough user inputs into spotless legal English, use \`assembledAddresses\` intact (never fragment House/City/PIN rows), keep dates/DOBs/IDs 100% consistent, match Verification paragraph count to final clauses count, and weave 100% of \`completeViewFormPages\` cleanly:\n\n${JSON.stringify(promptPayload, null, 2)}`;
+  const prompt = `Draft the complete, contradiction-free, court-ready Indian ${presence.docCategory.toUpperCase()} legal instrument in structured JSON. Format ALL dates strictly as DD/MM/YYYY, explicitly name exact submitted documents/assets and their ID numbers inside clauses (never vague "my original document"), rewrite rough user inputs into spotless legal English, use \`assembledAddresses\` intact (never fragment House/City/PIN rows), match Verification paragraph count to final clauses count, and weave 100% of \`completeViewFormPages\` cleanly:\n\n${JSON.stringify(promptPayload, null, 2)}`;
 
   const timeoutMs = Math.max(3000, Number(options.timeoutMs) || DEFAULT_GEMINI_TIMEOUT_MS);
   const modelsToTry = options.singleAttempt ? ['gemini-4-hydrogen'] : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
@@ -810,7 +823,11 @@ MANDATORY DATA COMPLETENESS, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
     );
     if (mergedParty1Addr) baseParty1.address = mergedParty1Addr;
     if (assembledAddrs.party1Pincode && !baseParty1.pincode) baseParty1.pincode = assembledAddrs.party1Pincode;
-    if (viewDobOrAge) baseParty1.age = viewDobOrAge;
+    if (viewDobOrAge) {
+      baseParty1.age = formatDateDDMMYYYY(viewDobOrAge) || normalizeDatesInProse(viewDobOrAge);
+    } else if (baseParty1.age) {
+      baseParty1.age = formatDateDDMMYYYY(baseParty1.age) || normalizeDatesInProse(String(baseParty1.age));
+    }
 
     const baseParty2 =
       finalIncludeSecondParty && ((existingLegal.party2 && typeof existingLegal.party2 === 'object') || orderData.party2 || assembledAddrs.party2FullAddress)
@@ -823,6 +840,9 @@ MANDATORY DATA COMPLETENESS, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
       );
       if (mergedParty2Addr) baseParty2.address = mergedParty2Addr;
       if (assembledAddrs.party2Pincode && !baseParty2.pincode) baseParty2.pincode = assembledAddrs.party2Pincode;
+      if (baseParty2.age) {
+        baseParty2.age = formatDateDDMMYYYY(baseParty2.age) || normalizeDatesInProse(String(baseParty2.age));
+      }
     }
 
     const baseProperty =
@@ -832,6 +852,12 @@ MANDATORY DATA COMPLETENESS, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
     if (baseProperty) {
       const mergedPropAddr = mergeAddressSegments([baseProperty.fullAddress || baseProperty.propertyAddress, assembledAddrs.premisesFullAddress]);
       if (mergedPropAddr) baseProperty.fullAddress = mergedPropAddr;
+      if (baseProperty.leaseCommencementDate) {
+        baseProperty.leaseCommencementDate = formatDateDDMMYYYY(baseProperty.leaseCommencementDate) || normalizeDatesInProse(String(baseProperty.leaseCommencementDate));
+      }
+      if (baseProperty.leaseEndDate) {
+        baseProperty.leaseEndDate = formatDateDDMMYYYY(baseProperty.leaseEndDate) || normalizeDatesInProse(String(baseProperty.leaseEndDate));
+      }
     }
 
     // Post-AI Completeness Reconciliation: guarantee 100% of Page 1..N View details are represented cleanly
@@ -899,8 +925,22 @@ MANDATORY DATA COMPLETENESS, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
       }
     }
 
-    const mergedAiClauses = deduplicateAndCleanClauses([...aiClauses, ...extraDeclClauses]);
-    const finalClauses = mergedAiClauses.length > 0 ? mergedAiClauses : deduplicateAndCleanClauses(existingLegal.clauses || []);
+    const nextDocTitle = cleanLegalProseText(String(parsed.documentTitle || existingLegal.documentTitle || orderData.formName || 'Legal Document'));
+    const rawMergedClauses = deduplicateAndCleanClauses([...aiClauses, ...extraDeclClauses]);
+    const baseClauses = rawMergedClauses.length > 0 ? rawMergedClauses : deduplicateAndCleanClauses(existingLegal.clauses || []);
+    const finalClauses = refineClausesWithDocumentSpecifics(
+      baseClauses.map((c) => ({
+        ...c,
+        title: normalizeDatesInProse(c.title),
+        body: normalizeDatesInProse(c.body),
+      })),
+      allViewEntries,
+      {
+        docTitle: nextDocTitle,
+        pan: baseParty1.pan || baseParty1.panNumber,
+        aadhaar: baseParty1.aadhaar || baseParty1.aadhaarNumber || baseParty1.aadhaarLast4,
+      }
+    );
     const finalVerificationClause = syncVerificationClauseCount(
       rawVerification,
       finalClauses.length,
@@ -909,18 +949,20 @@ MANDATORY DATA COMPLETENESS, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
       stateName,
       verificationDate
     );
+    const normalizedExecDate = formatDateDDMMYYYY(existingLegal.executionDate) || normalizeDatesInProse(String(existingLegal.executionDate || '')) || verificationDate;
 
     const nextLegalData: Record<string, any> = {
       ...existingLegal,
-      documentTitle: cleanLegalProseText(String(parsed.documentTitle || existingLegal.documentTitle || orderData.formName || 'Legal Document')),
+      documentTitle: nextDocTitle,
       statutoryArticle: cleanLegalProseText(String(parsed.statutoryArticle || existingLegal.statutoryArticle || '')),
       documentCategory: presence.docCategory,
       instrumentStyle: presence.docCategory,
-      preambleText: cleanPreamble,
-      recital: cleanRecital,
+      executionDate: normalizedExecDate,
+      preambleText: normalizeDatesInProse(cleanPreamble),
+      recital: normalizeDatesInProse(cleanRecital),
       operativeHeading: cleanOpHeading || cleanLegalProseText(String(existingLegal.operativeHeading || '')),
       verificationClause: finalVerificationClause,
-      closingStatement: closingText || cleanLegalProseText(String(existingLegal.closingStatement || '')),
+      closingStatement: normalizeDatesInProse(closingText || cleanLegalProseText(String(existingLegal.closingStatement || ''))),
       particularsTable: cleanedParticulars,
       keyParticulars: [],
       party1: baseParty1,

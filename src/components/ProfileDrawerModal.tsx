@@ -8,18 +8,11 @@
  * 2. Cancelled — Cancelled orders
  * 3. Pending — Orders where e-Stamp is not yet attached
  * 4. Submit Request — Review queue with Cancel & Confirm (Confirm unlocks after e-Stamp upload)
- * 5. Direct Data — Verbatim untouched data received from Website 1 (paragraphs / line-by-line / raw)
  */
 
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Order } from '../types';
 import { formatDateStandard } from '../utils/dateTime';
-import {
-  getDirectDataSource,
-  buildDirectDataLines,
-  directDataLinesToPlainText,
-  stripEncryptedGarbageClient
-} from '../utils/qaPayloadUtils';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -28,12 +21,7 @@ import {
   Send,
   User,
   ChevronRight,
-  AlertCircle,
-  Database,
-  Copy,
-  Check,
-  Search,
-  FileText
+  AlertCircle
 } from 'lucide-react';
 
 export type ProfileSection =
@@ -41,8 +29,7 @@ export type ProfileSection =
   | 'confirmed'
   | 'cancelled'
   | 'pending'
-  | 'submit_request'
-  | 'direct_data';
+  | 'submit_request';
 
 interface ProfileDrawerModalProps {
   isOpen: boolean;
@@ -52,10 +39,6 @@ interface ProfileDrawerModalProps {
   onCancelOrder: (orderId: string, reason?: string) => void;
   onSelectOrderForView: (order: Order) => void;
   navTick?: number;
-}
-
-function sanitizeJsonForRawView(obj: any): any {
-  return stripEncryptedGarbageClient(obj);
 }
 
 export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
@@ -68,66 +51,12 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
   navTick = 0
 }) => {
   const [activeSection, setActiveSection] = useState<ProfileSection>('hub');
-  const [directSearch, setDirectSearch] = useState('');
-  const [selectedDirectOrderId, setSelectedDirectOrderId] = useState<string | null>(null);
-  const [directViewFormat, setDirectViewFormat] = useState<'readable' | 'raw'>('readable');
-  const [copiedDirect, setCopiedDirect] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
       setActiveSection('hub');
     }
   }, [isOpen, navTick]);
-
-  const sortedOrders = useMemo(
-    () =>
-      [...orders].sort(
-        (a, b) =>
-          (Date.parse(b.createdAt || '0') || 0) - (Date.parse(a.createdAt || '0') || 0)
-      ),
-    [orders]
-  );
-
-  const filteredDirectOrders = useMemo(() => {
-    const q = directSearch.trim().toLowerCase();
-    if (!q) return sortedOrders;
-    return sortedOrders.filter((o) => {
-      const p1 = (o.legalData?.party1?.fullName || o.clientName || '').toLowerCase();
-      return (
-        o.id.toLowerCase().includes(q) ||
-        o.formName.toLowerCase().includes(q) ||
-        p1.includes(q)
-      );
-    });
-  }, [sortedOrders, directSearch]);
-
-  const activeDirectOrder = useMemo(() => {
-    if (filteredDirectOrders.length === 0) return null;
-    if (selectedDirectOrderId) {
-      const match = filteredDirectOrders.find((o) => o.id === selectedDirectOrderId);
-      if (match) return match;
-    }
-    return filteredDirectOrders[0];
-  }, [filteredDirectOrders, selectedDirectOrderId]);
-
-  const directSource = useMemo(
-    () => (activeDirectOrder ? getDirectDataSource(activeDirectOrder) : null),
-    [activeDirectOrder]
-  );
-
-  const directLines = useMemo(
-    () => (directSource ? buildDirectDataLines(directSource) : []),
-    [directSource]
-  );
-
-  const directRawText = useMemo(() => {
-    if (!directSource) return '';
-    try {
-      return JSON.stringify(sanitizeJsonForRawView(directSource), null, 2);
-    } catch {
-      return String(directSource);
-    }
-  }, [directSource]);
 
   if (!isOpen) return null;
 
@@ -140,22 +69,7 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
   );
   const submitRequests = orders.filter((o) => o.status !== 'cancelled');
 
-  const handleCopyDirectData = async () => {
-    if (!activeDirectOrder) return;
-    const textToCopy =
-      directViewFormat === 'readable'
-        ? directDataLinesToPlainText(directLines)
-        : directRawText;
-    try {
-      await navigator.clipboard.writeText(textToCopy);
-      setCopiedDirect(true);
-      setTimeout(() => setCopiedDirect(false), 2000);
-    } catch {
-      // Clipboard API restricted
-    }
-  };
-
-  // ================= MAIN PROFILE HUB (5 FULL-WIDTH STACKED VERTICAL OPTIONS) =================
+  // ================= MAIN PROFILE HUB (4 FULL-WIDTH STACKED VERTICAL OPTIONS) =================
   if (activeSection === 'hub') {
     return (
       <div className="space-y-6 pb-16 max-w-4xl mx-auto">
@@ -187,7 +101,7 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
           </div>
         </div>
 
-        {/* 5 Vertical Stacked Full-Width Option Cards */}
+        {/* 4 Vertical Stacked Full-Width Option Cards */}
         <div className="grid grid-cols-1 gap-4">
           {/* 1. Confirmed */}
           <button
@@ -296,33 +210,6 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
             </div>
             <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-blue-600 group-hover:translate-x-0.5 transition-all shrink-0" />
           </button>
-
-          {/* 5. Direct Data */}
-          <button
-            type="button"
-            onClick={() => setActiveSection('direct_data')}
-            className="w-full text-left bg-white hover:bg-indigo-50/40 border border-slate-200 hover:border-indigo-400 rounded-2xl p-5 shadow-xs transition-all flex items-center justify-between gap-4 cursor-pointer group"
-          >
-            <div className="flex items-start gap-4 min-w-0">
-              <div className="w-11 h-11 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-600 flex items-center justify-center shrink-0">
-                <Database className="w-5 h-5" />
-              </div>
-              <div className="min-w-0 space-y-1">
-                <div className="flex items-center gap-2.5 flex-wrap">
-                  <h2 className="text-sm sm:text-base font-bold text-slate-900">
-                    Direct Data
-                  </h2>
-                  <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200">
-                    {orders.length}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-500 leading-relaxed">
-                  Inspect complete verbatim Website 1 submission payloads line-by-line or in raw format.
-                </p>
-              </div>
-            </div>
-            <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-indigo-600 group-hover:translate-x-0.5 transition-all shrink-0" />
-          </button>
         </div>
       </div>
     );
@@ -351,11 +238,6 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
       title: 'Submit Request',
       subtitle: 'Review queue with Confirm & Cancel actions',
       count: submitRequests.length
-    },
-    direct_data: {
-      title: 'Direct Data',
-      subtitle: 'Verbatim Website 1 submission data archive',
-      count: sortedOrders.length
     }
   };
 
@@ -685,196 +567,6 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
                 </div>
               );
             })
-          )}
-        </div>
-      )}
-
-      {/* ================= SECTION 5: DIRECT DATA (VERBATIM WEBSITE 1 PAYLOAD) ================= */}
-      {activeSection === 'direct_data' && (
-        <div className="space-y-4">
-          <div className="bg-slate-900 text-white rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h3 className="text-sm sm:text-base font-black tracking-tight flex items-center gap-2">
-                <Database className="w-4 h-4 text-indigo-400" />
-                <span>Direct Data — Verbatim Website 1 Submission Archive</span>
-              </h3>
-              <p className="text-xs text-slate-300 mt-0.5">
-                Displays the complete decrypted data exactly as received from Website 1
-                (paragraphs, line-by-line entries, and full original fields).
-              </p>
-            </div>
-            <span className="text-xs font-mono bg-slate-800 border border-slate-700 px-3 py-1 rounded-lg text-slate-200">
-              {sortedOrders.length} Total Orders
-            </span>
-          </div>
-
-          {sortedOrders.length === 0 ? (
-            <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center">
-              <FileText className="w-10 h-10 text-slate-300 mx-auto mb-2" />
-              <p className="text-sm font-bold text-slate-700">No Inbound Data Found</p>
-              <p className="text-xs text-slate-500 mt-1">
-                Orders received from Website 1 will appear here verbatim.
-              </p>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-              {/* Left Column: Order Picker */}
-              <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 p-3.5 shadow-2xs space-y-3">
-                <div className="relative">
-                  <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                  <input
-                    type="text"
-                    value={directSearch}
-                    onChange={(e) => setDirectSearch(e.target.value)}
-                    placeholder="Search Order ID, Name, Form..."
-                    className="w-full pl-9 pr-3 py-2 text-xs rounded-lg border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  />
-                </div>
-
-                <div className="max-h-[540px] overflow-y-auto divide-y divide-slate-100 pr-1">
-                  {filteredDirectOrders.map((ord) => {
-                    const isSelected = activeDirectOrder?.id === ord.id;
-                    const party1 = ord.legalData?.party1?.fullName || ord.clientName;
-                    return (
-                      <button
-                        key={ord.id}
-                        type="button"
-                        onClick={() => setSelectedDirectOrderId(ord.id)}
-                        className={`w-full text-left p-3 rounded-xl transition-colors cursor-pointer my-1 ${
-                          isSelected
-                            ? 'bg-indigo-50 border border-indigo-300'
-                            : 'hover:bg-slate-50 border border-transparent'
-                        }`}
-                      >
-                        <div className="text-xs font-black text-slate-900 uppercase break-words">
-                          {ord.formName}
-                        </div>
-                        <div className="font-mono text-[11px] font-bold text-indigo-600 mt-0.5">
-                          {ord.id}
-                        </div>
-                        <div className="text-[11px] text-slate-600 mt-0.5 break-words">
-                          {party1} • {formatDateStandard(ord.createdAt)}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Right Column: Verbatim Direct Data Display */}
-              {activeDirectOrder && (
-                <div className="lg:col-span-8 bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
-                  {/* Order Top Meta & View Mode Switch */}
-                  <div className="p-4 sm:p-5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <h4 className="text-sm sm:text-base font-black text-slate-900 uppercase break-words">
-                        {activeDirectOrder.formName}
-                      </h4>
-                      <p className="text-xs text-slate-500 font-mono mt-0.5">
-                        {activeDirectOrder.id} • Source: {activeDirectOrder.source || 'Website A'}
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
-                        <button
-                          type="button"
-                          onClick={() => setDirectViewFormat('readable')}
-                          className={`px-3 py-1.5 rounded-md text-xs font-bold transition-colors cursor-pointer ${
-                            directViewFormat === 'readable'
-                              ? 'bg-slate-900 text-white'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          Paragraph / Line-by-Line
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDirectViewFormat('raw')}
-                          className={`px-3 py-1.5 rounded-md text-xs font-bold transition-colors cursor-pointer ${
-                            directViewFormat === 'raw'
-                              ? 'bg-slate-900 text-white'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          Exact Raw Data
-                        </button>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={handleCopyDirectData}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 transition-colors cursor-pointer"
-                      >
-                        {copiedDirect ? (
-                          <Check className="w-3.5 h-3.5 text-emerald-600" />
-                        ) : (
-                          <Copy className="w-3.5 h-3.5" />
-                        )}
-                        <span>{copiedDirect ? 'Copied!' : 'Copy Data'}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Direct Data Content Body */}
-                  <div className="p-4 sm:p-6 max-h-[680px] overflow-y-auto">
-                    {directViewFormat === 'readable' ? (
-                      directLines.length === 0 ? (
-                        <p className="text-xs text-slate-500">
-                          No readable entries found in payload. Switch to &ldquo;Exact Raw Data&rdquo;.
-                        </p>
-                      ) : (
-                        <div className="space-y-1.5 text-sm text-slate-800">
-                          {directLines.map((line, idx) => {
-                            const padClass =
-                              (line.depth || 0) >= 2
-                                ? 'pl-4 border-l-2 border-slate-200'
-                                : '';
-                            if (line.type === 'heading') {
-                              return (
-                                <div
-                                  key={idx}
-                                  className={`pt-3 pb-1 text-xs font-black uppercase tracking-wider text-indigo-700 border-b border-slate-100 ${padClass}`}
-                                >
-                                  {line.text}
-                                </div>
-                              );
-                            }
-                            if (line.type === 'paragraph') {
-                              return (
-                                <p
-                                  key={idx}
-                                  className={`py-1.5 text-sm text-slate-900 leading-relaxed whitespace-pre-wrap break-words ${padClass}`}
-                                >
-                                  {line.text}
-                                </p>
-                              );
-                            }
-                            return (
-                              <div
-                                key={idx}
-                                className={`py-1 flex flex-col sm:flex-row sm:items-baseline gap-1 sm:gap-2 leading-relaxed ${padClass}`}
-                              >
-                                <span className="text-xs font-bold text-slate-500 shrink-0">
-                                  {line.label}:
-                                </span>
-                                <span className="text-sm font-medium text-slate-900 whitespace-pre-wrap break-words">
-                                  {line.text}
-                                </span>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )
-                    ) : (
-                      <pre className="text-xs font-mono text-slate-800 bg-slate-50 p-4 rounded-xl border border-slate-200 whitespace-pre-wrap break-words leading-relaxed">
-                        {directRawText}
-                      </pre>
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
           )}
         </div>
       )}
