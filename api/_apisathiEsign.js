@@ -10,17 +10,34 @@
 
 import crypto from 'crypto';
 
-const DEFAULT_ESIGN_CREATE_URL = 'https://apisathi.in/gw/v1/esign-create-v1';
-const DEFAULT_ESIGN_STATUS_URL = 'https://apisathi.in/gw/v1/esign-status-v1';
+const DEFAULT_ESIGN_CREATE_URL = 'https://apisathi.in/gw/v1/esign-create-v1/';
+const DEFAULT_ESIGN_STATUS_URL = 'https://apisathi.in/gw/v1/esign-status-v1/';
 
 // In-memory idempotent webhook cache (bounded LRU-style) backed by per-order persisted event IDs
 const PROCESSED_WEBHOOK_EVENTS = new Map();
 const MAX_CACHED_EVENTS = 2000;
 
+function ensureTrailingSlashForApiSathiUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return '';
+  try {
+    const parsed = new URL(clean);
+    if (/apisathi\.in$/i.test(parsed.hostname) && !parsed.pathname.endsWith('/')) {
+      parsed.pathname = `${parsed.pathname}/`;
+      return parsed.toString();
+    }
+    return parsed.toString();
+  } catch {
+    return clean;
+  }
+}
+
 export function getApiSathiConfig() {
   const apiKey = String(process.env.APISATHI_API_KEY || '').trim();
-  const createUrl = String(process.env.APISATHI_ESIGN_CREATE_URL || '').trim() || DEFAULT_ESIGN_CREATE_URL;
-  const statusUrl = String(process.env.APISATHI_ESIGN_STATUS_URL || '').trim() || DEFAULT_ESIGN_STATUS_URL;
+  const createUrl =
+    ensureTrailingSlashForApiSathiUrl(process.env.APISATHI_ESIGN_CREATE_URL) || DEFAULT_ESIGN_CREATE_URL;
+  const statusUrl =
+    ensureTrailingSlashForApiSathiUrl(process.env.APISATHI_ESIGN_STATUS_URL) || DEFAULT_ESIGN_STATUS_URL;
   const webhookSecret = String(process.env.APISATHI_WEBHOOK_SECRET || '').trim();
 
   return {
@@ -61,16 +78,153 @@ export function sanitizeExternalErrorMessage(msg, secrets = []) {
     }
   }
   clean = clean.replace(/(?:test|live|sk|key|secret)_[A-Za-z0-9_-]{6,}/gi, '[REDACTED]');
-  return clean.slice(0, 400);
+  return clean.slice(0, 600);
 }
 
-export function normalizeSignersInput(signersInput, fallbackSigner) {
+export function formatPhoneWithCountryCode(rawPhone) {
+  const raw = String(rawPhone || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('+')) {
+    const digits = raw.slice(1).replace(/\D/g, '');
+    if (digits.length >= 10 && digits.length <= 15 && !digits.startsWith('0')) {
+      return `+${digits}`;
+    }
+    return '';
+  }
+  const digitsOnly = raw.replace(/\D/g, '');
+  if (digitsOnly.length === 10) {
+    return `+91${digitsOnly}`;
+  }
+  if (digitsOnly.length === 11 && digitsOnly.startsWith('0')) {
+    return `+91${digitsOnly.slice(1)}`;
+  }
+  if (digitsOnly.length === 12 && digitsOnly.startsWith('91')) {
+    return `+${digitsOnly}`;
+  }
+  if (digitsOnly.length >= 11 && digitsOnly.length <= 15 && !digitsOnly.startsWith('0')) {
+    return `+${digitsOnly}`;
+  }
+  return '';
+}
+
+export function countPdfPagesFromBase64(cleanPdfBase64) {
+  try {
+    const buf = Buffer.from(String(cleanPdfBase64 || ''), 'base64');
+    if (!buf || buf.length < 16) return 1;
+    const latin = buf.toString('latin1');
+    const matches = latin.match(/\/Type\s*\/Page\b(?!s)/g);
+    const count = Array.isArray(matches) ? matches.length : 1;
+    return Math.max(1, Math.min(500, count || 1));
+  } catch {
+    return 1;
+  }
+}
+
+export function extractApiSathiErrorInfo(parsedBody, httpStatus, secrets = []) {
+  const errObj = parsedBody?.error && typeof parsedBody.error === 'object' ? parsedBody.error : null;
+  const codeRaw = errObj?.code || parsedBody?.code || '';
+  const errorCode = codeRaw ? sanitizeExternalErrorMessage(String(codeRaw), secrets).slice(0, 80) : undefined;
+
+  const baseMessageRaw =
+    errObj?.message ||
+    parsedBody?.message ||
+    (typeof parsedBody?.error === 'string' ? parsedBody.error : '') ||
+    parsedBody?.detail ||
+    `Upstream e-Sign gateway returned HTTP ${httpStatus}`;
+  const baseMessage = sanitizeExternalErrorMessage(baseMessageRaw, secrets);
+
+  const rawDetails =
+    errObj?.details ??
+    parsedBody?.details ??
+    errObj?.errors ??
+    parsedBody?.errors ??
+    null;
+
+  const validationDetails = [];
+  if (Array.isArray(rawDetails)) {
+    for (const item of rawDetails.slice(0, 20)) {
+      if (typeof item === 'string' && item.trim()) {
+        validationDetails.push({
+          message: sanitizeExternalErrorMessage(item, secrets)
+        });
+      } else if (item && typeof item === 'object') {
+        const rawPath = item.path || item.field || item.param || (Array.isArray(item.loc) ? item.loc.join('.') : item.loc) || '';
+        const cleanPath = rawPath ? sanitizeExternalErrorMessage(String(rawPath), secrets).slice(0, 120) : undefined;
+        const rawMsg = item.message || item.msg || item.error || item.detail || JSON.stringify(item);
+        const cleanMsg = sanitizeExternalErrorMessage(String(rawMsg), secrets);
+        validationDetails.push({
+          ...(cleanPath ? { path: cleanPath } : {}),
+          message: cleanMsg
+        });
+      }
+    }
+  } else if (rawDetails && typeof rawDetails === 'object') {
+    for (const [k, v] of Object.entries(rawDetails).slice(0, 20)) {
+      validationDetails.push({
+        path: sanitizeExternalErrorMessage(String(k), secrets).slice(0, 120),
+        message: sanitizeExternalErrorMessage(typeof v === 'string' ? v : JSON.stringify(v), secrets)
+      });
+    }
+  }
+
+  const detailsSummary = validationDetails
+    .slice(0, 5)
+    .map((d) => (d.path ? `${d.path}: ${d.message}` : d.message))
+    .join('; ');
+
+  const combinedMessage = detailsSummary && !baseMessage.includes(detailsSummary)
+    ? `${baseMessage} (${detailsSummary})`
+    : baseMessage;
+
+  return {
+    errorCode,
+    baseMessage,
+    combinedMessage: sanitizeExternalErrorMessage(combinedMessage, secrets),
+    validationDetails
+  };
+}
+
+function normalizeSingleSignCoordinates(rawCoords, signerIndex, defaultPageNum) {
+  if (Array.isArray(rawCoords) && rawCoords.length > 0) {
+    const valid = rawCoords
+      .filter((c) => c && typeof c === 'object')
+      .map((c) => {
+        const x = Number(c.x_coord ?? c.x);
+        const y = Number(c.y_coord ?? c.y);
+        const page = Math.max(1, Math.round(Number(c.page_num ?? c.page ?? defaultPageNum) || 1));
+        return {
+          x_coord: Number.isFinite(x) ? x : (signerIndex % 2 === 0 ? 80 : 340),
+          y_coord: Number.isFinite(y) ? y : 100,
+          page_num: page
+        };
+      });
+    if (valid.length > 0) return valid;
+  }
+
+  // Default non-overlapping bottom signature block coordinates on target PDF page
+  const col = signerIndex % 2;
+  const row = Math.floor(signerIndex / 2);
+  return [
+    {
+      x_coord: col === 0 ? 80 : 340,
+      y_coord: Math.max(60, 100 + row * 90),
+      page_num: Math.max(1, Math.round(Number(defaultPageNum) || 1))
+    }
+  ];
+}
+
+export function normalizeSignersInput(signersInput, fallbackSigner, options = {}) {
   const rawList = Array.isArray(signersInput) && signersInput.length > 0
     ? signersInput
     : (fallbackSigner ? [fallbackSigner] : []);
 
+  const defaultPageNum = Math.max(1, Math.round(Number(options.defaultPageNum) || 1));
+  const defaultCity = String(options.defaultCity || '').trim().slice(0, 80);
+  const defaultPurpose = String(options.defaultPurpose || '').trim().slice(0, 100);
+
   const normalized = [];
-  for (const item of rawList) {
+  for (let i = 0; i < rawList.length; i++) {
+    const item = rawList[i];
     if (!item || typeof item !== 'object') continue;
     const signerName = String(item.signer_name || item.name || item.fullName || '').trim();
     if (!signerName || /^(client|customer|n\/a|na|unknown|none|null|undefined)$/i.test(signerName)) {
@@ -78,16 +232,30 @@ export function normalizeSignersInput(signersInput, fallbackSigner) {
     }
 
     const email = String(item.signer_email || item.email || '').trim();
-    const rawPhone = String(item.signer_mobile || item.phone || item.mobile || '').trim();
-    const digitsOnly = rawPhone.replace(/\D/g, '');
-    const cleanPhone = digitsOnly.length >= 10 ? digitsOnly.slice(-10) : '';
-    const authType = String(item.signer_auth_type || 'AADHAAR').trim().toUpperCase() || 'AADHAAR';
+    const rawPhone = String(
+      item.signer_phone_number || item.signerPhoneNumber || item.signer_mobile || item.phone || item.mobile || ''
+    ).trim();
+    const formattedPhone = formatPhoneWithCountryCode(rawPhone);
+
+    const rawAuth = String(item.signer_auth_type || 'AADHAAR').trim().toUpperCase();
+    const authType = ['AADHAAR', 'WHATSAPP', 'AUTO_DSC'].includes(rawAuth) ? rawAuth : 'AADHAAR';
+
+    const city = String(item.signer_city || item.city || defaultCity || '').trim().slice(0, 80);
+    const purpose = String(item.signer_purpose || item.purpose || defaultPurpose || '').trim().slice(0, 100);
+    const signCoordinates = normalizeSingleSignCoordinates(
+      item.sign_coordinates || item.signCoordinates,
+      normalized.length,
+      defaultPageNum
+    );
 
     const entry = {
       signer_name: signerName,
+      signer_email: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : '',
+      signer_phone_number: formattedPhone,
       signer_auth_type: authType,
-      ...(email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? { signer_email: email } : {}),
-      ...(cleanPhone ? { signer_mobile: cleanPhone } : {})
+      sign_coordinates: signCoordinates,
+      ...(city ? { signer_city: city } : {}),
+      ...(purpose ? { signer_purpose: purpose } : {})
     };
     normalized.push(entry);
   }
@@ -95,19 +263,89 @@ export function normalizeSignersInput(signersInput, fallbackSigner) {
   return normalized;
 }
 
-export function buildApiSathiCreatePayload({ documentName, pdfBase64, signers }) {
+export function validateApiSathiSigners(signers) {
+  if (!Array.isArray(signers) || signers.length === 0) {
+    return {
+      ok: false,
+      errorCode: 'SIGNER_VALIDATION_ERROR',
+      error: 'At least one signer with a valid full name is required.',
+      validationDetails: [{ path: '/signers', message: 'At least one signer with a valid full name is required.' }]
+    };
+  }
+
+  const validationDetails = [];
+  signers.forEach((s, idx) => {
+    const label = s?.signer_name ? `"${s.signer_name}"` : `Signer ${idx + 1}`;
+    if (!s?.signer_name) {
+      validationDetails.push({
+        path: `/signers/${idx}/signer_name`,
+        message: `Signer ${idx + 1} full name (signer_name) is required.`
+      });
+    }
+    if (!s?.signer_email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s.signer_email)) {
+      validationDetails.push({
+        path: `/signers/${idx}/signer_email`,
+        message: `Valid email (signer_email) is required for ${label} — update email in Edit tab before sending.`
+      });
+    }
+    if (!s?.signer_phone_number || !/^\+[1-9]\d{7,14}$/.test(s.signer_phone_number)) {
+      validationDetails.push({
+        path: `/signers/${idx}/signer_phone_number`,
+        message: `Valid mobile number with country code (e.g. +919876543210) is required for ${label} — update phone in Edit tab before sending.`
+      });
+    }
+    if (!['AADHAAR', 'WHATSAPP', 'AUTO_DSC'].includes(String(s?.signer_auth_type || ''))) {
+      validationDetails.push({
+        path: `/signers/${idx}/signer_auth_type`,
+        message: `signer_auth_type must be one of AADHAAR, WHATSAPP, AUTO_DSC.`
+      });
+    }
+    if (!Array.isArray(s?.sign_coordinates) || s.sign_coordinates.length === 0) {
+      validationDetails.push({
+        path: `/signers/${idx}/sign_coordinates`,
+        message: `sign_coordinates ([{ x_coord, y_coord, page_num }]) is required for ${label}.`
+      });
+    }
+  });
+
+  if (validationDetails.length > 0) {
+    const summary = validationDetails.map((d) => `${d.path}: ${d.message}`).join('; ');
+    return {
+      ok: false,
+      errorCode: 'SIGNER_VALIDATION_ERROR',
+      error: `e-Sign signer validation failed (${summary})`,
+      validationDetails
+    };
+  }
+
+  return { ok: true };
+}
+
+export function buildApiSathiCreatePayload({ documentName, pdfBase64, signers, defaultPageNum = 1 }) {
   const cleanNameBase = String(documentName || 'Legal_Document.pdf')
     .replace(/[^a-zA-Z0-9._\-\s]/g, '_')
     .trim() || 'Legal_Document.pdf';
   const finalName = /\.pdf$/i.test(cleanNameBase) ? cleanNameBase : `${cleanNameBase}.pdf`;
   const cleanData = sanitizeBase64Pdf(pdfBase64);
 
+  const sanitizedSigners = (Array.isArray(signers) ? signers : []).map((s, idx) => ({
+    signer_name: String(s.signer_name || '').trim(),
+    signer_email: String(s.signer_email || '').trim(),
+    signer_phone_number: String(s.signer_phone_number || '').trim(),
+    signer_auth_type: ['AADHAAR', 'WHATSAPP', 'AUTO_DSC'].includes(String(s.signer_auth_type || '').toUpperCase())
+      ? String(s.signer_auth_type).toUpperCase()
+      : 'AADHAAR',
+    sign_coordinates: normalizeSingleSignCoordinates(s.sign_coordinates, idx, defaultPageNum),
+    ...(s.signer_city ? { signer_city: String(s.signer_city).trim().slice(0, 80) } : {}),
+    ...(s.signer_purpose ? { signer_purpose: String(s.signer_purpose).trim().slice(0, 100) } : {})
+  }));
+
   return {
     document: {
       name: finalName,
       data: cleanData
     },
-    signers
+    signers: sanitizedSigners
   };
 }
 
@@ -128,15 +366,20 @@ export function parseApiSathiCreateResponse(rawJson) {
     .filter((r) => r && typeof r === 'object')
     .map((r) => {
       const rawUrl = r.signing_url || r.signingUrl || r.sign_url || r.url || '';
+      const phoneVal =
+        r.signer_phone_number || r.signerPhoneNumber || r.signer_mobile || r.signerMobile || undefined;
       return {
         request_id: String(r.request_id || r.requestId || r.id || '').trim(),
         signer_name: r.signer_name || r.signerName || r.name || undefined,
         signer_email: r.signer_email || r.signerEmail || undefined,
-        signer_mobile: r.signer_mobile || r.signerMobile || undefined,
+        signer_phone_number: phoneVal,
+        signer_mobile: phoneVal,
         signing_url: isValidHttpUrl(rawUrl) ? String(rawUrl).trim() : '',
-        status: String(r.status || 'SENT').trim(),
-        signed_document_url: isValidHttpUrl(r.signed_document_url || r.signed_pdf_url || r.document_url || '')
-          ? String(r.signed_document_url || r.signed_pdf_url || r.document_url).trim()
+        status: String(r.status || r.invitation_status || 'SENT').trim(),
+        signed_document_url: isValidHttpUrl(
+          r.signed_url || r.signed_document_url || r.signed_pdf_url || r.document_url || ''
+        )
+          ? String(r.signed_url || r.signed_document_url || r.signed_pdf_url || r.document_url).trim()
           : undefined
       };
     });
@@ -192,7 +435,7 @@ export function normalizeEsignStatusString(statusVal) {
   if (/completed|signed|success|verified/.test(s)) return 'completed';
   if (/expired/.test(s)) return 'expired';
   if (/fail|reject|cancel|declin|error/.test(s)) return 'failed';
-  if (/pending|progress|initiated|waiting/.test(s)) return 'pending';
+  if (/pending|progress|initiated|waiting|gateway_opened|paused/.test(s)) return 'pending';
   return 'sent';
 }
 
@@ -207,6 +450,7 @@ export async function createApiSathiEsignRequest({
     return {
       ok: false,
       statusCode: 503,
+      errorCode: 'MISSING_API_KEY',
       error: 'e-Sign gateway key (APISATHI_API_KEY) is not configured on the server.'
     };
   }
@@ -216,15 +460,21 @@ export async function createApiSathiEsignRequest({
     return {
       ok: false,
       statusCode: 400,
+      errorCode: 'INVALID_PDF',
       error: 'Valid base64 PDF content is required for e-Sign.'
     };
   }
 
-  if (!Array.isArray(signers) || signers.length === 0) {
+  const defaultPageNum = countPdfPagesFromBase64(cleanPdf);
+  const normalizedForCheck = normalizeSignersInput(signers, null, { defaultPageNum });
+  const validation = validateApiSathiSigners(normalizedForCheck);
+  if (!validation.ok) {
     return {
       ok: false,
       statusCode: 400,
-      error: 'At least one signer with a valid name is required.'
+      errorCode: validation.errorCode,
+      error: validation.error,
+      validationDetails: validation.validationDetails
     };
   }
 
@@ -232,7 +482,8 @@ export async function createApiSathiEsignRequest({
   const payload = buildApiSathiCreatePayload({
     documentName,
     pdfBase64: cleanPdf,
-    signers
+    signers: normalizedForCheck,
+    defaultPageNum
   });
 
   const controller = new AbortController();
@@ -261,16 +512,13 @@ export async function createApiSathiEsignRequest({
     }
 
     if (!response.ok || (parsedBody && parsedBody.success === false)) {
-      const upstreamMsg =
-        parsedBody?.message ||
-        parsedBody?.error?.message ||
-        parsedBody?.error ||
-        parsedBody?.detail ||
-        `Upstream e-Sign gateway returned HTTP ${response.status}`;
+      const errInfo = extractApiSathiErrorInfo(parsedBody, response.status, [cfg.apiKey, cfg.webhookSecret]);
       return {
         ok: false,
         statusCode: response.status >= 400 && response.status < 600 ? response.status : 502,
-        error: sanitizeExternalErrorMessage(upstreamMsg, [cfg.apiKey, cfg.webhookSecret]),
+        errorCode: errInfo.errorCode,
+        error: errInfo.combinedMessage,
+        validationDetails: errInfo.validationDetails,
         idempotencyKey: reqIdempotencyKey
       };
     }
@@ -280,6 +528,7 @@ export async function createApiSathiEsignRequest({
       return {
         ok: false,
         statusCode: 502,
+        errorCode: 'MISSING_SIGNING_URL',
         error: 'e-Sign gateway did not return a signing_url.',
         idempotencyKey: reqIdempotencyKey
       };
@@ -296,6 +545,7 @@ export async function createApiSathiEsignRequest({
     return {
       ok: false,
       statusCode: isAbort ? 504 : 502,
+      errorCode: isAbort ? 'TIMEOUT' : 'NETWORK_ERROR',
       error: sanitizeExternalErrorMessage(
         isAbort ? 'e-Sign gateway request timed out.' : err?.message || 'Network error reaching e-Sign gateway.',
         [cfg.apiKey, cfg.webhookSecret]
@@ -313,6 +563,7 @@ export async function fetchApiSathiEsignStatus(requestId) {
     return {
       ok: false,
       statusCode: 503,
+      errorCode: 'MISSING_API_KEY',
       error: 'e-Sign gateway key (APISATHI_API_KEY) is not configured on the server.'
     };
   }
@@ -322,6 +573,7 @@ export async function fetchApiSathiEsignStatus(requestId) {
     return {
       ok: false,
       statusCode: 400,
+      errorCode: 'INVALID_REQUEST',
       error: 'Signer request_id is required to check e-Sign status.'
     };
   }
@@ -352,23 +604,23 @@ export async function fetchApiSathiEsignStatus(requestId) {
     }
 
     if (!response.ok || (parsedBody && parsedBody.success === false)) {
-      const upstreamMsg =
-        parsedBody?.message ||
-        parsedBody?.error?.message ||
-        parsedBody?.error ||
-        parsedBody?.detail ||
-        `Status check failed with HTTP ${response.status}`;
+      const errInfo = extractApiSathiErrorInfo(parsedBody, response.status, [cfg.apiKey, cfg.webhookSecret]);
       return {
         ok: false,
         statusCode: response.status >= 400 && response.status < 600 ? response.status : 502,
-        error: sanitizeExternalErrorMessage(upstreamMsg, [cfg.apiKey, cfg.webhookSecret])
+        errorCode: errInfo.errorCode,
+        error: errInfo.combinedMessage,
+        validationDetails: errInfo.validationDetails
       };
     }
 
     const root = parsedBody && typeof parsedBody === 'object' ? parsedBody : {};
     const dataObj = root.data && typeof root.data === 'object' ? root.data : root;
-    const rawStatus = String(dataObj.status || root.status || '').trim();
+    const isSignedBool = Boolean(dataObj.signed === true || root.signed === true);
+    const rawStatus = String(dataObj.status || root.status || (isSignedBool ? 'SUCCESS' : '')).trim();
     const signedPdfCandidates = [
+      dataObj.signed_url,
+      root.signed_url,
       dataObj.signed_document_url,
       dataObj.signed_pdf_url,
       dataObj.signedDocumentUrl,
@@ -385,7 +637,7 @@ export async function fetchApiSathiEsignStatus(requestId) {
       statusCode: 200,
       request_id: String(dataObj.request_id || root.request_id || cleanReqId).trim(),
       rawStatus: rawStatus || 'PENDING',
-      normalizedStatus: normalizeEsignStatusString(rawStatus),
+      normalizedStatus: isSignedBool ? 'completed' : normalizeEsignStatusString(rawStatus),
       signedPdfUrl,
       signingUrl: isValidHttpUrl(dataObj.signing_url || root.signing_url)
         ? String(dataObj.signing_url || root.signing_url).trim()
@@ -396,6 +648,7 @@ export async function fetchApiSathiEsignStatus(requestId) {
     return {
       ok: false,
       statusCode: isAbort ? 504 : 502,
+      errorCode: isAbort ? 'TIMEOUT' : 'NETWORK_ERROR',
       error: sanitizeExternalErrorMessage(
         isAbort ? 'e-Sign status request timed out.' : err?.message || 'Unable to query e-Sign status.',
         [cfg.apiKey, cfg.webhookSecret]

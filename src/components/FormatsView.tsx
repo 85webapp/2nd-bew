@@ -134,43 +134,68 @@ async function getFinalOverlaidPdfBase64(order: Order): Promise<string> {
   return await blobToBase64(pdfBlob);
 }
 
+function formatClientPhoneWithCountryCode(rawPhone: string): string {
+  const raw = rawPhone.trim();
+  if (!raw) return '';
+  if (raw.startsWith('+')) {
+    const digits = raw.slice(1).replace(/\D/g, '');
+    return digits.length >= 10 && digits.length <= 15 && !digits.startsWith('0') ? `+${digits}` : '';
+  }
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length === 10) return `+91${digits}`;
+  if (digits.length === 11 && digits.startsWith('0')) return `+91${digits.slice(1)}`;
+  if (digits.length === 12 && digits.startsWith('91')) return `+${digits}`;
+  if (digits.length >= 11 && digits.length <= 15 && !digits.startsWith('0')) return `+${digits}`;
+  return raw;
+}
+
 function buildSignersPayload(order: Order) {
   const p1 = order.legalData?.party1;
   const reg = order.registrationData;
   const name1 = toSafeString(p1?.fullName || reg?.applicantName || order.clientName).trim();
   const email1 = toSafeString(p1?.email || reg?.email || order.clientEmail).trim();
-  const phone1 = toSafeString(p1?.phone || reg?.contactNumber || order.clientPhone).trim();
+  const phone1 = formatClientPhoneWithCountryCode(
+    toSafeString(p1?.phone || reg?.contactNumber || order.clientPhone)
+  );
+  const city = toSafeString(order.state || order.legalData?.state).trim().slice(0, 80);
+  const purpose = toSafeString(order.formName || order.legalData?.documentTitle).trim().slice(0, 100);
 
   const signers: Array<{
-    name: string;
-    email?: string;
-    phone?: string;
-    signer_auth_type: string;
+    signer_name: string;
+    signer_email?: string;
+    signer_phone_number?: string;
+    signer_auth_type: 'AADHAAR' | 'WHATSAPP' | 'AUTO_DSC';
+    signer_city?: string;
+    signer_purpose?: string;
   }> = [];
 
   if (name1) {
     signers.push({
-      name: name1,
-      ...(email1 ? { email: email1 } : {}),
-      ...(phone1 ? { phone: phone1 } : {}),
-      signer_auth_type: 'AADHAAR'
+      signer_name: name1,
+      ...(email1 ? { signer_email: email1 } : {}),
+      ...(phone1 ? { signer_phone_number: phone1 } : {}),
+      signer_auth_type: 'AADHAAR',
+      ...(city ? { signer_city: city } : {}),
+      ...(purpose ? { signer_purpose: purpose } : {})
     });
   }
 
   const p2 = order.legalData?.party2;
   const name2 = toSafeString(p2?.fullName).trim();
   const email2 = toSafeString(p2?.email).trim();
-  const phone2 = toSafeString(p2?.phone).trim();
+  const phone2 = formatClientPhoneWithCountryCode(toSafeString(p2?.phone));
   if (
     name2 &&
     !/^(second party|none|n\/a|na|unknown|not provided)$/i.test(name2) &&
     (email2 || phone2)
   ) {
     signers.push({
-      name: name2,
-      ...(email2 ? { email: email2 } : {}),
-      ...(phone2 ? { phone: phone2 } : {}),
-      signer_auth_type: 'AADHAAR'
+      signer_name: name2,
+      ...(email2 ? { signer_email: email2 } : {}),
+      ...(phone2 ? { signer_phone_number: phone2 } : {}),
+      signer_auth_type: 'AADHAAR',
+      ...(city ? { signer_city: city } : {}),
+      ...(purpose ? { signer_purpose: purpose } : {})
     });
   }
 
@@ -204,7 +229,9 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
   const [isSending, setIsSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [sendErrorDetails, setSendErrorDetails] = useState<Array<{ path?: string; message: string }>>([]);
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [statusErrorDetails, setStatusErrorDetails] = useState<Array<{ path?: string; message: string }>>([]);
   const [refreshingOrderId, setRefreshingOrderId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [sentNotice, setSentNotice] = useState<{
@@ -295,6 +322,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
 
   const handleToggleSelect = (orderId: string) => {
     setSendError(null);
+    setSendErrorDetails([]);
     setSelectedOrderId((prev) => (prev === orderId ? null : orderId));
   };
 
@@ -302,6 +330,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
     if (!selectedOrder || isSending) return;
     setIsSending(true);
     setSendError(null);
+    setSendErrorDetails([]);
 
     try {
       const signers = buildSignersPayload(selectedOrder);
@@ -343,7 +372,12 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
       }
 
       if (!resp.ok || !json?.success) {
-        throw new Error(json?.error || `Failed to send document to e-Sign (HTTP ${resp.status})`);
+        const details = Array.isArray(json?.details) ? json.details : [];
+        if (details.length > 0) {
+          setSendErrorDetails(details);
+        }
+        const codePrefix = json?.errorCode ? `[${json.errorCode}] ` : '';
+        throw new Error(`${codePrefix}${json?.error || `Failed to send document to e-Sign (HTTP ${resp.status})`}`);
       }
 
       if (json.order && onUpdateOrder) {
@@ -376,6 +410,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
     }
     setRefreshingOrderId(order.id);
     setStatusError(null);
+    setStatusErrorDetails([]);
 
     try {
       const resp = await fetch('/api/esign?action=status', {
@@ -390,7 +425,12 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
       });
       const json = await resp.json().catch(() => null);
       if (!resp.ok || !json?.success) {
-        throw new Error(json?.error || `Failed to check status (HTTP ${resp.status})`);
+        const details = Array.isArray(json?.details) ? json.details : [];
+        if (details.length > 0) {
+          setStatusErrorDetails(details);
+        }
+        const codePrefix = json?.errorCode ? `[${json.errorCode}] ` : '';
+        throw new Error(`${codePrefix}${json?.error || `Failed to check status (HTTP ${resp.status})`}`);
       }
       if (json.order && onUpdateOrder) {
         onUpdateOrder(json.order);
@@ -579,9 +619,25 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
       {esignTab === 'send' && (
         <>
           {sendError && (
-            <div className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 flex items-center gap-2 text-xs text-red-800 font-semibold">
-              <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-              <span>{sendError}</span>
+            <div className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-xs text-red-800 space-y-2">
+              <div className="flex items-start gap-2 font-semibold">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <span className="break-words">{sendError}</span>
+              </div>
+              {sendErrorDetails.length > 0 && (
+                <ul className="pl-6 space-y-1 text-[11px] font-medium text-red-900 list-disc">
+                  {sendErrorDetails.map((d, idx) => (
+                    <li key={idx} className="break-words">
+                      {d.path && (
+                        <code className="font-mono bg-red-100/90 text-red-900 px-1.5 py-0.5 rounded mr-1.5">
+                          {d.path}
+                        </code>
+                      )}
+                      <span>{d.message}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           )}
 
@@ -796,9 +852,25 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
       {esignTab === 'status' && (
         <>
           {statusError && (
-            <div className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 flex items-center gap-2 text-xs text-red-800 font-semibold">
-              <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-              <span>{statusError}</span>
+            <div className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-xs text-red-800 space-y-2">
+              <div className="flex items-start gap-2 font-semibold">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <span className="break-words">{statusError}</span>
+              </div>
+              {statusErrorDetails.length > 0 && (
+                <ul className="pl-6 space-y-1 text-[11px] font-medium text-red-900 list-disc">
+                  {statusErrorDetails.map((d, idx) => (
+                    <li key={idx} className="break-words">
+                      {d.path && (
+                        <code className="font-mono bg-red-100/90 text-red-900 px-1.5 py-0.5 rounded mr-1.5">
+                          {d.path}
+                        </code>
+                      )}
+                      <span>{d.message}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           )}
 

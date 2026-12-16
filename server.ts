@@ -52,7 +52,9 @@ import {
   getApiSathiConfig,
   isValidHttpUrl,
   sanitizeBase64Pdf,
+  countPdfPagesFromBase64,
   normalizeSignersInput,
+  validateApiSathiSigners,
   createApiSathiEsignRequest,
   fetchApiSathiEsignStatus,
   verifyApiSathiWebhookSignature,
@@ -3109,19 +3111,6 @@ async function handleSendToEsign(req: Request, res: Response) {
     const forceResend = Boolean(body.forceResend);
     const idempotencyKey = String(body.idempotencyKey || '').trim() || crypto.randomUUID();
 
-    const fallbackSigner = body.signer || {
-      name: body.name || body.signerName || body.order?.legalData?.party1?.fullName || body.order?.clientName,
-      email: body.email || body.signerEmail || body.order?.legalData?.party1?.email || body.order?.clientEmail,
-      phone: body.phone || body.signerPhone || body.order?.legalData?.party1?.phone || body.order?.clientPhone
-    };
-    const normalizedSigners = normalizeSignersInput(body.signers, fallbackSigner);
-    if (normalizedSigners.length === 0) {
-      return res.status(400).json({
-        success: false,
-        error: 'At least one signer with a valid full name is required.'
-      });
-    }
-
     let existingOrder = orderId ? await findOrderForEsignServer({ orderId }) : null;
     if (!existingOrder && body.order && typeof body.order === 'object') {
       existingOrder = body.order;
@@ -3179,6 +3168,27 @@ async function handleSendToEsign(req: Request, res: Response) {
       });
     }
 
+    const fallbackSigner = body.signer || {
+      name: body.name || body.signerName || existingOrder?.legalData?.party1?.fullName || existingOrder?.clientName,
+      email: body.email || body.signerEmail || existingOrder?.legalData?.party1?.email || existingOrder?.clientEmail,
+      phone: body.phone || body.signerPhone || existingOrder?.legalData?.party1?.phone || existingOrder?.clientPhone
+    };
+    const defaultPageNum = countPdfPagesFromBase64(cleanPdf);
+    const normalizedSigners = normalizeSignersInput(body.signers, fallbackSigner, {
+      defaultPageNum,
+      defaultCity: existingOrder?.state || body.order?.state || '',
+      defaultPurpose: existingOrder?.formName || body.documentName || ''
+    });
+    const signerCheck = validateApiSathiSigners(normalizedSigners);
+    if (!signerCheck.ok) {
+      return res.status(400).json({
+        success: false,
+        errorCode: signerCheck.errorCode,
+        error: signerCheck.error,
+        details: signerCheck.validationDetails
+      });
+    }
+
     const documentName = String(
       body.documentName ||
         body.formName ||
@@ -3196,7 +3206,11 @@ async function handleSendToEsign(req: Request, res: Response) {
     if (!gatewayRes.ok) {
       return res.status(gatewayRes.statusCode || 502).json({
         success: false,
-        error: gatewayRes.error || 'Failed to initiate e-Sign request'
+        error: gatewayRes.error || 'Failed to initiate e-Sign request',
+        ...(gatewayRes.errorCode ? { errorCode: gatewayRes.errorCode } : {}),
+        ...(Array.isArray(gatewayRes.validationDetails) && gatewayRes.validationDetails.length > 0
+          ? { details: gatewayRes.validationDetails }
+          : {})
       });
     }
 
@@ -3213,7 +3227,7 @@ async function handleSendToEsign(req: Request, res: Response) {
       rawStatus: gatewayRes.rawStatus || 'SENT',
       signerName: normalizedSigners[0]?.signer_name,
       signerEmail: normalizedSigners[0]?.signer_email,
-      signerPhone: normalizedSigners[0]?.signer_mobile,
+      signerPhone: normalizedSigners[0]?.signer_phone_number,
       requests: gatewayRes.requests,
       sentAt: nowIso,
       initiatedAt: nowIso,
@@ -3410,11 +3424,15 @@ async function handleEsignStatus(req: Request, res: Response) {
       });
     }
 
-    const statusRes = await fetchApiSathiEsignStatus(targetReqId);
+    const statusRes: any = await fetchApiSathiEsignStatus(targetReqId);
     if (!statusRes.ok) {
       return res.status(statusRes.statusCode || 502).json({
         success: false,
-        error: statusRes.error || 'Failed to check e-Sign status'
+        error: statusRes.error || 'Failed to check e-Sign status',
+        ...(statusRes.errorCode ? { errorCode: statusRes.errorCode } : {}),
+        ...(Array.isArray(statusRes.validationDetails) && statusRes.validationDetails.length > 0
+          ? { details: statusRes.validationDetails }
+          : {})
       });
     }
 

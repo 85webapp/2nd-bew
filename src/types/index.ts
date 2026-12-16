@@ -244,6 +244,7 @@ export interface Order {
       request_id: string;
       signer_name?: string;
       signer_email?: string;
+      signer_phone_number?: string;
       signer_mobile?: string;
       signing_url?: string;
       status?: string;
