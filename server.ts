@@ -3102,7 +3102,7 @@ function isValidPdfBase64Server(cleanB64: string): boolean {
 }
 
 // Live API Sathi e-Sign Creation Route
-app.post('/api/send-to-esign', async (req: Request, res: Response) => {
+async function handleSendToEsign(req: Request, res: Response) {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const orderId = String(body.orderId || body.order?.id || '').trim();
@@ -3266,7 +3266,9 @@ app.post('/api/send-to-esign', async (req: Request, res: Response) => {
       error: 'Unable to send document for e-Sign at this moment.'
     });
   }
-});
+}
+
+app.post('/api/send-to-esign', handleSendToEsign);
 
 // API Sathi Webhook Receiver (HMAC-SHA256 Verified + Idempotent)
 app.post('/api/esign-webhook', async (req: Request, res: Response) => {
@@ -3381,7 +3383,7 @@ app.post('/api/esign-webhook', async (req: Request, res: Response) => {
 });
 
 // Live e-Sign Status Check Route (uses signer request_id)
-app.post('/api/esign-status', async (req: Request, res: Response) => {
+async function handleEsignStatus(req: Request, res: Response) {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const orderId = String(body.orderId || body.order?.id || '').trim();
@@ -3478,6 +3480,31 @@ app.post('/api/esign-status', async (req: Request, res: Response) => {
       error: 'Unable to check e-Sign status right now.'
     });
   }
+}
+
+app.post('/api/esign-status', handleEsignStatus);
+
+// Unified /api/esign action dispatcher (mirrors Vercel /api/esign.js consolidated endpoint)
+app.all('/api/esign', async (req: Request, res: Response) => {
+  const action = String(req.query?.action || req.body?.action || '').trim().toLowerCase();
+  if (action === 'send') {
+    if (req.method !== 'POST') return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+    return handleSendToEsign(req, res);
+  }
+  if (action === 'status') {
+    if (req.method !== 'POST') return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+    return handleEsignStatus(req, res);
+  }
+  if (action === 'render-pdf') {
+    if (req.method !== 'GET' && req.method !== 'POST') {
+      return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+    }
+    return handleRenderPdf(req, res);
+  }
+  return res.status(400).json({
+    success: false,
+    error: 'Valid e-Sign action ("send", "status", or "render-pdf") is required.'
+  });
 });
 
 // Aadhaar e-Sign API trigger endpoint (legacy alias preserved cleanly)

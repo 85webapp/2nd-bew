@@ -13,6 +13,18 @@
   ],
   "rewrites": [
     {
+      "source": "/api/send-to-esign",
+      "destination": "/api/esign?action=send"
+    },
+    {
+      "source": "/api/esign-status",
+      "destination": "/api/esign?action=status"
+    },
+    {
+      "source": "/api/documents/render-pdf",
+      "destination": "/api/esign?action=render-pdf"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/$1"
     },

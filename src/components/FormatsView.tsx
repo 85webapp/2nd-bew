@@ -111,10 +111,11 @@ async function getFinalOverlaidPdfBase64(order: Order): Promise<string> {
     }
   }
 
-  const renderRes = await fetch('/api/documents/render-pdf', {
+  const renderRes = await fetch('/api/esign?action=render-pdf', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
+      action: 'render-pdf',
       orderId: order.id,
       overlay: true,
       order
@@ -311,10 +312,11 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
       const pdfBase64 = await getFinalOverlaidPdfBase64(selectedOrder);
       const docName = `${toSafeString(selectedOrder.formName, 'Legal_Document')}_${selectedOrder.id}.pdf`;
 
-      const resp = await fetch('/api/send-to-esign', {
+      const resp = await fetch('/api/esign?action=send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          action: 'send',
           orderId: selectedOrder.id,
           documentName: docName,
           pdfBase64,
@@ -376,10 +378,11 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
     setStatusError(null);
 
     try {
-      const resp = await fetch('/api/esign-status', {
+      const resp = await fetch('/api/esign?action=status', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          action: 'status',
           orderId: order.id,
           requestId: reqId,
           order
