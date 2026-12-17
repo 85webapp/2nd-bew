@@ -19,6 +19,7 @@ import {
   dedupeLocationRepeats,
   deduplicateAndCleanClauses,
   entrySignature,
+  extractCityFromAddress,
   findAuthoritativeViewField,
   formatDateDDMMYYYY,
   formatPersonProperName,
@@ -39,12 +40,13 @@ import {
   shouldDiscardPrebuiltPreamble,
   syncVerificationClauseCount,
   synthesizeNaturalClauseFromEntry,
+  VIEW_CORE_PERSON_PROP_NORMS,
   ViewQaEntry
 } from '../utils/legalDocumentHelpers';
 import { extractOrderQaDocument } from '../utils/qaPayloadUtils';
 
 const DEFAULT_GEMINI_TIMEOUT_MS = 30000;
-export const CURRENT_AI_DRAFT_VERSION = 7;
+export const CURRENT_AI_DRAFT_VERSION = 8;
 
 export type AiDraftErrorCode =
   | 'MISSING_API_KEY'
@@ -473,14 +475,14 @@ function buildCategoryBlueprintInstruction(category: LegalDocumentCategory): str
 - Dynamically infer the exact Indian Affidavit style directly from the form title and submitted View pages (e.g., Name Change, Address Proof, DOB Correction, Educational Gap, Lost Document, Income/Residence, Anti-Ragging, Single Girl Child, Signature Mismatch, General Sworn Affidavit).
 - documentTitle: Formal uppercase Affidavit title reflecting the exact submitted purpose.
 - statutoryArticle: Relevant Indian statute/reference if applicable (e.g., "Indian Oaths Act, 1969 • Art. 4 Indian Stamp Act").
-- preambleText: Authentic first-person Deponent opening weaving ALL non-empty personal/identity fields and full assembled residential address with EXACT character-for-character DOB/Age/PAN/Aadhaar fidelity: "I, [Full Name], [S/o|D/o|W/o Father/Husband Name], [Date of Birth / aged ...], [residing at complete assembled address], do hereby solemnly affirm and declare on oath at [Place], [State] on this [Date] as under:"
+- preambleText: Authentic first-person Deponent opening weaving ALL non-empty personal/identity fields and full assembled residential address with EXACT character-for-character DOB/Age/PAN/Aadhaar fidelity (do NOT repeat Verification Place/Date in preambleText): "I, [Full Name], [S/o|D/o|W/o Father/Husband Name], [Date of Birth: DD/MM/YYYY or aged ...], [residing at complete assembled address], do hereby solemnly affirm and declare on oath as under:"
 - recital: "" (or concise 1-line background only if needed).
 - operativeHeading: "SOLEMN STATEMENTS ON OATH:"
-- clauses: Crisp numbered first-person paragraphs starting naturally with "That I ..." / "That ..." weaving 100% of every non-empty substantive detail submitted across ALL View pages into polished, authoritative Indian legal English.
+- clauses: Crisp numbered first-person paragraphs starting naturally with "That I ..." / "That ..." weaving 100% of every non-empty substantive detail submitted across ALL View pages into polished, authoritative Indian legal English (NEVER create clauses for Stamp Duty Paid By, Stamp Duty Value, State, or Order IDs; NEVER add leading numbers like "1. " inside title or body).
   • FORBIDDEN: NEVER write robotic template lines ("That regarding [Field], it is confirmed/affirmed that..."), vague placeholders ("a certain original document"), or unedited typos/Hinglish!
-- particularsTable: Concise, scannable summary of 4 to 7 short core factual pairs ONLY (e.g. Lost Document / Old Name / New Name / Document Number / Dates / Submitting Authority) — NEVER repeat Deponent Name/DOB/Father/Address/Verification City, NEVER dump split address pieces ("House No", "Street", "City", "PIN"), and NEVER put narrative paragraphs inside table cells.
-- verificationClause: MANDATORY — "VERIFICATION: Verified at [City/Place] on this [Date] that the contents of paragraphs 1 to [N] of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom." where [N] EXACTLY equals the count of clauses generated.
-- closingStatement: "Solemnly affirmed and signed by the Deponent at [Place] on [Date]."
+- particularsTable: Concise, scannable summary of 4 to 7 short core factual pairs ONLY (e.g. Lost Document / Old Name / New Name / Document Number / Dates / Submitting Authority) — NEVER repeat Deponent Name/DOB/Father/Address/Verification City/Stamp Duty Paid By, NEVER dump split address pieces ("House No", "Street", "City", "PIN"), and NEVER put narrative paragraphs inside table cells.
+- verificationClause: MANDATORY — "VERIFICATION: Verified at [City, State] on this [DD/MM/YYYY] that the contents of paragraphs 1 to [N] of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom." where [N] EXACTLY equals the count of clauses generated.
+- closingStatement: "Solemnly affirmed and signed by the Deponent." (do NOT repeat Place/Date already stated in verificationClause).
 - includeSecondParty MUST be false.`;
 
     case 'noc':
@@ -596,11 +598,21 @@ export async function structureLegalDraftWithGemini(
     /\bdate\s*of\s*birth\b/i, /\bdob\b/i, /\bbirth\s*date\b/i,
     /^age$/i, /^ageordob$/i, /\bdeponent.*age\b/i
   ]);
+  const viewRelativeName = findAuthoritativeViewField(allViewEntries, [
+    /father.*husband.*name/i, /father.*name/i, /husband.*name/i, /^relativename$/i
+  ]);
   const stateName = formatPersonProperName(cleanLegalProseText(String(orderData.legalData?.state || orderData.state || 'Delhi'))) || 'Delhi';
+  const candidateAddr = assembledAddrs.party1FullAddress || orderData.legalData?.party1?.address || orderData.party1?.address || '';
+  const extractedCity = extractCityFromAddress(candidateAddr, stateName);
   const rawVerPlace =
     findAuthoritativeViewField(allViewEntries, [/verification\s*(?:city|place)/i]) ||
     cleanLegalProseText(String(orderData.legalData?.executionPlace || ''));
-  const verificationPlace = formatPersonProperName(rawVerPlace) || stateName || 'New Delhi';
+  const cleanedRawVerPlace = formatPersonProperName(rawVerPlace);
+  const verificationPlace =
+    (cleanedRawVerPlace && normKey(cleanedRawVerPlace) !== normKey(stateName) ? cleanedRawVerPlace : '') ||
+    extractedCity ||
+    stateName ||
+    'New Delhi';
   const formattedExecLoc = formatPlaceAndState(verificationPlace, stateName, 'comma');
   const rawVerDate =
     findAuthoritativeViewField(allViewEntries, [/verification\s*date/i]) ||
@@ -837,14 +849,32 @@ MANDATORY DATA COMPLETENESS, GRAMMAR, SPELLING, CAPITALIZATION & PLACE RULES:
     const finalIncludePropertySchedule = presence.hasSubmittedPropertyTerms && parsed.includePropertySchedule !== false;
 
     let closingText = polishUserSubmittedProse(typeof parsed.closingStatement === 'string' ? parsed.closingStatement : '');
-    if (!finalIncludeWitnesses && /witness/i.test(closingText) && !/IN WITNESS WHEREOF/i.test(closingText)) {
+    if (presence.docCategory === 'affidavit') {
+      closingText = 'Solemnly affirmed and signed by the Deponent.';
+    } else if (!finalIncludeWitnesses && /witness/i.test(closingText) && !/IN WITNESS WHEREOF/i.test(closingText)) {
       closingText = '';
     } else if (!finalIncludeWitnesses) {
       closingText = closingText.replace(/\s*in the presence of the (?:following )?witnesses(?:\s*named\s*below)?\s*:?/gi, '').trim();
     }
 
     let cleanPreamble = polishUserSubmittedProse(String(parsed.preambleText || ''));
-    if (shouldDiscardPrebuiltPreamble(cleanPreamble, viewDobOrAge, false)) {
+    if (presence.docCategory === 'affidavit' && cleanPreamble) {
+      cleanPreamble = cleanPreamble
+        .replace(/\bdeclare\s+on\s+oath\s+at\s+[^,]+(?:,\s*[^,]+)?\s+on\s+this\s+\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}\s+as\s+under\s*:?$/i, 'declare on oath as under:')
+        .trim();
+    }
+    const expectedP1Addr = mergeAddressSegments([
+      existingLegal.party1?.address || existingLegal.party1?.fullAddress || orderData.party1?.address,
+      assembledAddrs.party1FullAddress
+    ]);
+    const expectedRelName = viewRelativeName || existingLegal.party1?.relativeName || existingLegal.party1?.fatherName || orderData.party1?.relativeName || '';
+    if (
+      shouldDiscardPrebuiltPreamble(cleanPreamble, viewDobOrAge, false, {
+        relativeName: expectedRelName,
+        address: expectedP1Addr,
+        fullName: existingLegal.party1?.fullName || orderData.clientName || ''
+      })
+    ) {
       cleanPreamble = '';
     }
 
@@ -933,6 +963,9 @@ MANDATORY DATA COMPLETENESS, GRAMMAR, SPELLING, CAPITALIZATION & PLACE RULES:
 
     for (const entry of allViewEntries) {
       if (assembledAddrs.consumedEntrySignatures.has(entrySignature(entry))) continue;
+      if (VIEW_CORE_PERSON_PROP_NORMS.has(normKey(entry.key)) || VIEW_CORE_PERSON_PROP_NORMS.has(normKey(entry.question))) {
+        continue;
+      }
       if (isViewEntryCoveredInText(entry, searchableText, searchableNorm)) continue;
 
       if (entry.kind === 'declaration') {

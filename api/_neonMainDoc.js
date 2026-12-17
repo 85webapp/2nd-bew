@@ -846,14 +846,31 @@ export function mapNeonOrderRowToOrder(r) {
       extractFieldFromNestedContainers(allSearchContainers, /^(stamp.?duty.?paid.?by|stamp.?paid.?by|cost.?paid.?by|paid.?by)$/i)
     ) || undefined;
 
-  const rawDutyVal =
-    r.stamp_duty_value ??
-    p.stampDutyValue ??
-    p.stampDutyAmount ??
-    b1.stampDutyValue ??
-    b1.stampDutyAmount ??
-    extractFieldFromNestedContainers(allSearchContainers, /^(stamp.?duty.?value|stamp.?duty.?amount|stamp.?paper.?value|stamp.?duty)$/i);
-  const parsedDuty = Number(String(rawDutyVal ?? '0').replace(/[^0-9.]/g, '')) || 0;
+  const dutyCandidates = [
+    r.stamp_duty_value,
+    p.stampDutyValue,
+    p.stampDutyAmount,
+    p.stampPaperValue,
+    p.stampValue,
+    p.stampDuty,
+    pLegal?.stampDutyAmount,
+    pLegal?.stampDutyValue,
+    b1.stampDutyValue,
+    b1.stampDutyAmount,
+    b1.stampPaperValue,
+    b1.stampValue,
+    b1.stampDuty,
+    extractFieldFromNestedContainers(allSearchContainers, /^(stamp.?duty.?value|stamp.?duty.?amount|stamp.?paper.?value|stamp.?value|stamp.?duty)$/i)
+  ];
+  let parsedDuty = 0;
+  for (const cand of dutyCandidates) {
+    if (cand === undefined || cand === null || cand === '') continue;
+    const n = Number(String(cand).replace(/[^0-9.]/g, ''));
+    if (Number.isFinite(n) && n > 0) {
+      parsedDuty = n;
+      break;
+    }
+  }
 
   const p1Address = pickNonGenericName(
     rLegal?.party1?.address,

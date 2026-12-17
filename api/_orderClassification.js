@@ -42,30 +42,33 @@ const LEGAL_TITLE_PATTERNS = [
   /single\s*child/i,
   /फर्स्ट\s*चाइल्ड/,
   /brand\s*sponsor/i,
+  /sponsor(?:ship)?\s*(?:&|and)\s*promotion/i,
   /influencer\s*collab/i,
   /content\s*right/i,
   /contractor\s*right/i,
   /copyright\s*transfer/i,
   /freelanc/i,
+  /client\s*service\s*contract/i,
   /non[\s-]*disclosure/i,
   /\bnda\b/i,
   /video\s*\/?\s*audio\s*release/i,
   /audio\s*\/?\s*video\s*release/i,
+  /release\s*form/i,
   /landlord\s*noc/i,
-  /noc\s*for\s*(gst|business)/i,
-  /11th?\s*month\s*rent/i,
+  /noc\s*for\s*(?:gst|business|commercial)/i,
+  /11(?:th)?\s*month\s*rent/i,
   /rent(al)?\s*agreement/i,
   /sublease\s*agreement/i,
   /proprietorship\s*declaration/i,
-  /founder\s*(and|&)\s*co[\s-]*founder/i,
-  /vendor\s*(and|&)\s*supplier/i,
-  /equipment\s*(and|&)\s*machinery/i,
+  /founder\s*(?:and|&)\s*co[\s-]*founder/i,
+  /vendor\s*(?:and|&)\s*supplier/i,
+  /equipment\s*(?:and|&)\s*machinery/i,
   /machinery\s*lease/i,
   /partnership\s*deed/i,
-  /job\s*work\s*(and|&)\s*manufacturing/i,
-  /software\s*(and|&)\s*it\s*service/i,
-  /website\s*(and|&)\s*app\s*terms/i,
-  /terms\s*of\s*service\s*(and|&)\s*privacy/i,
+  /job\s*work\s*(?:and|&)\s*manufacturing/i,
+  /software\s*(?:and|&)\s*it\s*service/i,
+  /website\s*(?:and|&)\s*app\s*terms/i,
+  /terms\s*of\s*service\s*(?:and|&)\s*privacy/i,
   /employment\s*contract/i,
   /power\s*of\s*attorney/i,
   /indemnity\s*bond/i,
@@ -817,12 +820,19 @@ export function classifySubmissionKind(order = {}) {
       (Array.isArray(legalData.witnesses) && legalData.witnesses.length > 0) ||
       isFilledVal(p1.relativeName) ||
       isFilledVal(p1.fatherName) ||
+      isFilledVal(p1.fatherHusbandName) ||
+      isFilledVal(p1.fatherOrHusbandName) ||
       isFilledVal(p1.age) ||
+      isFilledVal(p1.dob) ||
+      isFilledVal(p1.dateOfBirth) ||
       isFilledVal(p1.pan) ||
       isFilledVal(p1.aadhaarLast4) ||
       isFilledVal(p1.aadhaar) ||
       isFilledVal(p1.entityType) ||
       isFilledVal(p1.poaHolderName) ||
+      isFilledVal(raw.fatherName || raw.fatherHusbandName || raw.fatherOrHusbandName || orig.fatherName || orig.fatherHusbandName) ||
+      isFilledVal(raw.dob || raw.dateOfBirth || orig.dob || orig.dateOfBirth) ||
+      isFilledVal(raw.lostDocumentName || raw.oldName || raw.newName || raw.gapDuration || raw.deviceType || raw.vehicleNumber || raw.brandName || raw.serviceDescription || raw.scopeOfWork) ||
       isFilledVal(order.stampDutyPaidBy)
   );
 

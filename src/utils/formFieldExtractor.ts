@@ -648,6 +648,7 @@ function unwrapWebsiteAContainers(order: Order): UnwrappedContainers {
       nk.includes('documentstampsetup') ||
       nk.includes('stampsetup') ||
       nk.includes('documentsetup') ||
+      nk.includes('documentcategory') ||
       nk.includes('jurisdiction')
     ) {
       result.block1DocStampScopes.push(flatBucket);
@@ -1160,6 +1161,65 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
   const p1AgeOrDob = pickFrom(p1Scopes, ['ageDob', 'ageOrDob', 'ageAndDob'], '') ||
     (p1Age && p1Dob ? `${p1Age} Years (DOB: ${p1Dob})` : (p1Age || p1Dob));
 
+  const resolvedStateHint = pickFrom(docSetupScopes, ['state', 'stateUt', 'stateOrUt', 'unionTerritory', 'jurisdictionState', 'stateName'], '') ||
+    order?.state ||
+    (order as any)?.stateName ||
+    legalObj.state ||
+    '';
+
+  const pickBestAddress = (scopeList: Record<string, any>[], fallback = ''): string => {
+    const addrKeys = new Set([
+      'address', 'fulladdress', 'residentialaddress', 'permanentaddress',
+      'currentaddress', 'registeredaddress', 'landlordaddress', 'lessoraddress', 'party1address'
+    ]);
+    const stateNorm = normalizeKey(resolvedStateHint);
+    const candidates: string[] = [];
+    for (const scope of scopeList) {
+      for (const [k, v] of Object.entries(scope)) {
+        const nk = normalizeKey(k);
+        if (!addrKeys.has(nk)) continue;
+        const actual = (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v) ? v.value : v;
+        if (isValueEmpty(actual)) continue;
+        const s = (typeof actual === 'object' ? safeLabelStr(actual) : String(actual)).trim();
+        if (s && !candidates.some((c) => normalizeKey(c) === normalizeKey(s))) {
+          candidates.push(s);
+        }
+      }
+    }
+    if (fallback && !isValueEmpty(fallback) && !candidates.some((c) => normalizeKey(c) === normalizeKey(fallback))) {
+      candidates.push(fallback.trim());
+    }
+    // Also assemble from split address parts if present in scopeList
+    const house = pickFrom(scopeList, ['houseNo', 'houseFlatNo', 'flatNo', 'doorNo', 'plotNo', 'buildingName', 'apartment'], '');
+    const street = pickFrom(scopeList, ['street', 'streetName', 'road', 'roadName', 'lane', 'landmark'], '');
+    const locality = pickFrom(scopeList, ['colony', 'locality', 'area', 'sector', 'village', 'tehsil'], '');
+    const city = pickFrom(scopeList, ['city', 'town', 'district', 'cityDistrict'], '');
+    const st = pickFrom(scopeList, ['state', 'stateName', 'stateUt', 'stateOrUt'], '');
+    const pin = pickFrom(scopeList, ['pincode', 'pinCode', 'postalCode', 'zip'], '');
+    const splitParts = [house, street, locality, city, st].filter(Boolean);
+    if (splitParts.length >= 2) {
+      const assembled = splitParts.join(', ') + (pin && !splitParts.join(', ').includes(pin) ? ` - ${pin}` : '');
+      candidates.push(assembled);
+    }
+
+    const detailed = candidates.filter((c) => {
+      const nc = normalizeKey(c);
+      if (!nc) return false;
+      if (stateNorm && nc === stateNorm) return false;
+      return /[0-9,]/.test(c) || c.trim().split(/\s+/).length >= 3;
+    });
+    if (detailed.length > 0) {
+      detailed.sort((a, b) => b.length - a.length);
+      return detailed[0];
+    }
+    const nonState = candidates.filter((c) => !stateNorm || normalizeKey(c) !== stateNorm);
+    if (nonState.length > 0) {
+      nonState.sort((a, b) => b.length - a.length);
+      return nonState[0];
+    }
+    return candidates[0] || '';
+  };
+
   const party1: ResolvedPartyDetails = {
     entityType: pickFrom(p1Scopes, ['entityType', 'firstPartyEntityType', 'party1EntityType', 'landlordEntityType', 'lessorEntityType', 'deponentEntityType', 'applicantEntityType', 'constitutionType', 'partyType'], ''),
     fullName: p1CleanName || orderFallbackName || 'Client',
@@ -1172,7 +1232,7 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
     aadhaar: pickFrom(p1Scopes, ['aadhaar', 'aadhaarNumber', 'aadhaarCard', 'aadhar', 'aadharNumber', 'aadhaarLast4', 'landlordAadhaar', 'lessorAadhaar'], regObj.aadhaarNumber || ''),
     phone: p1Phone || (order?.clientPhone && !/^(not provided|n\/a)$/i.test(order.clientPhone) ? order.clientPhone : '') || (order as any)?.customerPhone || regObj.contactNumber || '',
     email: p1Email || order?.clientEmail || (order as any)?.customerEmail || regObj.email || '',
-    address: pickFrom(p1Scopes, ['address', 'fullAddress', 'residentialAddress', 'permanentAddress', 'currentAddress', 'registeredAddress', 'landlordAddress', 'lessorAddress', 'party1Address'], regObj.businessAddress || ''),
+    address: pickBestAddress(p1Scopes, regObj.businessAddress || ''),
     pincode: pickFrom(p1Scopes, ['pincode', 'pinCode', 'postalCode', 'zip', 'landlordPincode'], ''),
     signedByPoa: Boolean(p1Raw.signedByPoa ?? rawObj.signedByPoa),
     poaHolderName: pickFrom(p1Scopes, ['poaHolderName', 'poaDetails', 'poaHolder'], ''),
@@ -1366,21 +1426,46 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
   }
 
   const verificationDate = pickFrom(docSetupScopes, ['verificationDate', 'verifiedDate', 'dateOfVerification', 'swornDate'], '');
-  const verificationPlace = pickFrom(docSetupScopes, ['verificationPlace', 'placeOfVerification', 'verifiedAt', 'swornPlace'], '');
   const executionDate = pickFrom(docSetupScopes, ['executionDate', 'agreementDate', 'dateOfExecution'], '') || verificationDate;
-  const executionPlace = pickFrom(docSetupScopes, ['executionPlace', 'placeOfExecution', 'city'], '') || verificationPlace;
+  const resolvedState = resolvedStateHint || 'Delhi';
+  const rawVerificationPlace = pickFrom(docSetupScopes, ['verificationPlace', 'placeOfVerification', 'verifiedAt', 'swornPlace', 'verificationCity'], '');
+  const rawExecutionPlace = pickFrom(docSetupScopes, ['executionPlace', 'placeOfExecution', 'executionCity', 'city'], '');
+  const verificationPlace = rawVerificationPlace && normalizeKey(rawVerificationPlace) !== normalizeKey(resolvedState) ? rawVerificationPlace : '';
+  const executionPlace =
+    rawExecutionPlace && normalizeKey(rawExecutionPlace) !== normalizeKey(resolvedState)
+      ? rawExecutionPlace
+      : verificationPlace;
 
-  const resolvedState = pickFrom(docSetupScopes, ['state', 'stateUt', 'stateOrUt', 'unionTerritory', 'jurisdictionState', 'stateName'], '') ||
-    order?.state ||
-    (order as any)?.stateName ||
-    legalObj.state ||
-    'Delhi';
-
-  const dutyStr = pickFrom(docSetupScopes, ['stampDutyValue', 'stampDutyAmount', 'stampPaperValue', 'stampValue'], '');
-  const parsedDuty = Number(dutyStr.replace(/[^0-9.]/g, ''));
-  const stampDutyValue = Number.isFinite(parsedDuty) && parsedDuty > 0
-    ? parsedDuty
-    : Number(order?.stampDutyValue ?? legalObj.stampDutyAmount ?? 0) || 0;
+  const dutyKeyList = [
+    'stampDutyValue', 'stampDutyAmount', 'stampPaperValue', 'stampValue',
+    'stampDuty', 'stampAmount', 'eStampValue', 'stampPaperAmount', 'stampDutyRs'
+  ].map(normalizeKey);
+  const dutyCandidates: any[] = [];
+  for (const scope of docSetupScopes) {
+    for (const [k, v] of Object.entries(scope)) {
+      if (dutyKeyList.includes(normalizeKey(k))) {
+        const actual = (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v) ? (v as any).value : v;
+        dutyCandidates.push(actual);
+      }
+    }
+  }
+  const stampObj = safeObj(order?.stampData);
+  dutyCandidates.push(
+    order?.stampDutyValue,
+    (order as any)?.stampDutyAmount,
+    legalObj.stampDutyAmount,
+    legalObj.stampDutyValue,
+    stampObj.stampDutyAmount
+  );
+  let stampDutyValue = 0;
+  for (const cand of dutyCandidates) {
+    if (cand === undefined || cand === null || cand === '') continue;
+    const n = Number(String(cand).replace(/[^0-9.]/g, ''));
+    if (Number.isFinite(n) && n > 0) {
+      stampDutyValue = n;
+      break;
+    }
+  }
 
   const stampDutyPaidBy = pickFrom(docSetupScopes, ['stampDutyPaidBy', 'stampPaidBy', 'costPaidBy', 'stampCostPaidBy', 'dutyPaidBy', 'borneBy'], order?.stampDutyPaidBy || '');
   const stampPaperMode = pickFrom(docSetupScopes, ['stampPaperOverride', 'stampPaperMode', 'stampProcurementMode', 'procurementMode', 'stampMode', 'eStampMode', 'stampPaperOption', 'stampOverride'], '');

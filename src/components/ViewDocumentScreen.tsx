@@ -88,7 +88,20 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
   );
   const hasStamp = Boolean(order.stampData?.verified);
   const stateName = nestedCtx.state || order.state || order.legalData?.state || order.rawPayload?.state || '';
-  const stampDuty = nestedCtx.stampDutyValue || order.stampDutyValue || 0;
+  const stampDuty = (() => {
+    for (const cand of [
+      nestedCtx.stampDutyValue,
+      order.stampDutyValue,
+      (order as any).stampDutyAmount,
+      order.legalData?.stampDutyAmount,
+      (order.legalData as any)?.stampDutyValue,
+      order.stampData?.stampDutyAmount
+    ]) {
+      const n = Number(String(cand ?? '').replace(/[^0-9.]/g, ''));
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    return 0;
+  })();
   const displayName = nestedCtx.party1.fullName && !/^(client|customer|not provided)$/i.test(nestedCtx.party1.fullName.trim())
     ? nestedCtx.party1.fullName.trim()
     : (order.clientName && !/^(client|customer|not provided)$/i.test(order.clientName.trim()) ? order.clientName.trim() : '');
@@ -187,7 +200,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
 
   useEffect(() => {
     const aiVersion = Number(order.legalData?.aiDraftVersion || 0);
-    if (!isLegalForm || (order.legalData?.aiFormatted && aiVersion >= 7) || !onUpdateOrder) return;
+    if (!isLegalForm || (order.legalData?.aiFormatted && aiVersion >= 8) || !onUpdateOrder) return;
     if (!order.id || autoFormattedIdsRef.current.has(order.id)) return;
     autoFormattedIdsRef.current.add(order.id);
 

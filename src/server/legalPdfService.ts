@@ -22,6 +22,7 @@ import {
   collectCompleteViewQaEntries,
   deduplicateAndCleanClauses,
   entrySignature,
+  extractCityFromAddress,
   extractCleanParticularsRows,
   findAuthoritativeViewField,
   formatAgeOrDobSegment,
@@ -45,7 +46,8 @@ import {
   refineClausesWithDocumentSpecifics,
   shouldDiscardPrebuiltPreamble,
   syncVerificationClauseCount,
-  synthesizeNaturalClauseFromEntry
+  synthesizeNaturalClauseFromEntry,
+  VIEW_CORE_PERSON_PROP_NORMS
 } from '../utils/legalDocumentHelpers.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -384,7 +386,10 @@ export async function generateLegalAgreementPdf(
         email: pickVal(p1Raw.email, nestedCtx.party1.email, order.clientEmail, raw.clientEmail, raw.email),
         address: polishAddressLine(
           mergeAddressSegments([
-            pickVal(p1Raw.address, p1Raw.fullAddress, nestedCtx.party1.address, raw.address),
+            p1Raw.address,
+            p1Raw.fullAddress,
+            nestedCtx.party1.address,
+            raw.address,
             assembledAddresses.party1FullAddress
           ])
         ),
@@ -413,7 +418,9 @@ export async function generateLegalAgreementPdf(
             email: pickVal(p2Raw.email, nestedCtx.party2?.email, raw.tenantEmail),
             address: polishAddressLine(
               mergeAddressSegments([
-                pickVal(p2Raw.address, p2Raw.fullAddress, nestedCtx.party2?.address),
+                p2Raw.address,
+                p2Raw.fullAddress,
+                nestedCtx.party2?.address,
                 assembledAddresses.party2FullAddress
               ])
             ),
@@ -438,7 +445,9 @@ export async function generateLegalAgreementPdf(
             ...(rawProp || {}),
             fullAddress: polishAddressLine(
               mergeAddressSegments([
-                pickVal(rawProp?.fullAddress, rawProp?.propertyAddress, rawProp?.address),
+                rawProp?.fullAddress,
+                rawProp?.propertyAddress,
+                rawProp?.address,
                 assembledAddresses.premisesFullAddress
               ])
             )
@@ -446,11 +455,41 @@ export async function generateLegalAgreementPdf(
         : null;
       const aff: any = order.legalData?.affidavitDetails || order.affidavitDetails || raw.affidavitDetails || null;
 
+      const viewStampDutyStr = findAuthoritativeViewField(viewQaEntries, [
+        /^stamp\s*(?:duty|paper)\s*(?:value|amount)$/i,
+        /^stamp\s*(?:value|amount|duty)$/i,
+        /stampdutyvalue|stamppapervalue|stampdutyamount/i
+      ]);
       const state = formatPersonProperName(pickVal(order.legalData?.state, nestedCtx.state, order.state, raw.state)) || 'Delhi';
-      const duty = Number(order.stampDutyValue ?? order.stampDutyAmount ?? order.legalData?.stampDutyAmount ?? nestedCtx.stampDutyValue ?? 0) || 0;
+      const duty = (() => {
+        for (const cand of [
+          nestedCtx.stampDutyValue,
+          viewStampDutyStr,
+          order.stampDutyValue,
+          order.stampDutyAmount,
+          order.legalData?.stampDutyAmount,
+          order.legalData?.stampDutyValue,
+          order.stampData?.stampDutyAmount,
+          raw.stampDutyValue,
+          raw.stampPaperValue,
+          raw.stampDutyAmount,
+          raw.stampDuty
+        ]) {
+          if (cand === undefined || cand === null || cand === '') continue;
+          const n = Number(String(cand).replace(/[^0-9.]/g, ''));
+          if (Number.isFinite(n) && n > 0) return n;
+        }
+        return 0;
+      })();
       const rawExecDate = pickVal(order.legalData?.executionDate, nestedCtx.executionDate, raw.executionDate);
       const execDate = formatDateDDMMYYYY(rawExecDate) || normalizeDatesInProse(rawExecDate) || getTodayDDMMYYYY();
-      const execPlace = formatPersonProperName(pickVal(order.legalData?.executionPlace, nestedCtx.executionPlace, raw.executionPlace, '')) || state || 'New Delhi';
+      const rawExecPlaceVal = formatPersonProperName(pickVal(order.legalData?.executionPlace, nestedCtx.executionPlace, raw.executionPlace, ''));
+      const derivedPdfCity = extractCityFromAddress(p1.address || prop?.fullAddress, state);
+      const execPlace =
+        (rawExecPlaceVal && normalizePdfDedupKey(rawExecPlaceVal) !== normalizePdfDedupKey(state) ? rawExecPlaceVal : '') ||
+        derivedPdfCity ||
+        state ||
+        'New Delhi';
       const execLocComma = formatPlaceAndState(execPlace, state, 'comma');
       const execLocParen = formatPlaceAndState(execPlace, state, 'paren');
 
@@ -552,19 +591,36 @@ export async function generateLegalAgreementPdf(
           });
 
       const rawPreambleCandidate = safePdfStr(order.legalData?.preambleText);
-      const effectivePreambleText = rawPreambleCandidate.trim() && !shouldDiscardPrebuiltPreamble(rawPreambleCandidate, viewDobOrAge || p1.age, hasBoilerplateClauses)
-        ? normalizeDatesInProse(cleanLegalProseText(rawPreambleCandidate))
-        : '';
+      const shouldDropPreamble =
+        !rawPreambleCandidate.trim() ||
+        shouldDiscardPrebuiltPreamble(rawPreambleCandidate, viewDobOrAge || p1.age, hasBoilerplateClauses, {
+          relativeName: p1.relativeName,
+          address: p1.address,
+          fullName: p1.fullName
+        });
+      let effectivePreambleText = shouldDropPreamble
+        ? ''
+        : normalizeDatesInProse(polishUserSubmittedProse(cleanLegalProseText(rawPreambleCandidate)));
+      if (effectivePreambleText && isAffidavitDoc) {
+        effectivePreambleText = effectivePreambleText
+          .replace(/\bdeclare\s+on\s+oath\s+at\s+[^,]+(?:,\s*[^,]+)?\s+on\s+this\s+\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}\s+as\s+under\s*:?$/i, 'declare on oath as under:')
+          .trim();
+      }
 
       const coreSkipNorms = new Set([
-        'state', 'stateut', 'stampdutypaidby', 'stamppapermode', 'stamppaperoverride',
-        'stampdutyvalue', 'stampdutyamount', 'executiondate', 'executionplace',
+        'state', 'stateut', 'stateorut', 'jurisdictionstate', 'documentcategory',
+        'stampdutypaidby', 'stamppaidby', 'dutypaidby', 'costpaidby', 'stamppapermode', 'stamppaperoverride',
+        'stampdutyvalue', 'stampdutyamount', 'stamppapervalue', 'stampvalue', 'stampamount', 'stampduty',
+        'executiondate', 'executionplace', 'executioncity', 'executionstate',
         'verificationdate', 'verificationplace', 'verificationcity', 'verificationstate',
         'verificationcitycityplace', 'verificationcitystateut',
         'fullname', 'name', 'entitytype', 'fatherhusbandname', 'fathername', 'husbandname',
+        'fatherorhusbandname', 'fatherhusbandspousename',
         'relativename', 'relationshiptype', 'age', 'dob', 'dateofbirth', 'birthdate',
-        'ageordob', 'deponentdob', 'pan', 'pannumber', 'aadhaar', 'aadhaarnumber', 'aadhaarlast4',
-        'phone', 'mobile', 'email', 'address', 'fulladdress', 'pincode', 'witnesses',
+        'ageordob', 'agedob', 'deponentdob', 'pan', 'pannumber', 'pancard',
+        'aadhaar', 'aadhaarnumber', 'aadhaarlast4',
+        'phone', 'mobile', 'mobilenumber', 'email', 'emailaddress', 'address', 'fulladdress',
+        'residentialaddress', 'permanentaddress', 'currentaddress', 'pincode', 'postalcode', 'zip', 'witnesses',
         'witness1', 'witness2', 'secondpartyname', 'secondpartyfullname', 'party2name',
         'firstpartyname', 'party1name', 'landlordname', 'tenantname', 'lessorname',
         'lesseename', 'deponentname'
@@ -573,7 +629,7 @@ export async function generateLegalAgreementPdf(
       // Extract clean, concise particulars rows (short key-value facts only; narratives go into Clauses)
       const particularsRows: ParticularsRow[] = [];
       const seenPartNorm = new Set<string>();
-      const isFreshAi = Boolean(order.legalData?.aiFormatted && Number(order.legalData?.aiDraftVersion || 0) >= 7 && !hasBoilerplateClauses);
+      const isFreshAi = Boolean(order.legalData?.aiFormatted && Number(order.legalData?.aiDraftVersion || 0) >= 8 && !hasBoilerplateClauses);
 
       if (Array.isArray(order.legalData?.particularsTable) && order.legalData.particularsTable.length > 0) {
         for (const r of order.legalData.particularsTable) {
@@ -727,7 +783,7 @@ export async function generateLegalAgreementPdf(
       if (isAffidavitDoc) {
         const openingSentence = cleanLegalProseText(
           pickVal(effectivePreambleText) ||
-            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.aadhaar ? `, Aadhaar No. ${p1.aadhaar.length <= 4 ? `XXXX-XXXX-${p1.aadhaar}` : p1.aadhaar}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}${p1.email ? ` (Email: ${p1.email})` : ''}, do hereby solemnly affirm and declare on oath at ${execLocComma} on this ${execDate} as under:`
+            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.aadhaar ? `, Aadhaar No. ${p1.aadhaar.length <= 4 ? `XXXX-XXXX-${p1.aadhaar}` : p1.aadhaar}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}${p1.email ? ` (Email: ${p1.email})` : ''}, do hereby solemnly affirm and declare on oath as under:`
         );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(openingSentence, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
         doc.moveDown(0.65);
@@ -888,7 +944,14 @@ export async function generateLegalAgreementPdf(
           safePdfStr(order.legalData?.recital),
           JSON.stringify(p1),
           p2 ? JSON.stringify(p2) : '',
-          prop ? JSON.stringify(prop) : ''
+          prop ? JSON.stringify(prop) : '',
+          JSON.stringify(submittedWitnesses),
+          aff ? JSON.stringify(aff) : '',
+          state,
+          duty > 0 ? String(duty) : '',
+          stampDutyPaidBy,
+          stampPaperMode,
+          documentCategoryStr
         ].join(' ');
         let coveredNorm = normalizePdfDedupKey(coveredText);
         const extraClauses: Array<{ id?: string; title?: string; body?: string }> = [];
@@ -897,6 +960,9 @@ export async function generateLegalAgreementPdf(
           if (entry.kind !== 'field') continue;
           if (assembledAddresses.consumedEntrySignatures.has(entrySignature(entry))) continue;
           if (isBannedNoiseKey(entry.question) || isBannedNoiseKey(entry.key)) continue;
+          if (VIEW_CORE_PERSON_PROP_NORMS.has(normalizePdfDedupKey(entry.key)) || VIEW_CORE_PERSON_PROP_NORMS.has(normalizePdfDedupKey(entry.question))) {
+            continue;
+          }
           if (isViewEntryCoveredInText(entry, coveredText, coveredNorm)) continue;
           const synthesized = synthesizeNaturalClauseFromEntry(entry, docCategory);
           if (!synthesized) continue;
@@ -964,8 +1030,8 @@ export async function generateLegalAgreementPdf(
       clausesToPrint = refineClausesWithDocumentSpecifics(
         clausesToPrint.map((cl) => ({
           ...cl,
-          title: normalizeDatesInProse(cl.title || ''),
-          body: normalizeDatesInProse(cl.body || '')
+          title: polishUserSubmittedProse(normalizeDatesInProse(cl.title || '')),
+          body: polishUserSubmittedProse(normalizeDatesInProse(cl.body || ''))
         })),
         viewQaEntries,
         {
@@ -976,8 +1042,13 @@ export async function generateLegalAgreementPdf(
       );
 
       clausesToPrint.forEach((cl, index) => {
-        const title = cl.title && !/^clause\s*\d+$/i.test(cl.title) ? `${cl.title}: ` : '';
-        const body = cl.body || '';
+        const cleanTitleStr = polishUserSubmittedProse(
+          String(cl.title || '').replace(/^(?:\s*(?:clause|covenant|affirmation|para(?:graph)?)?\s*\d+\s*[.):\-–—]+\s*)+/i, '').trim()
+        );
+        const title = cleanTitleStr && !/^clause\s*\d+$/i.test(cleanTitleStr) ? `${cleanTitleStr}: ` : '';
+        const body = polishUserSubmittedProse(
+          String(cl.body || '').replace(/^(?:\s*(?:clause|covenant|affirmation|para(?:graph)?)?\s*\d+\s*[.):\-–—]+\s*)+/i, '').trim()
+        );
         const approxH = Math.max(28, Math.ceil((title.length + body.length) / 72) * 14 + 14);
         ensurePageSpace(Math.min(110, approxH));
         doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(`${index + 1}. ${title}`, activeLeft(), doc.y, { width: activeWidth(), continued: true });
@@ -1001,12 +1072,12 @@ export async function generateLegalAgreementPdf(
         doc.moveDown(0.5);
       }
 
-      // Closing & Signatures
+      // Closing & Signatures (never repeats Verification location & date on Affidavits)
       ensurePageSpace(115);
       doc.moveDown(0.4);
       const hasBilateralSig = Boolean((hasValidP2 && p2) || isBilateralAgreementDoc);
       const defaultClosing = isAffidavitDoc
-        ? `Solemnly affirmed and signed by the Deponent at ${execLocComma} on this ${execDate}.`
+        ? 'Solemnly affirmed and signed by the Deponent.'
         : isNocDoc
         ? `Issued and signed by the Owner / Issuer at ${execLocComma} on this ${execDate}.`
         : effectiveWitnesses.length > 0 && hasBilateralSig
@@ -1015,7 +1086,12 @@ export async function generateLegalAgreementPdf(
         ? `IN WITNESS WHEREOF, the First Party (${roleLabels.party1Short}) and the Second Party (${roleLabels.party2Short}) have executed and signed this Agreement at ${execLocComma} on this ${execDate}.`
         : `IN WITNESS WHEREOF, the Declarant has signed and executed this instrument at ${execLocComma} on this ${execDate}.`;
 
-      const closingStatement = normalizeDatesInProse(cleanLegalProseText(pickVal(order.legalData?.closingStatement)) || defaultClosing);
+      const rawClosingPdf = cleanLegalProseText(pickVal(order.legalData?.closingStatement));
+      const effectiveClosingPdf =
+        isAffidavitDoc && (!rawClosingPdf || /\bon\s+(?:this\s+)?\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}\b/i.test(rawClosingPdf) || /\bat\s+/i.test(rawClosingPdf))
+          ? 'Solemnly affirmed and signed by the Deponent.'
+          : rawClosingPdf || defaultClosing;
+      const closingStatement = normalizeDatesInProse(effectiveClosingPdf);
       doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(closingStatement, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
       doc.moveDown(1.8);
 

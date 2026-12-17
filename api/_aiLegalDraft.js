@@ -11,7 +11,7 @@
 import { GoogleGenAI, Type } from '@google/genai';
 
 const DEFAULT_GEMINI_TIMEOUT_MS = 30000;
-const CURRENT_AI_DRAFT_VERSION = 7;
+const CURRENT_AI_DRAFT_VERSION = 8;
 
 let cachedAiClient = null;
 let cachedKey = '';
@@ -129,7 +129,9 @@ function isBannedNoiseKey(key) {
     nk === 'availableoptions' ||
     nk === 'consentproof' ||
     nk === 'proofofdocument' ||
-    nk === 'proofsummary'
+    nk === 'proofsummary' ||
+    nk === 'cot_har' ||
+    nk.startsWith('cothar')
   ) {
     return true;
   }
@@ -324,14 +326,18 @@ const COMMON_TYPO_REPLACEMENTS = [
   [/(?<!\ba\s)\bthief\s+picked\s+my\s+pocket\b/gi, 'a thief picked my pocket'],
   [/\b(\d[\d,]*)\s+cash\b/gi, '₹$1 in cash'],
   [/\band\s+(?:pan|pen)\s+lost\b/gi, 'along with my PAN Card were lost'],
+  [/\b(?:pan|pen)\s*crd\b/gi, 'PAN Card'],
   [/\bpen\s*card\b/gi, 'PAN Card'],
   [/\bpen\s*(?:no\.?|number)\b/gi, 'PAN Number'],
   [/\bpancard\b/gi, 'PAN Card'],
   [/\bpan\s+card\b/gi, 'PAN Card'],
   [/\bpan\s*(?:no\.?|number)\b/gi, 'PAN Number'],
   [/\bpan\b/gi, 'PAN'],
+  [/\b(?:adhar|aadhar|adhaar|addhar|aadhaar)\s*crd\b/gi, 'Aadhaar Card'],
   [/\b(?:adhar|aadhar|adhaar|addhar|aadhaar)\s*card\b/gi, 'Aadhaar Card'],
   [/\b(?:adhar|aadhar|adhaar|addhar)\b/gi, 'Aadhaar'],
+  [/\bvoter\s*(?:id\s*)?crd\b/gi, 'Voter ID Card'],
+  [/\bcrd\b/gi, 'Card'],
   [/\bgstin\b/gi, 'GSTIN'],
   [/\bgst\b/gi, 'GST'],
   [/\bimei\b/gi, 'IMEI'],
@@ -548,20 +554,38 @@ function isGenericBoilerplateClauses(clauses) {
   );
 }
 
-function shouldDiscardPrebuiltPreamble(preambleText, authoritativeDob, boilerplateClausesDetected) {
+function shouldDiscardPrebuiltPreamble(preambleText, authoritativeDob, boilerplateClausesDetected, expectedHints = {}) {
   const text = normalizeDatesInProse(String(preambleText || '').trim());
   if (!text) return false;
   if (/\ba\s+certain\s+original\s+document\b/i.test(text)) return true;
   if (boilerplateClausesDetected) return true;
   if (/\baged\s+\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}/i.test(text)) return true;
+
+  const textNorm = normKey(text);
+  const relClean = cleanLegalProseText(String(expectedHints?.relativeName || ''));
+  if (relClean && relClean.length >= 3) {
+    const relNorm = normKey(relClean);
+    if (relNorm && !textNorm.includes(relNorm)) return true;
+  }
+  const addrClean = cleanLegalProseText(String(expectedHints?.address || ''));
+  if (addrClean && (/[0-9,]/.test(addrClean) || addrClean.length > 22)) {
+    const hasDetailedPin = addrClean.match(/\b\d{6}\b/)?.[0];
+    if (hasDetailedPin && !text.includes(hasDetailedPin)) return true;
+    const addrTokens = addrClean.split(/[\s,.\-]+/).map((t) => normKey(t)).filter((t) => t.length >= 4);
+    const localTokens = addrTokens.slice(0, Math.max(1, addrTokens.length - 2));
+    if (localTokens.length > 0 && !localTokens.some((tok) => textNorm.includes(tok))) return true;
+  }
+
   const rawDob = String(authoritativeDob || '').trim();
   const expectedDob = formatDateDDMMYYYY(rawDob) || rawDob;
   if (expectedDob) {
     const dobYearMatch = expectedDob.match(/\b(19\d{2}|20\d{2})\b/);
     if (dobYearMatch) {
       const expectedYear = dobYearMatch[1];
+      if (!text.includes(expectedDob) && !text.includes(expectedYear)) return true;
+    } else if (/^\d{1,3}$/.test(expectedDob)) {
       const hasDobContext = /\b(?:aged|dob|date\s*of\s*birth|birth|जन्म)\b/i.test(text);
-      if (hasDobContext && !text.includes(expectedDob) && !text.includes(expectedYear)) return true;
+      if (hasDobContext && !text.includes(expectedDob)) return true;
     }
   }
   return false;
@@ -978,6 +1002,22 @@ function tokenJaccard(a, b) {
   return inter / (wordsA.size + wordsB.size - inter);
 }
 
+function stripLeadingClauseNumber(txt) {
+  let out = String(txt || '').trim();
+  for (let k = 0; k < 4; k++) {
+    const next = out
+      .replace(/^\s*(?:(?:clause|covenant|affirmation|para(?:graph)?|point|item)\s*)?\d+\s*[.):\-–—]+\s*/i, '')
+      .replace(/^\s*(?:clause|covenant|affirmation|para(?:graph)?|point|item)\s*\d+\b\s*:?\s*/i, '')
+      .trim();
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+const STAMP_OR_HEADER_LEAK_TITLE_RE =
+  /^(?:stamp\s*duty\s*(?:paid\s*by|amount|value|mode|option)|stamp\s*paper\s*(?:value|amount|mode|option)|e[\s-]*stamp\s*(?:value|mode)|state\s*\/?\s*union\s*territory|document\s*category|total\s*price|order\s*id|submitted\s*(?:date|time|timestamp))$/i;
+
 function deduplicateAndCleanClauses(rawClauses) {
   const cleanedList = [];
   const seenBuckets = new Set();
@@ -990,14 +1030,20 @@ function deduplicateAndCleanClauses(rawClauses) {
     if (isPlatformIndemnityText(rawTitle) || isPlatformIndemnityText(rawBody)) continue;
     if (isBannedNoiseKey(rawTitle) && isBannedNoiseText(rawBody)) continue;
 
-    const cleanBody = cleanLegalProseText(rawBody);
-    let cleanTitle = cleanLegalProseText(rawTitle)
-      .replace(/^Covenant\s*\d+\s*:?\s*/i, '')
-      .replace(/^Affirmation\s*\d+\s*:?\s*/i, '')
-      .trim();
+    const cleanBody = stripLeadingClauseNumber(polishUserSubmittedProse(rawBody));
+    let cleanTitle = stripLeadingClauseNumber(polishUserSubmittedProse(rawTitle));
 
     if (!cleanBody || isBannedNoiseText(cleanBody)) continue;
-    if (isBannedNoiseKey(cleanTitle)) cleanTitle = '';
+    if (isBannedNoiseKey(cleanTitle) || STAMP_OR_HEADER_LEAK_TITLE_RE.test(cleanTitle)) {
+      if (
+        STAMP_OR_HEADER_LEAK_TITLE_RE.test(cleanTitle) ||
+        /^(?:that\s+)?(?:the\s+)?stamp\s*(?:duty|paper)\s*(?:paid\s*by|value|amount|mode)\b/i.test(cleanBody)
+      ) {
+        continue;
+      }
+      cleanTitle = '';
+    }
+    if (/^(?:that\s+)?(?:the\s+)?stamp\s*duty\s*(?:paid\s*by|is\s+paid\s+by)\b/i.test(cleanBody)) continue;
 
     const normBody = normKey(cleanBody);
     if (!normBody || normBody.length < 10) continue;
@@ -1865,8 +1911,14 @@ MANDATORY DATA COMPLETENESS, GRAMMAR, SPELLING, CAPITALIZATION & PLACE RULES:
       closingText = closingText.replace(/\s*in the presence of the (?:following )?witnesses(?:\s*named\s*below)?\s*:?/gi, '').trim();
     }
 
+    const p1Hints = existingLegal.party1 || orderData.party1 || {};
+    const expectedAddrHint = mergeAddressSegments([p1Hints.address, p1Hints.fullAddress, assembledAddrs.party1FullAddress], p1Hints.pincode || assembledAddrs.party1Pincode);
     let cleanPreamble = polishUserSubmittedProse(String(parsed.preambleText || ''));
-    if (shouldDiscardPrebuiltPreamble(cleanPreamble, viewDobOrAge, false)) {
+    if (shouldDiscardPrebuiltPreamble(cleanPreamble, viewDobOrAge, false, {
+      relativeName: p1Hints.relativeName || p1Hints.fatherName || p1Hints.fatherHusbandName,
+      address: expectedAddrHint,
+      fullName: p1Hints.fullName || orderData.clientName
+    })) {
       cleanPreamble = '';
     }
 
@@ -1951,8 +2003,21 @@ MANDATORY DATA COMPLETENESS, GRAMMAR, SPELLING, CAPITALIZATION & PLACE RULES:
     const extraDeclClauses = [];
     const seenTableLabels = new Set(cleanedParticulars.map((r) => normKey(r.label)));
 
+    const CORE_HEADER_SKIP_NORMS = new Set([
+      'state', 'stateut', 'stateorut', 'jurisdictionstate', 'documentcategory',
+      'stampdutyvalue', 'stampdutyamount', 'stamppapervalue', 'stampvalue', 'stampamount', 'stampduty',
+      'stampdutypaidby', 'stamppaidby', 'dutypaidby', 'costpaidby', 'stamppapermode', 'stamppaperoverride',
+      'executiondate', 'executionplace', 'executioncity', 'executionstate',
+      'verificationcity', 'verificationstate', 'verificationplace', 'verificationdate',
+      'fullname', 'name', 'fatherhusbandname', 'fatherorhusbandname', 'fathername', 'husbandname', 'relativename',
+      'age', 'dob', 'dateofbirth', 'birthdate', 'ageordob', 'deponentdob', 'pan', 'pannumber', 'aadhaar', 'aadhaarnumber',
+      'phone', 'mobile', 'mobilenumber', 'contactnumber', 'email', 'emailaddress',
+      'address', 'fulladdress', 'residentialaddress', 'permanentaddress', 'currentaddress', 'pincode', 'city', 'entitytype'
+    ]);
+
     for (const entry of allViewEntries) {
       if (assembledAddrs.consumedEntrySignatures.has(entrySignature(entry))) continue;
+      if (CORE_HEADER_SKIP_NORMS.has(normKey(entry.key)) || CORE_HEADER_SKIP_NORMS.has(normKey(entry.question))) continue;
       if (isViewEntryCoveredInText(entry, searchableText, searchableNorm)) continue;
 
       if (entry.kind === 'declaration') {

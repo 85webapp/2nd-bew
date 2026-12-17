@@ -1705,17 +1705,37 @@ async function handleReceiveOrder(req: Request, res: Response) {
       orderData.registrationData?.state
     ) || 'Delhi';
 
-  const rawDuty =
-    orderData.stampDutyAmount ??
-    orderData.stampDutyValue ??
-    orderData.legalData?.stampDutyAmount ??
-    blockHints.stampdutyvalue ??
-    blockHints.stampdutyamount ??
-    orderData.stampData?.stampDutyAmount;
-  const parsedRawDuty = rawDuty !== undefined && rawDuty !== null ? Number(String(rawDuty).replace(/[^0-9.]/g, '')) : NaN;
-  const duty = !Number.isNaN(parsedRawDuty)
-    ? parsedRawDuty
-    : (inferredCategory === 'legal' ? 500 : 0);
+  const dutyCandidates = [
+    orderData.stampDutyValue,
+    orderData.stampDutyAmount,
+    orderData.stampPaperValue,
+    orderData.stampValue,
+    orderData.stampDuty,
+    orderData.legalData?.stampDutyAmount,
+    orderData.legalData?.stampDutyValue,
+    blockHints.stampdutyvalue,
+    blockHints.stampdutyamount,
+    blockHints.stamppapervalue,
+    blockHints.stampvalue,
+    blockHints.stampduty,
+    orderData.stampData?.stampDutyAmount
+  ];
+  let parsedPositiveDuty: number | undefined;
+  let hasExplicitZeroDuty = false;
+  for (const cand of dutyCandidates) {
+    if (cand === undefined || cand === null || cand === '') continue;
+    const n = Number(String(cand).replace(/[^0-9.]/g, ''));
+    if (!Number.isNaN(n) && Number.isFinite(n)) {
+      if (n > 0) {
+        parsedPositiveDuty = n;
+        break;
+      }
+      hasExplicitZeroDuty = true;
+    }
+  }
+  const duty = parsedPositiveDuty !== undefined
+    ? parsedPositiveDuty
+    : (hasExplicitZeroDuty ? 0 : (inferredCategory === 'legal' ? 500 : 0));
 
   const party1Obj = orderData.legalData?.party1 || orderData.party1 || {};
   const party2Obj = orderData.legalData?.party2 || orderData.party2 || undefined;

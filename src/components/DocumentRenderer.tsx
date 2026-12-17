@@ -24,6 +24,7 @@ import {
   collectCompleteViewQaEntries,
   deduplicateAndCleanClauses,
   entrySignature,
+  extractCityFromAddress,
   extractCleanParticularsRows,
   findAuthoritativeViewField,
   formatAgeOrDobSegment,
@@ -47,7 +48,8 @@ import {
   refineClausesWithDocumentSpecifics,
   shouldDiscardPrebuiltPreamble,
   syncVerificationClauseCount,
-  synthesizeNaturalClauseFromEntry
+  synthesizeNaturalClauseFromEntry,
+  VIEW_CORE_PERSON_PROP_NORMS
 } from '../utils/legalDocumentHelpers';
 import { Printer, Download, CheckCircle, Shield, Stamp, FileText, Layers, ArrowLeft, AlertTriangle } from 'lucide-react';
 import { IndianNonJudicialStampBackdrop } from './IndianNonJudicialStampBackdrop';
@@ -241,13 +243,30 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       ...existingLegal,
       documentType: safeStr(existingLegal.documentType || order?.formType, 'custom_document'),
       documentTitle: safeStr(existingLegal.documentTitle || order?.formName, 'Legal Document'),
-      stampDutyAmount: Number(existingLegal.stampDutyAmount ?? nestedCtx.stampDutyValue ?? order?.stampDutyValue ?? 0) || 0,
+      stampDutyAmount: (() => {
+        for (const c of [
+          nestedCtx.stampDutyValue,
+          order?.stampDutyValue,
+          (order as any)?.stampDutyAmount,
+          existingLegal.stampDutyAmount,
+          existingLegal.stampDutyValue,
+          stampData?.stampDutyAmount,
+          raw.stampDutyValue,
+          raw.stampPaperValue,
+          raw.stampDutyAmount,
+          raw.stampDuty
+        ]) {
+          const n = Number(String(c ?? '').replace(/[^0-9.]/g, ''));
+          if (Number.isFinite(n) && n > 0) return n;
+        }
+        return 0;
+      })(),
       state: safeStr(existingLegal.state || nestedCtx.state || order?.state || raw.state, 'Delhi'),
       executionDate: (() => {
         const rawDate = safeStr(existingLegal.executionDate || nestedCtx.executionDate || raw.executionDate, '');
         return formatDateDDMMYYYY(rawDate) || normalizeDatesInProse(rawDate) || getTodayDDMMYYYY();
       })(),
-      executionPlace: safeStr(existingLegal.executionPlace || nestedCtx.executionPlace || raw.executionPlace || existingLegal.state || order?.state, 'New Delhi'),
+      executionPlace: safeStr(existingLegal.executionPlace || nestedCtx.executionPlace || raw.executionPlace, ''),
       party1: safeObj(existingLegal.party1 || raw.party1),
       party2: existingLegal.party2 || raw.party2 ? safeObj(existingLegal.party2 || raw.party2) : undefined,
       propertyDetails: existingLegal.propertyDetails || raw.propertyDetails ? safeObj(existingLegal.propertyDetails || raw.propertyDetails) : undefined,
@@ -330,7 +349,10 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       const rawName = pickVal(party1Raw.fullName, party1Raw.name, nestedCtx.party1.fullName, order?.clientName) || 'Deponent / Executant';
       const rawRel = pickVal(party1Raw.relativeName, party1Raw.fatherName, party1Raw.fatherHusbandName, nestedCtx.party1.relativeName);
       const rawAddr = mergeAddressSegments([
-        pickVal(party1Raw.address, party1Raw.fullAddress, nestedCtx.party1.address, raw.address),
+        party1Raw.address,
+        party1Raw.fullAddress,
+        nestedCtx.party1.address,
+        raw.address,
         assembledAddresses.party1FullAddress
       ]);
       const rawPan = pickVal(party1Raw.pan, party1Raw.panNumber, nestedCtx.party1.pan);
@@ -371,7 +393,9 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     const email = pickVal(p2.email, nestedCtx.party2?.email);
     const address = polishAddressLine(
       mergeAddressSegments([
-        pickVal(p2.address, p2.fullAddress, nestedCtx.party2?.address),
+        p2.address,
+        p2.fullAddress,
+        nestedCtx.party2?.address,
         assembledAddresses.party2FullAddress
       ])
     );
@@ -420,7 +444,9 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       ...rawProp,
       fullAddress: polishAddressLine(
         mergeAddressSegments([
-          pickVal(rawProp.fullAddress, rawProp.propertyAddress, rawProp.address),
+          rawProp.fullAddress,
+          rawProp.propertyAddress,
+          rawProp.address,
           assembledAddresses.premisesFullAddress
         ])
       ),
@@ -522,8 +548,48 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
   const stampPaperMode = pickVal(nestedCtx.stampPaperMode, raw.stampPaperMode, raw.stampProcurementMode, raw.procurementMode, rawFormData.stampPaperMode);
   const stampDutyPaidBy = pickVal(nestedCtx.stampDutyPaidBy, order?.stampDutyPaidBy, raw.stampDutyPaidBy, stampData?.stampDutyPaidBy, rawFormData.stampDutyPaidBy);
 
+  const viewStampDutyStr = useMemo(
+    () =>
+      findAuthoritativeViewField(viewQaEntries, [
+        /^stamp\s*(?:duty|paper)\s*(?:value|amount)$/i,
+        /^stamp\s*(?:value|amount|duty)$/i,
+        /stampdutyvalue|stamppapervalue|stampdutyamount/i
+      ]),
+    [viewQaEntries]
+  );
+
   const safeOrderId = safeStr(order?.id, 'CTC-ORDER');
-  const safeStampDutyVal = Number(nestedCtx.stampDutyValue ?? order?.stampDutyValue ?? legalData.stampDutyAmount ?? 0) || 0;
+  const safeStampDutyVal = useMemo(() => {
+    for (const c of [
+      nestedCtx.stampDutyValue,
+      viewStampDutyStr,
+      order?.stampDutyValue,
+      (order as any)?.stampDutyAmount,
+      legalData.stampDutyAmount,
+      (order?.legalData as any)?.stampDutyValue,
+      stampData?.stampDutyAmount,
+      raw.stampDutyValue,
+      raw.stampPaperValue,
+      raw.stampDutyAmount,
+      raw.stampDuty
+    ]) {
+      if (c === undefined || c === null || c === '') continue;
+      const n = Number(String(c).replace(/[^0-9.]/g, ''));
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    return 0;
+  }, [
+    nestedCtx.stampDutyValue,
+    viewStampDutyStr,
+    order?.stampDutyValue,
+    order?.legalData,
+    legalData.stampDutyAmount,
+    stampData?.stampDutyAmount,
+    raw.stampDutyValue,
+    raw.stampPaperValue,
+    raw.stampDutyAmount,
+    raw.stampDuty
+  ]);
 
   // Checked non-noise declarations ONLY (never platform clickwrap indemnity, never Is Above18/Filled/Confirmed)
   const confirmedDeclarationTexts = useMemo(() => {
@@ -597,23 +663,40 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
   const effectivePreambleText = useMemo(() => {
     const candidate = safeStr(legalData.preambleText);
     if (!candidate.trim()) return '';
-    if (shouldDiscardPrebuiltPreamble(candidate, viewDobOrAge || party1.age, hasBoilerplateClauses)) {
+    if (
+      shouldDiscardPrebuiltPreamble(candidate, viewDobOrAge || party1.age, hasBoilerplateClauses, {
+        relativeName: party1.relativeName,
+        address: party1.address,
+        fullName: party1.fullName
+      })
+    ) {
       return '';
     }
-    return normalizeDatesInProse(cleanLegalProseText(candidate));
-  }, [legalData.preambleText, viewDobOrAge, party1.age, hasBoilerplateClauses]);
+    let cleaned = normalizeDatesInProse(polishUserSubmittedProse(cleanLegalProseText(candidate)));
+    if (isAffidavitDoc) {
+      cleaned = cleaned
+        .replace(/\bdeclare\s+on\s+oath\s+at\s+[^,]+(?:,\s*[^,]+)?\s+on\s+this\s+\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}\s+as\s+under\s*:?$/i, 'declare on oath as under:')
+        .trim();
+    }
+    return cleaned;
+  }, [legalData.preambleText, viewDobOrAge, party1.age, party1.relativeName, party1.address, party1.fullName, hasBoilerplateClauses, isAffidavitDoc]);
 
   // Clean, concise Material Particulars Rows (short key-value facts only; long narratives go into formal Clauses)
   const particularsRows = useMemo<ParticularsRow[]>(() => {
     const coreSkipNorms = new Set([
-      'state', 'stateut', 'stampdutypaidby', 'stamppapermode', 'stamppaperoverride',
-      'stampdutyvalue', 'stampdutyamount', 'executiondate', 'executionplace',
+      'state', 'stateut', 'stateorut', 'jurisdictionstate', 'documentcategory',
+      'stampdutypaidby', 'stamppaidby', 'dutypaidby', 'costpaidby', 'stamppapermode', 'stamppaperoverride',
+      'stampdutyvalue', 'stampdutyamount', 'stamppapervalue', 'stampvalue', 'stampamount', 'stampduty',
+      'executiondate', 'executionplace', 'executioncity', 'executionstate',
       'verificationdate', 'verificationplace', 'verificationcity', 'verificationstate',
       'verificationcitycityplace', 'verificationcitystateut',
       'fullname', 'name', 'entitytype', 'fatherhusbandname', 'fathername', 'husbandname',
+      'fatherorhusbandname', 'fatherhusbandspousename',
       'relativename', 'relationshiptype', 'age', 'dob', 'dateofbirth', 'birthdate',
-      'ageordob', 'deponentdob', 'pan', 'pannumber', 'aadhaar', 'aadhaarnumber', 'aadhaarlast4',
-      'phone', 'mobile', 'email', 'address', 'fulladdress', 'pincode', 'witnesses',
+      'ageordob', 'agedob', 'deponentdob', 'pan', 'pannumber', 'pancard',
+      'aadhaar', 'aadhaarnumber', 'aadhaarlast4',
+      'phone', 'mobile', 'mobilenumber', 'email', 'emailaddress', 'address', 'fulladdress',
+      'residentialaddress', 'permanentaddress', 'currentaddress', 'pincode', 'postalcode', 'zip', 'witnesses',
       'witness1', 'witness2', 'secondpartyname', 'secondpartyfullname', 'party2name',
       'firstpartyname', 'party1name', 'landlordname', 'tenantname', 'lessorname',
       'lesseename', 'deponentname'
@@ -621,7 +704,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
     const mergedRows: ParticularsRow[] = [];
     const seen = new Set<string>();
-    const isFreshAi = Boolean(legalData.aiFormatted && Number(legalData.aiDraftVersion || 0) >= 7 && !hasBoilerplateClauses);
+    const isFreshAi = Boolean(legalData.aiFormatted && Number(legalData.aiDraftVersion || 0) >= 8 && !hasBoilerplateClauses);
 
     if (Array.isArray(legalData.particularsTable) && legalData.particularsTable.length > 0) {
       for (const r of legalData.particularsTable) {
@@ -736,7 +819,14 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         safeStr(legalData.recital),
         JSON.stringify(party1),
         party2 ? JSON.stringify(party2) : '',
-        prop ? JSON.stringify(prop) : ''
+        prop ? JSON.stringify(prop) : '',
+        JSON.stringify(witnesses),
+        affidavit ? JSON.stringify(affidavit) : '',
+        safeStr(legalData.state),
+        safeStampDutyVal > 0 ? String(safeStampDutyVal) : '',
+        stampDutyPaidBy,
+        stampPaperMode,
+        documentCategoryStr
       ].join(' ');
       let coveredNorm = normalizeDedupKey(combinedText);
 
@@ -747,6 +837,9 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         if (entry.kind !== 'field') continue;
         if (assembledAddresses.consumedEntrySignatures.has(entrySignature(entry))) continue;
         if (isBannedNoiseKey(entry.question) || isBannedNoiseKey(entry.key)) continue;
+        if (VIEW_CORE_PERSON_PROP_NORMS.has(normalizeDedupKey(entry.key)) || VIEW_CORE_PERSON_PROP_NORMS.has(normalizeDedupKey(entry.question))) {
+          continue;
+        }
         if (isViewEntryCoveredInText(entry, combinedText, coveredNorm)) continue;
         const synthesized = synthesizeNaturalClauseFromEntry(entry, docCategory);
         if (!synthesized) continue;
@@ -784,6 +877,14 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       });
     }
 
+    const fallbackState = formatPersonProperName(safeStr(legalData.state, 'Delhi')) || 'Delhi';
+    const rawFallbackExec = formatPersonProperName(safeStr(legalData.executionPlace, ''));
+    const fallbackExecPlace =
+      (rawFallbackExec && normalizeDedupKey(rawFallbackExec) !== normalizeDedupKey(fallbackState) ? rawFallbackExec : '') ||
+      extractCityFromAddress(party1.address || prop?.fullAddress, fallbackState) ||
+      fallbackState ||
+      'New Delhi';
+
     return buildRichCategoryFallbackClauses({
       docCategory,
       docTitle: rawDisplayTitle,
@@ -791,7 +892,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       party1Address: party1.address,
       nocRecipientName,
       purpose: nestedCtx.purpose,
-      execPlace: safeStr(legalData.executionPlace || legalData.state, 'New Delhi'),
+      execPlace: fallbackExecPlace,
       propAddress: prop?.fullAddress,
       affidavit,
       particularsRows,
@@ -877,7 +978,13 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     const rawExec = safeStr(legalData.executionDate, '');
     const execDate = formatDateDDMMYYYY(rawExec) || normalizeDatesInProse(rawExec) || getTodayDDMMYYYY();
     const stateName = formatPersonProperName(safeStr(legalData.state, 'Delhi')) || 'Delhi';
-    const execPlace = formatPersonProperName(safeStr(legalData.executionPlace, '')) || stateName || 'New Delhi';
+    const rawExecPlaceVal = formatPersonProperName(safeStr(legalData.executionPlace, ''));
+    const derivedCity = extractCityFromAddress(party1.address || prop?.fullAddress, stateName);
+    const execPlace =
+      (rawExecPlaceVal && normalizeDedupKey(rawExecPlaceVal) !== normalizeDedupKey(stateName) ? rawExecPlaceVal : '') ||
+      derivedCity ||
+      stateName ||
+      'New Delhi';
     const execLocComma = formatPlaceAndState(execPlace, stateName, 'comma');
     const execLocParen = formatPlaceAndState(execPlace, stateName, 'paren');
 
@@ -984,7 +1091,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     if (isAffidavitDoc) {
       const deponentIntro = cleanLegalProseText(
         pickVal(effectivePreambleText) ||
-          `I, ${party1.fullName}${party1.entityType ? ` (${party1.entityType})` : ''}${party1.relativeName ? `, ${party1.relationshipType} ${party1.relativeName}` : ''}${party1.age ? `, ${formatAgeOrDobSegment(party1.age)}` : ''}${party1.pan ? `, bearing PAN ${party1.pan}` : ''}${party1.aadhaar ? `, Aadhaar No. ${party1.aadhaar.length <= 4 ? `XXXX-XXXX-${party1.aadhaar}` : party1.aadhaar}` : ''}${party1.address ? `, residing at ${party1.address}${party1.pincode && !party1.address.includes(party1.pincode) ? ` - ${party1.pincode}` : ''}` : ''}${party1.phone ? ` (Mob: ${party1.phone})` : ''}${party1.email ? ` (Email: ${party1.email})` : ''}, do hereby solemnly affirm and declare on oath at ${execLocComma} on this ${execDate} as under:`
+          `I, ${party1.fullName}${party1.entityType ? ` (${party1.entityType})` : ''}${party1.relativeName ? `, ${party1.relationshipType} ${party1.relativeName}` : ''}${party1.age ? `, ${formatAgeOrDobSegment(party1.age)}` : ''}${party1.pan ? `, bearing PAN ${party1.pan}` : ''}${party1.aadhaar ? `, Aadhaar No. ${party1.aadhaar.length <= 4 ? `XXXX-XXXX-${party1.aadhaar}` : party1.aadhaar}` : ''}${party1.address ? `, residing at ${party1.address}${party1.pincode && !party1.address.includes(party1.pincode) ? ` - ${party1.pincode}` : ''}` : ''}${party1.phone ? ` (Mob: ${party1.phone})` : ''}${party1.email ? ` (Email: ${party1.email})` : ''}, do hereby solemnly affirm and declare on oath as under:`
       );
 
       list.push({
@@ -1240,21 +1347,27 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       )
     });
 
-    // 6. Formal Numbered Clauses / Statements (strictly deduplicated, clean legal serif prose)
+    // 6. Formal Numbered Clauses / Statements (strictly deduplicated, single clean numbering, typos polished)
     clauses.forEach((clause, index) => {
-      const segments = splitLongClauseText(clause.body || '');
+      const cleanClauseTitle = polishUserSubmittedProse(
+        String(clause.title || '').replace(/^(?:\s*(?:clause|covenant|affirmation|para(?:graph)?)?\s*\d+\s*[.):\-–—]+\s*)+/i, '').trim()
+      );
+      const segments = splitLongClauseText(polishUserSubmittedProse(clause.body || ''));
       segments.forEach((seg, segIdx) => {
+        const cleanSeg = segIdx === 0
+          ? seg.replace(/^(?:\s*(?:clause|covenant|affirmation|para(?:graph)?)?\s*\d+\s*[.):\-–—]+\s*)+/i, '').trim()
+          : seg;
         list.push({
           id: `clause-${clause.id || index}-seg-${segIdx}`,
-          estHeight: Math.max(38, Math.ceil(seg.length / 78) * 21 + 16),
+          estHeight: Math.max(38, Math.ceil(cleanSeg.length / 78) * 21 + 16),
           node: (
             <div className="pb-2.5 text-justify legal-keep-together">
               {segIdx === 0 && (
                 <span className="font-bold">
-                  {index + 1}. {clause.title && !/^clause\s*\d+$/i.test(clause.title) ? `${clause.title}: ` : ''}
+                  {index + 1}. {cleanClauseTitle && !/^clause\s*\d+$/i.test(cleanClauseTitle) ? `${cleanClauseTitle}: ` : ''}
                 </span>
               )}
-              <span>{seg}</span>
+              <span>{cleanSeg}</span>
             </div>
           )
         });
@@ -1282,10 +1395,10 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       });
     }
 
-    // 8. Closing Statement
+    // 8. Closing Statement (never repeats Verification location & date on Affidavits)
     const hasBilateralSig = Boolean(party2 || isBilateralAgreementCategory);
     const defaultClosing = isAffidavitDoc
-      ? `Solemnly affirmed and signed by the Deponent at ${execLocComma} on this ${execDate}.`
+      ? 'Solemnly affirmed and signed by the Deponent.'
       : isNocDoc
       ? `Issued and signed by the Owner / Issuer at ${execLocComma} on this ${execDate}.`
       : witnesses.length > 0 && hasBilateralSig
@@ -1294,7 +1407,12 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       ? `IN WITNESS WHEREOF, the First Party (${roleLabels.party1Short}) and the Second Party (${roleLabels.party2Short}) have executed and signed this Agreement at ${execLocComma} on this ${execDate}.`
       : `IN WITNESS WHEREOF, the Declarant has executed and signed this instrument at ${execLocComma} on this ${execDate}.`;
 
-    const closingStatement = normalizeDatesInProse(cleanLegalProseText(pickVal(legalData.closingStatement)) || defaultClosing);
+    const rawClosing = cleanLegalProseText(pickVal(legalData.closingStatement));
+    const effectiveClosing =
+      isAffidavitDoc && (!rawClosing || /\bon\s+(?:this\s+)?\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}\b/i.test(rawClosing) || /\bat\s+/i.test(rawClosing))
+        ? 'Solemnly affirmed and signed by the Deponent.'
+        : rawClosing || defaultClosing;
+    const closingStatement = normalizeDatesInProse(effectiveClosing);
 
     list.push({
       id: 'closing_statement',
@@ -1690,7 +1808,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                         firstParty={party1.fullName}
                         secondParty={pickVal(party2?.fullName, nocRecipientName)}
                         stampDutyPaidBy={stampDutyPaidBy || party1.fullName}
-                        stampDutyAmount={safeStampDutyVal > 0 ? safeStampDutyVal : 100}
+                        stampDutyAmount={safeStampDutyVal > 0 ? safeStampDutyVal : (isAffidavitDoc ? 10 : 100)}
                         stateName={sampleStateName}
                       />
                     ) : isStampPdf ? (

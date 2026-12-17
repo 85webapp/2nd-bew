@@ -743,17 +743,32 @@ export default async function handler(req, res) {
           blockHints.stateorut,
           blockHints.stateut
         ) || 'Delhi';
-      const duty =
-        Number(
-          String(
-            sourceData.stampDutyValue ??
-              sourceData.stampDutyAmount ??
-              sourceData.legalData?.stampDutyAmount ??
-              blockHints.stampdutyvalue ??
-              blockHints.stampdutyamount ??
-              500
-          ).replace(/[^0-9.]/g, '')
-        ) || 0;
+      const duty = (() => {
+        const cands = [
+          sourceData.stampDutyValue,
+          sourceData.stampDutyAmount,
+          sourceData.stampPaperValue,
+          sourceData.stampValue,
+          sourceData.stampDuty,
+          sourceData.legalData?.stampDutyAmount,
+          sourceData.legalData?.stampDutyValue,
+          blockHints.stampdutyvalue,
+          blockHints.stampdutyamount,
+          blockHints.stamppapervalue,
+          blockHints.stampvalue,
+          blockHints.stampduty
+        ];
+        let seenZero = false;
+        for (const c of cands) {
+          if (c === undefined || c === null || c === '') continue;
+          const n = Number(String(c).replace(/[^0-9.]/g, ''));
+          if (Number.isFinite(n)) {
+            if (n > 0) return n;
+            seenZero = true;
+          }
+        }
+        return seenZero ? 0 : 500;
+      })();
       const { category, subCategory: classifiedSubCategory } = classifyOrderCategoryAndSubCategory({
         ...sourceData,
         formName,

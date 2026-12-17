@@ -95,7 +95,9 @@ export function isBannedNoiseKey(key: string): boolean {
     nk === 'availableoptions' ||
     nk === 'consentproof' ||
     nk === 'proofofdocument' ||
-    nk === 'proofsummary'
+    nk === 'proofsummary' ||
+    nk === 'cot_har' ||
+    nk.startsWith('cothar')
   ) {
     return true;
   }
@@ -333,6 +335,46 @@ export function formatPlaceAndState(
 }
 
 /**
+ * Extracts a clean City / District token from a comma-separated Indian address string
+ * (e.g. "45, teacher colony, Kharagjeet nagar, Mainpuri, Uttar Pradesh - 205001" -> "Mainpuri")
+ * when no explicit execution city/place was entered separately.
+ */
+export function extractCityFromAddress(
+  address?: string | null,
+  state?: string | null
+): string {
+  const cleanAddr = cleanLegalProseText(String(address || ''));
+  if (!cleanAddr) return '';
+  const stateNorm = normStr(state || '');
+  // Strip trailing "- 205001" or "PIN: 205001"
+  const withoutPin = cleanAddr
+    .replace(/(?:[-–—,]\s*)?(?:pin\s*(?:code)?\s*[:.\-]?\s*)?\b\d{6}\b\s*$/i, '')
+    .trim();
+  const segments = withoutPin
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (segments.length < 2) return '';
+
+  // Drop trailing state segment if it matches the resolved state
+  const last = segments[segments.length - 1];
+  if (stateNorm && (normStr(last) === stateNorm || normStr(last).includes(stateNorm))) {
+    segments.pop();
+  }
+  if (segments.length === 0) return '';
+
+  const candidate = segments[segments.length - 1];
+  if (!candidate || /^\d+$/.test(candidate) || candidate.length < 3 || candidate.length > 40) {
+    return '';
+  }
+  // Ignore obvious street/house labels if only 1-2 short parts exist
+  if (/\b(?:house|flat|plot|door|gali|lane|road|street|ward|pincode|india)\b/i.test(candidate)) {
+    return '';
+  }
+  return formatPersonProperName(candidate);
+}
+
+/**
  * Strips raw UI/form metadata artifacts while preserving clean legal prose
  * and normalizing calendar dates to Indian DD/MM/YYYY format.
  */
@@ -402,14 +444,18 @@ const COMMON_TYPO_REPLACEMENTS: Array<[RegExp, string]> = [
   [/(?<!\ba\s)\bthief\s+picked\s+my\s+pocket\b/gi, 'a thief picked my pocket'],
   [/\b(\d[\d,]*)\s+cash\b/gi, '₹$1 in cash'],
   [/\band\s+(?:pan|pen)\s+lost\b/gi, 'along with my PAN Card were lost'],
+  [/\b(?:pan|pen)\s*crd\b/gi, 'PAN Card'],
   [/\bpen\s*card\b/gi, 'PAN Card'],
   [/\bpen\s*(?:no\.?|number)\b/gi, 'PAN Number'],
   [/\bpancard\b/gi, 'PAN Card'],
   [/\bpan\s+card\b/gi, 'PAN Card'],
   [/\bpan\s*(?:no\.?|number)\b/gi, 'PAN Number'],
   [/\bpan\b/gi, 'PAN'],
+  [/\b(?:adhar|aadhar|adhaar|addhar|aadhaar)\s*crd\b/gi, 'Aadhaar Card'],
   [/\b(?:adhar|aadhar|adhaar|addhar|aadhaar)\s*card\b/gi, 'Aadhaar Card'],
   [/\b(?:adhar|aadhar|adhaar|addhar)\b/gi, 'Aadhaar'],
+  [/\bvoter\s*(?:id\s*)?crd\b/gi, 'Voter ID Card'],
+  [/\bcrd\b/gi, 'Card'],
   [/\bgstin\b/gi, 'GSTIN'],
   [/\bgst\b/gi, 'GST'],
   [/\bimei\b/gi, 'IMEI'],
@@ -806,9 +852,25 @@ function tokenJaccard(a: string, b: string): number {
   return inter / (wordsA.size + wordsB.size - inter);
 }
 
+function stripLeadingClauseNumber(txt: string): string {
+  let out = String(txt || '').trim();
+  for (let k = 0; k < 4; k++) {
+    const next = out
+      .replace(/^\s*(?:(?:clause|covenant|affirmation|para(?:graph)?|point|item)\s*)?\d+\s*[.):\-–—]+\s*/i, '')
+      .replace(/^\s*(?:clause|covenant|affirmation|para(?:graph)?|point|item)\s*\d+\b\s*:?\s*/i, '')
+      .trim();
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+const STAMP_OR_HEADER_LEAK_TITLE_RE =
+  /^(?:stamp\s*duty\s*(?:paid\s*by|amount|value|mode|option)|stamp\s*paper\s*(?:value|amount|mode|option)|e[\s-]*stamp\s*(?:value|mode)|state\s*\/?\s*union\s*territory|document\s*category|total\s*price|order\s*id|submitted\s*(?:date|time|timestamp))$/i;
+
 /**
- * Strips broken/metadata clauses, filters out platform indemnity disclaimers,
- * and deduplicates repeated covenants semantically.
+ * Strips broken/metadata clauses, filters out platform indemnity disclaimers & leaked stamp/billing clauses,
+ * removes duplicate leading numbering ("1. 1. ..."), and deduplicates repeated covenants semantically.
  */
 export function deduplicateAndCleanClauses(rawClauses: Array<{ id?: string; title?: string; body?: string }>): CleanClause[] {
   const cleanedList: CleanClause[] = [];
@@ -825,14 +887,22 @@ export function deduplicateAndCleanClauses(rawClauses: Array<{ id?: string; titl
     if (isPlatformIndemnityText(rawTitle) || isPlatformIndemnityText(rawBody)) continue;
     if (isBannedNoiseKey(rawTitle) && isBannedNoiseText(rawBody)) continue;
 
-    const cleanBody = polishUserSubmittedProse(rawBody);
-    let cleanTitle = polishUserSubmittedProse(rawTitle)
-      .replace(/^Covenant\s*\d+\s*:?\s*/i, '')
-      .replace(/^Affirmation\s*\d+\s*:?\s*/i, '')
-      .trim();
+    const cleanBody = stripLeadingClauseNumber(polishUserSubmittedProse(rawBody));
+    let cleanTitle = stripLeadingClauseNumber(polishUserSubmittedProse(rawTitle));
 
     if (!cleanBody || isBannedNoiseText(cleanBody)) continue;
-    if (isBannedNoiseKey(cleanTitle)) cleanTitle = '';
+    if (isBannedNoiseKey(cleanTitle) || STAMP_OR_HEADER_LEAK_TITLE_RE.test(cleanTitle)) {
+      if (
+        STAMP_OR_HEADER_LEAK_TITLE_RE.test(cleanTitle) ||
+        /^(?:that\s+)?(?:the\s+)?stamp\s*(?:duty|paper)\s*(?:paid\s*by|value|amount|mode)\b/i.test(cleanBody)
+      ) {
+        continue;
+      }
+      cleanTitle = '';
+    }
+    if (/^(?:that\s+)?(?:the\s+)?stamp\s*duty\s*(?:paid\s*by|is\s+paid\s+by)\b/i.test(cleanBody)) {
+      continue;
+    }
 
     const combined = `${cleanTitle} ${cleanBody}`.trim();
     const normBody = normStr(cleanBody);
@@ -949,7 +1019,7 @@ export interface ViewQaEntry {
   answer: string;
 }
 
-const VIEW_CORE_PERSON_PROP_NORMS = new Set([
+export const VIEW_CORE_PERSON_PROP_NORMS = new Set([
   'fullname', 'name', 'firstpartyname', 'party1name', 'landlordname', 'lessorname',
   'deponentname', 'ownername', 'sellername', 'clientname', 'disclosingpartyname',
   'secondpartyname', 'secondpartyfullname', 'party2name', 'tenantname', 'lesseename',
@@ -959,9 +1029,11 @@ const VIEW_CORE_PERSON_PROP_NORMS = new Set([
   'age', 'dob', 'dateofbirth', 'birthdate', 'ageordob', 'agedob', 'deponentdob',
   'pan', 'pannumber', 'pancard', 'aadhaar', 'aadhaarnumber', 'aadhaarlast4',
   'phone', 'mobile', 'mobilenumber', 'phonenumber', 'contactnumber', 'email', 'emailid', 'emailaddress',
-  'address', 'fulladdress', 'residentialaddress', 'permanentaddress', 'currentaddress', 'pincode',
-  'state', 'stateut', 'stampdutyvalue', 'stampdutyamount', 'stamppapervalue',
-  'stampdutypaidby', 'stamppapermode', 'executiondate', 'executionplace',
+  'address', 'fulladdress', 'residentialaddress', 'permanentaddress', 'currentaddress', 'pincode', 'postalcode', 'zip',
+  'state', 'stateut', 'stateorut', 'jurisdictionstate', 'documentcategory',
+  'stampdutyvalue', 'stampdutyamount', 'stamppapervalue', 'stampvalue', 'stampamount', 'stampduty',
+  'stampdutypaidby', 'stamppaidby', 'dutypaidby', 'costpaidby', 'stamppapermode', 'stamppaperoverride',
+  'executiondate', 'executionplace', 'executioncity', 'executionstate',
   'verificationcity', 'verificationstate', 'verificationplace', 'verificationdate',
   'verificationcitycityplace', 'verificationcitystateut',
   'monthlyrent', 'rentamount', 'monthlyrentorconsideration', 'securitydeposit',
@@ -1125,23 +1197,30 @@ export function mergeAddressSegments(
   parts: Array<string | undefined | null>,
   pincode?: string | null
 ): string {
+  const cleanCandidates: string[] = [];
+  for (const raw of parts) {
+    const val = cleanLegalProseText(String(raw || '').replace(/^[,\s-]+|[,\s]+$/g, ''));
+    if (!val || isMissingPlaceholderValue(val)) continue;
+    cleanCandidates.push(val);
+  }
+
+  // Sort multi-part / fuller addresses first so a bare single-word state never precedes or duplicates a full street address
+  const prioritized = [...cleanCandidates].sort((a, b) => {
+    const aRich = /[,0-9]/.test(a) ? 1 : 0;
+    const bRich = /[,0-9]/.test(b) ? 1 : 0;
+    if (aRich !== bRich) return bRich - aRich;
+    return b.length - a.length;
+  });
+
   const cleanParts: string[] = [];
   const seenLower = new Set<string>();
 
-  const pushUnique = (raw?: string | null) => {
-    const val = cleanLegalProseText(String(raw || '').replace(/^[,\s-]+|[,\s]+$/g, ''));
-    if (!val || isMissingPlaceholderValue(val)) return;
+  for (const val of prioritized) {
     const normVal = normStr(val);
-    if (!normVal) return;
-    if (seenLower.has(normVal)) return;
-    // Avoid adding a standalone smaller part if already cleanly inside a previously added fuller part
-    if (cleanParts.some((prev) => normStr(prev).includes(normVal))) return;
+    if (!normVal || seenLower.has(normVal)) continue;
+    if (cleanParts.some((prev) => normStr(prev).includes(normVal))) continue;
     seenLower.add(normVal);
     cleanParts.push(val);
-  };
-
-  for (const p of parts) {
-    pushUnique(p);
   }
 
   let combined = cleanParts.join(', ').replace(/,\s*,+/g, ', ').trim();
@@ -1955,7 +2034,12 @@ export function findAuthoritativeViewField(entries: ViewQaEntry[], keyPatterns: 
 export function shouldDiscardPrebuiltPreamble(
   preambleText: string,
   authoritativeDob: string,
-  boilerplateClausesDetected: boolean
+  boilerplateClausesDetected: boolean,
+  expectedHints?: {
+    relativeName?: string | null;
+    address?: string | null;
+    fullName?: string | null;
+  }
 ): boolean {
   const text = normalizeDatesInProse(String(preambleText || '').trim());
   if (!text) return false;
@@ -1963,16 +2047,46 @@ export function shouldDiscardPrebuiltPreamble(
   if (boilerplateClausesDetected) return true;
   if (/\baged\s+\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}/i.test(text)) return true;
 
+  const textNorm = normStr(text);
+
+  // Reject vague/incomplete preambles that omitted Father/Husband Name when present in View/order data
+  const relClean = cleanLegalProseText(String(expectedHints?.relativeName || ''));
+  if (relClean && relClean.length >= 3) {
+    const relNorm = normStr(relClean);
+    if (relNorm && !textNorm.includes(relNorm)) {
+      return true;
+    }
+  }
+
+  // Reject vague/collapsed preambles that say only "residing at Uttar Pradesh" when detailed street/city/PIN exists
+  const addrClean = cleanLegalProseText(String(expectedHints?.address || ''));
+  if (addrClean && (/[0-9,]/.test(addrClean) || addrClean.length > 22)) {
+    const addrTokens = addrClean
+      .split(/[\s,.\-]+/)
+      .map((t) => normStr(t))
+      .filter((t) => t.length >= 4);
+    const hasDetailedPin = addrClean.match(/\b\d{6}\b/)?.[0];
+    if (hasDetailedPin && !text.includes(hasDetailedPin)) {
+      return true;
+    }
+    const localTokens = addrTokens.slice(0, Math.max(1, addrTokens.length - 2));
+    if (localTokens.length > 0 && !localTokens.some((tok) => textNorm.includes(tok))) {
+      return true;
+    }
+  }
+
   const rawDob = String(authoritativeDob || '').trim();
   const expectedDob = formatDateDDMMYYYY(rawDob) || rawDob;
   if (expectedDob) {
     const dobYearMatch = expectedDob.match(/\b(19\d{2}|20\d{2})\b/);
     if (dobYearMatch) {
       const expectedYear = dobYearMatch[1];
-      const hasDobContext = /\b(?:aged|dob|date\s*of\s*birth|birth|जन्म)\b/i.test(text);
-      if (hasDobContext && !text.includes(expectedDob) && !text.includes(expectedYear)) {
+      if (!text.includes(expectedDob) && !text.includes(expectedYear)) {
         return true;
       }
+    } else if (/^\d{1,3}$/.test(expectedDob)) {
+      const hasDobContext = /\b(?:aged|dob|date\s*of\s*birth|birth|जन्म)\b/i.test(text);
+      if (hasDobContext && !text.includes(expectedDob)) return true;
     }
   }
   return false;
