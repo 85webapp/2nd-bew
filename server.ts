@@ -724,9 +724,11 @@ async function handleRenderPdf(req: Request, res: Response) {
   try {
     let effectiveOrder = order;
     const isReg = effectiveOrder.category === 'registration' || (effectiveOrder.registrationData && !effectiveOrder.legalData);
+    const isReq = classifySubmissionKind(effectiveOrder) === 'request';
     const aiVersion = Number(effectiveOrder.legalData?.aiDraftVersion || 0);
     if (
       !isReg &&
+      !isReq &&
       (!effectiveOrder.legalData?.aiFormatted || aiVersion < CURRENT_AI_DRAFT_VERSION) &&
       process.env.GEMINI_API_KEY?.trim()
     ) {
@@ -902,6 +904,17 @@ app.post('/api/ai/draft-legal', async (req: Request, res: Response) => {
     const order = body.order || body;
     if (!order || typeof order !== 'object') {
       return res.status(400).json({ success: false, errorCode: 'INVALID_INPUT', error: 'Order payload is required.' });
+    }
+
+    const { category: clsCat } = classifyOrderCategoryAndSubCategory(order);
+    const clsKind = classifySubmissionKind({ ...order, category: clsCat });
+    if (clsKind === 'request' || (clsCat === 'registration' && body.forceRegenerate !== true)) {
+      return res.status(200).json({
+        success: false,
+        skipped: true,
+        errorCode: 'NOT_A_LEGAL_FORM',
+        error: 'A4 AI legal drafting applies only to Legal Document Forms (skipped for Request submissions).'
+      });
     }
 
     const result = await structureLegalDraftWithGemini(order, {
@@ -1836,7 +1849,7 @@ async function handleReceiveOrder(req: Request, res: Response) {
         stampDutyAmount: duty,
         state,
         executionDate: orderData.legalData?.executionDate || orderData.executionDate || blockHints.verificationdate || new Date().toISOString().split('T')[0],
-        executionPlace: orderData.legalData?.executionPlace || orderData.executionPlace || blockHints.verificationplace || state,
+        executionPlace: orderData.legalData?.executionPlace || orderData.executionPlace || blockHints.verificationplace || '',
         party1: {
           fullName: party1Obj.fullName || clientName,
           phone: party1Obj.phone || clientPhone,
@@ -1895,38 +1908,6 @@ async function handleReceiveOrder(req: Request, res: Response) {
       }
     : null;
 
-  // 5. Generate Clean Legal Document PDF (if legal or legalData present)
-  let pdfBuffer: Buffer;
-  try {
-    pdfBuffer = await generateLegalAgreementPdf({
-      ...orderData,
-      id: orderId,
-      category: inferredCategory,
-      stampDutyPaidBy: orderData.stampDutyPaidBy,
-      formName,
-      clientName,
-      clientPhone,
-      clientEmail,
-      state,
-      stampDutyValue: duty,
-      legalData: normalizedLegalData || undefined,
-      registrationData: normalizedRegistrationData || undefined,
-      rawPayload: orderData,
-      overlayProvision: true
-    });
-  } catch (pdfErr: any) {
-    return res.status(500).json({
-      success: false,
-      hmacVerified: hmacCheck.hmacVerified,
-      error: 'Legal document PDF generation failed: ' + pdfErr.message
-    });
-  }
-
-  // 6. Upload Generated PDF to Cloudinary (or Local Secure Document Store)
-  const uploadResult = await uploadPdfToCloudinary(pdfBuffer, orderId, `Legal_Agreement_${orderId}.pdf`);
-  const hostUrl = req.headers.host ? `${req.protocol}://${req.headers.host}` : '';
-  const fullPdfDownloadUrl = uploadResult.url.startsWith('http') ? uploadResult.url : `${hostUrl}${uploadResult.url}`;
-
   const computedSubmissionKind = classifySubmissionKind({
     ...orderData,
     id: orderId,
@@ -1942,6 +1923,42 @@ async function handleReceiveOrder(req: Request, res: Response) {
     uploadedFiles: mediaResult.uploadedFiles,
     rawPayload: orderData
   });
+
+  // 5 & 6. Generate & upload A4 Legal Document PDF ONLY for Legal Forms (skip Request & Registration submissions)
+  let fullPdfDownloadUrl = '';
+  let pdfProvider = 'none';
+  if (inferredCategory === 'legal' && computedSubmissionKind === 'form') {
+    let pdfBuffer: Buffer;
+    try {
+      pdfBuffer = await generateLegalAgreementPdf({
+        ...orderData,
+        id: orderId,
+        category: inferredCategory,
+        stampDutyPaidBy: orderData.stampDutyPaidBy,
+        formName,
+        clientName,
+        clientPhone,
+        clientEmail,
+        state,
+        stampDutyValue: duty,
+        legalData: normalizedLegalData || undefined,
+        registrationData: normalizedRegistrationData || undefined,
+        rawPayload: orderData,
+        overlayProvision: true
+      });
+    } catch (pdfErr: any) {
+      return res.status(500).json({
+        success: false,
+        hmacVerified: hmacCheck.hmacVerified,
+        error: 'Legal document PDF generation failed: ' + pdfErr.message
+      });
+    }
+
+    const uploadResult = await uploadPdfToCloudinary(pdfBuffer, orderId, `Legal_Agreement_${orderId}.pdf`);
+    const hostUrl = req.headers.host ? `${req.protocol}://${req.headers.host}` : '';
+    fullPdfDownloadUrl = uploadResult.url.startsWith('http') ? uploadResult.url : `${hostUrl}${uploadResult.url}`;
+    pdfProvider = uploadResult.provider;
+  }
 
   // 7. Build Complete Persistent Order Record (All Described Data + Media + Files)
   const completeOrderRecord = {
@@ -1966,7 +1983,7 @@ async function handleReceiveOrder(req: Request, res: Response) {
       ...(orderData.stampData || {}),
       pdfUrl: fullPdfDownloadUrl,
       verified: Boolean(orderData.stampData?.verified),
-      provider: uploadResult.provider
+      provider: pdfProvider
     },
     photoUrl: mediaResult.photoUrl,
     mediaUrls: mediaResult.mediaUrls,
@@ -2008,9 +2025,7 @@ async function handleReceiveOrder(req: Request, res: Response) {
 • *राज्य:* ${state}
 • *स्टाम्प ड्यूटी:* ₹${duty}/-
 • *अटैच्ड फाइल्स:* ${mediaResult.uploadedFiles.length}
-• *HMAC वेरिफ़ाइड:* ${hmacCheck.hmacVerified ? '✅ YES' : '⚠️ NO'}
-
-📄 *दस्तावेज़ लिंक:* [PDF देखें](${fullPdfDownloadUrl})`;
+• *HMAC वेरिफ़ाइड:* ${hmacCheck.hmacVerified ? '✅ YES' : '⚠️ NO'}${fullPdfDownloadUrl ? `\n\n📄 *दस्तावेज़ लिंक:* [PDF देखें](${fullPdfDownloadUrl})` : ''}`;
 
   const notificationEntry = {
     id: `tg-${Date.now()}`,
@@ -2089,7 +2104,7 @@ async function handleReceiveOrder(req: Request, res: Response) {
     photoUrl: mediaResult.photoUrl,
     mediaUrls: mediaResult.mediaUrls,
     uploadedFiles: mediaResult.uploadedFiles,
-    storageProvider: uploadResult.provider,
+    storageProvider: pdfProvider,
     telegramNotification: notificationEntry.status,
     hmacVerified: hmacCheck.hmacVerified,
     mainDbBackend: isNeonMainDocConfigured() ? 'Neon PostgreSQL (DATABASE_URL)' : 'Primary Supabase',

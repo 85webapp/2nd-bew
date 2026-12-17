@@ -6,6 +6,7 @@
  */
 
 import { structureLegalDraftWithGemini } from '../_aiLegalDraft.js';
+import { classifyOrderCategoryAndSubCategory, classifySubmissionKind } from '../_orderClassification.js';
 
 export default async function handler(req, res) {
   const reqOrigin = req.headers['origin'] || '*';
@@ -31,6 +32,17 @@ export default async function handler(req, res) {
     const order = body.order || body;
     if (!order || typeof order !== 'object') {
       return res.status(400).json({ success: false, errorCode: 'INVALID_INPUT', error: 'Order payload is required.' });
+    }
+
+    const { category } = classifyOrderCategoryAndSubCategory(order);
+    const submissionKind = classifySubmissionKind({ ...order, category });
+    if (submissionKind === 'request' || (category === 'registration' && body.forceRegenerate !== true)) {
+      return res.status(200).json({
+        success: false,
+        skipped: true,
+        errorCode: 'NOT_A_LEGAL_FORM',
+        error: 'A4 AI legal drafting applies only to Legal Document Forms (skipped for Request submissions).'
+      });
     }
 
     const result = await structureLegalDraftWithGemini(order, {

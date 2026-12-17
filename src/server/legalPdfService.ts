@@ -26,6 +26,8 @@ import {
   findAuthoritativeViewField,
   formatAgeOrDobSegment,
   formatDateDDMMYYYY,
+  formatPersonProperName,
+  formatPlaceAndState,
   getPartyRoleLabels,
   getTodayDDMMYYYY,
   isBannedNoiseKey,
@@ -38,6 +40,7 @@ import {
   mergeAddressSegments,
   normalizeDatesInProse,
   ParticularsRow,
+  polishAddressLine,
   polishUserSubmittedProse,
   refineClausesWithDocumentSpecifics,
   shouldDiscardPrebuiltPreamble,
@@ -368,45 +371,53 @@ export async function generateLegalAgreementPdf(
       const roleLabels = getPartyRoleLabels(docCategory, docTitle);
 
       const p1Raw: any = order.legalData?.party1 || order.party1 || raw.party1 || {};
+      const p1RawName = pickVal(p1Raw.fullName, p1Raw.name, nestedCtx.party1.fullName, order.clientName) || 'Deponent / Executant';
+      const p1RawPan = pickVal(p1Raw.pan, p1Raw.panNumber, nestedCtx.party1.pan);
       const p1 = {
         ...p1Raw,
-        fullName: pickVal(p1Raw.fullName, p1Raw.name, nestedCtx.party1.fullName, order.clientName) || 'Deponent / Executant',
+        fullName: formatPersonProperName(p1RawName) || p1RawName,
         relationshipType: pickVal(p1Raw.relationshipType, nestedCtx.party1.relationshipType) || 'S/o',
-        relativeName: pickVal(p1Raw.relativeName, p1Raw.fatherName, p1Raw.fatherHusbandName, nestedCtx.party1.relativeName),
+        relativeName: formatPersonProperName(pickVal(p1Raw.relativeName, p1Raw.fatherName, p1Raw.fatherHusbandName, nestedCtx.party1.relativeName)),
         age: pickVal(viewDobOrAge, p1Raw.age, nestedCtx.party1.ageOrDob, nestedCtx.party1.age),
-        pan: pickVal(p1Raw.pan, p1Raw.panNumber, nestedCtx.party1.pan),
+        pan: p1RawPan ? p1RawPan.toUpperCase() : '',
         phone: pickVal(p1Raw.phone, p1Raw.mobile, nestedCtx.party1.phone, order.clientPhone),
         email: pickVal(p1Raw.email, nestedCtx.party1.email, order.clientEmail, raw.clientEmail, raw.email),
-        address: mergeAddressSegments([
-          pickVal(p1Raw.address, p1Raw.fullAddress, nestedCtx.party1.address, raw.address),
-          assembledAddresses.party1FullAddress
-        ]),
-        entityType: pickVal(p1Raw.entityType, nestedCtx.party1.entityType, raw.landlordEntityType, raw.firstPartyEntityType),
+        address: polishAddressLine(
+          mergeAddressSegments([
+            pickVal(p1Raw.address, p1Raw.fullAddress, nestedCtx.party1.address, raw.address),
+            assembledAddresses.party1FullAddress
+          ])
+        ),
+        entityType: formatPersonProperName(pickVal(p1Raw.entityType, nestedCtx.party1.entityType, raw.landlordEntityType, raw.firstPartyEntityType)),
         aadhaar: pickVal(p1Raw.aadhaar, p1Raw.aadhaarNumber, p1Raw.aadhaarLast4, nestedCtx.party1.aadhaar),
         pincode: pickVal(p1Raw.pincode, nestedCtx.party1.pincode, raw.landlordPincode, rawFormData.pincode, assembledAddresses.party1Pincode),
         signedByPoa: Boolean(p1Raw.signedByPoa ?? nestedCtx.party1.signedByPoa ?? raw.signedByPoa),
-        poaHolderName: pickVal(p1Raw.poaHolderName, nestedCtx.party1.poaHolderName, raw.poaHolderName, raw.poaDetails),
-        propertyOwnershipProofType: pickVal(p1Raw.propertyOwnershipProofType, nestedCtx.party1.propertyOwnershipProofType, raw.propertyOwnershipProofType)
+        poaHolderName: formatPersonProperName(pickVal(p1Raw.poaHolderName, nestedCtx.party1.poaHolderName, raw.poaHolderName, raw.poaDetails)),
+        propertyOwnershipProofType: polishUserSubmittedProse(pickVal(p1Raw.propertyOwnershipProofType, nestedCtx.party1.propertyOwnershipProofType, raw.propertyOwnershipProofType))
       };
 
       const isStrictUnilateral = docCategory === 'affidavit' || docCategory === 'noc';
+      const isBilateralAgreementDoc = docCategory === 'agreement' && order.legalData?.includeSecondParty !== false;
       const shouldIncludeSecondParty = !isStrictUnilateral && nestedCtx.hasRealParty2 && order.legalData?.includeSecondParty !== false;
       const p2Raw: any = shouldIncludeSecondParty ? (order.legalData?.party2 || order.party2 || raw.party2 || {}) : null;
+      const p2RawPan = p2Raw ? pickVal(p2Raw.pan, p2Raw.panNumber, nestedCtx.party2?.pan) : '';
       const p2 = p2Raw
         ? {
             ...p2Raw,
-            fullName: pickVal(p2Raw.fullName, p2Raw.name, nestedCtx.party2?.fullName),
+            fullName: formatPersonProperName(pickVal(p2Raw.fullName, p2Raw.name, nestedCtx.party2?.fullName)),
             relationshipType: pickVal(p2Raw.relationshipType, nestedCtx.party2?.relationshipType) || 'S/o',
-            relativeName: pickVal(p2Raw.relativeName, p2Raw.fatherName, p2Raw.fatherHusbandName, nestedCtx.party2?.relativeName),
+            relativeName: formatPersonProperName(pickVal(p2Raw.relativeName, p2Raw.fatherName, p2Raw.fatherHusbandName, nestedCtx.party2?.relativeName)),
             age: pickVal(p2Raw.age, nestedCtx.party2?.ageOrDob, nestedCtx.party2?.age),
-            pan: pickVal(p2Raw.pan, p2Raw.panNumber, nestedCtx.party2?.pan),
+            pan: p2RawPan ? p2RawPan.toUpperCase() : '',
             phone: pickVal(p2Raw.phone, p2Raw.mobile, nestedCtx.party2?.phone),
             email: pickVal(p2Raw.email, nestedCtx.party2?.email, raw.tenantEmail),
-            address: mergeAddressSegments([
-              pickVal(p2Raw.address, p2Raw.fullAddress, nestedCtx.party2?.address),
-              assembledAddresses.party2FullAddress
-            ]),
-            entityType: pickVal(p2Raw.entityType, nestedCtx.party2?.entityType, raw.lesseeEntityType),
+            address: polishAddressLine(
+              mergeAddressSegments([
+                pickVal(p2Raw.address, p2Raw.fullAddress, nestedCtx.party2?.address),
+                assembledAddresses.party2FullAddress
+              ])
+            ),
+            entityType: formatPersonProperName(pickVal(p2Raw.entityType, nestedCtx.party2?.entityType, raw.lesseeEntityType)),
             aadhaar: pickVal(p2Raw.aadhaar, p2Raw.aadhaarNumber, p2Raw.aadhaarLast4, nestedCtx.party2?.aadhaar),
             pincode: pickVal(p2Raw.pincode, nestedCtx.party2?.pincode, raw.tenantPincode, assembledAddresses.party2Pincode)
           }
@@ -414,7 +425,7 @@ export async function generateLegalAgreementPdf(
       const hasValidP2 = Boolean(p2 && (p2.fullName || p2.phone || p2.email || p2.address));
 
       const nocRecipientName = docCategory === 'noc'
-        ? pickVal(nestedCtx.party2?.fullName, order.legalData?.party2?.fullName, raw.applicantName, raw.businessName, raw.tenantName, raw.companyName)
+        ? formatPersonProperName(pickVal(nestedCtx.party2?.fullName, order.legalData?.party2?.fullName, raw.applicantName, raw.businessName, raw.tenantName, raw.companyName))
         : '';
 
       const rawProp: any = order.legalData?.propertyDetails || order.propertyDetails || raw.propertyDetails || null;
@@ -425,22 +436,26 @@ export async function generateLegalAgreementPdf(
       const prop = hasRealProp
         ? {
             ...(rawProp || {}),
-            fullAddress: mergeAddressSegments([
-              pickVal(rawProp?.fullAddress, rawProp?.propertyAddress, rawProp?.address),
-              assembledAddresses.premisesFullAddress
-            ])
+            fullAddress: polishAddressLine(
+              mergeAddressSegments([
+                pickVal(rawProp?.fullAddress, rawProp?.propertyAddress, rawProp?.address),
+                assembledAddresses.premisesFullAddress
+              ])
+            )
           }
         : null;
       const aff: any = order.legalData?.affidavitDetails || order.affidavitDetails || raw.affidavitDetails || null;
 
-      const state = pickVal(order.legalData?.state, nestedCtx.state, order.state, raw.state) || 'Delhi';
+      const state = formatPersonProperName(pickVal(order.legalData?.state, nestedCtx.state, order.state, raw.state)) || 'Delhi';
       const duty = Number(order.stampDutyValue ?? order.stampDutyAmount ?? order.legalData?.stampDutyAmount ?? nestedCtx.stampDutyValue ?? 0) || 0;
       const rawExecDate = pickVal(order.legalData?.executionDate, nestedCtx.executionDate, raw.executionDate);
       const execDate = formatDateDDMMYYYY(rawExecDate) || normalizeDatesInProse(rawExecDate) || getTodayDDMMYYYY();
-      const execPlace = pickVal(order.legalData?.executionPlace, nestedCtx.executionPlace, raw.executionPlace, state) || 'New Delhi';
+      const execPlace = formatPersonProperName(pickVal(order.legalData?.executionPlace, nestedCtx.executionPlace, raw.executionPlace, '')) || state || 'New Delhi';
+      const execLocComma = formatPlaceAndState(execPlace, state, 'comma');
+      const execLocParen = formatPlaceAndState(execPlace, state, 'paren');
 
       const documentCategoryStr = pickVal(nestedCtx.documentCategory, raw.documentCategory, raw.rentCategory, raw.leaseCategory, prop?.premisesType);
-      const purposeOfTenancy = pickVal(raw.purposeOfTenancy, raw.specificPurpose, raw.tenancyPurpose, rawFormData.purposeOfTenancy);
+      const purposeOfTenancy = polishUserSubmittedProse(pickVal(raw.purposeOfTenancy, raw.specificPurpose, raw.tenancyPurpose, rawFormData.purposeOfTenancy));
       const stampPaperMode = pickVal(nestedCtx.stampPaperMode, raw.stampPaperMode, raw.stampProcurementMode, raw.procurementMode);
       const stampDutyPaidBy = pickVal(nestedCtx.stampDutyPaidBy, order.stampDutyPaidBy, raw.stampDutyPaidBy, order.stampData?.stampDutyPaidBy);
 
@@ -475,9 +490,24 @@ export async function generateLegalAgreementPdf(
       const isAffidavitDoc = docCategory === 'affidavit';
       const isNocDoc = docCategory === 'noc';
       const isDeclarationDoc = docCategory === 'declaration';
-      const isUnilateralDoc = !hasValidP2 && (isAffidavitDoc || isNocDoc || isDeclarationDoc || order.legalData?.includeSecondParty === false);
+      const isUnilateralDoc = !hasValidP2 && !isBilateralAgreementDoc && (isAffidavitDoc || isNocDoc || isDeclarationDoc || order.legalData?.includeSecondParty === false);
 
-      const submittedWitnesses = order.legalData?.includeWitnesses === false ? [] : nestedCtx.witnesses;
+      const submittedWitnesses = order.legalData?.includeWitnesses === false
+        ? []
+        : (nestedCtx.witnesses || []).map((w) => ({
+            name: formatPersonProperName(w.name) || w.name,
+            address: polishAddressLine(w.address || ''),
+            phone: w.phone || '',
+            isBlankSlot: false
+          }));
+      const effectiveWitnesses = submittedWitnesses.length > 0
+        ? submittedWitnesses
+        : (isBilateralAgreementDoc && order.legalData?.includeWitnesses !== false
+            ? [
+                { name: 'Witness 1 (Name & Address)', address: '', phone: '', isBlankSlot: true },
+                { name: 'Witness 2 (Name & Address)', address: '', phone: '', isBlankSlot: true }
+              ]
+            : []);
 
       const confirmedDeclarationTexts: string[] = [];
       const seenDeclNorm = new Set<string>();
@@ -543,7 +573,7 @@ export async function generateLegalAgreementPdf(
       // Extract clean, concise particulars rows (short key-value facts only; narratives go into Clauses)
       const particularsRows: ParticularsRow[] = [];
       const seenPartNorm = new Set<string>();
-      const isFreshAi = Boolean(order.legalData?.aiFormatted && Number(order.legalData?.aiDraftVersion || 0) >= 6 && !hasBoilerplateClauses);
+      const isFreshAi = Boolean(order.legalData?.aiFormatted && Number(order.legalData?.aiDraftVersion || 0) >= 7 && !hasBoilerplateClauses);
 
       if (Array.isArray(order.legalData?.particularsTable) && order.legalData.particularsTable.length > 0) {
         for (const r of order.legalData.particularsTable) {
@@ -697,28 +727,28 @@ export async function generateLegalAgreementPdf(
       if (isAffidavitDoc) {
         const openingSentence = cleanLegalProseText(
           pickVal(effectivePreambleText) ||
-            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.aadhaar ? `, Aadhaar No. ${p1.aadhaar.length <= 4 ? `XXXX-XXXX-${p1.aadhaar}` : p1.aadhaar}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}${p1.email ? ` (Email: ${p1.email})` : ''}, do hereby solemnly affirm and declare on oath at ${execPlace}, ${state} on this ${execDate} as under:`
+            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.aadhaar ? `, Aadhaar No. ${p1.aadhaar.length <= 4 ? `XXXX-XXXX-${p1.aadhaar}` : p1.aadhaar}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}${p1.email ? ` (Email: ${p1.email})` : ''}, do hereby solemnly affirm and declare on oath at ${execLocComma} on this ${execDate} as under:`
         );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(openingSentence, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
         doc.moveDown(0.65);
       } else if (isNocDoc) {
         const nocIntro = cleanLegalProseText(
           pickVal(effectivePreambleText) ||
-            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.address ? `, owner / authorized signatory residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}, do hereby issue this No Objection Certificate at ${execPlace}, ${state} on this ${execDate}${nocRecipientName ? ` in favour of ${nocRecipientName}` : ''}${prop?.fullAddress ? ` in respect of premises situated at ${prop.fullAddress}` : ''}, and confirm as follows:`
+            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.address ? `, owner / authorized signatory residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}, do hereby issue this No Objection Certificate at ${execLocComma} on this ${execDate}${nocRecipientName ? ` in favour of ${nocRecipientName}` : ''}${prop?.fullAddress ? ` in respect of premises situated at ${prop.fullAddress}` : ''}, and confirm as follows:`
         );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(nocIntro, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
         doc.moveDown(0.65);
       } else if (isUnilateralDoc) {
         const declIntro = cleanLegalProseText(
           pickVal(effectivePreambleText) ||
-            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, PAN: ${p1.pan}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? `, Mobile: ${p1.phone}` : ''}${p1.email ? `, Email: ${p1.email}` : ''}, do hereby execute and declare this ${docTitle} at ${execPlace}, ${state} on this ${execDate} as follows:`
+            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, PAN: ${p1.pan}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? `, Mobile: ${p1.phone}` : ''}${p1.email ? `, Email: ${p1.email}` : ''}, do hereby execute and declare this ${docTitle} at ${execLocComma} on this ${execDate} as follows:`
         );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(declIntro, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
         doc.moveDown(0.65);
       } else {
         const preambleStr = cleanLegalProseText(
           pickVal(effectivePreambleText) ||
-            `THIS ${docTitle} is made and executed at ${execPlace} (${state}) on this ${execDate}${duty > 0 ? ` (Non-Judicial Stamp Duty: ₹${duty}/-${stampDutyPaidBy ? `, paid by ${stampDutyPaidBy}` : ''})` : ''}${hasValidP2 ? ', BETWEEN:' : ':'}`
+            `THIS ${docTitle} is made and executed at ${execLocParen} on this ${execDate}${duty > 0 ? ` (Non-Judicial Stamp Duty: ₹${duty}/-${stampDutyPaidBy ? `, paid by ${stampDutyPaidBy}` : ''})` : ''}${hasValidP2 ? ', BETWEEN:' : ':'}`
         );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(preambleStr, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
         doc.moveDown(0.5);
@@ -974,15 +1004,16 @@ export async function generateLegalAgreementPdf(
       // Closing & Signatures
       ensurePageSpace(115);
       doc.moveDown(0.4);
+      const hasBilateralSig = Boolean((hasValidP2 && p2) || isBilateralAgreementDoc);
       const defaultClosing = isAffidavitDoc
-        ? `Solemnly affirmed and signed by the Deponent at ${execPlace}, ${state} on this ${execDate}.`
+        ? `Solemnly affirmed and signed by the Deponent at ${execLocComma} on this ${execDate}.`
         : isNocDoc
-        ? `Issued and signed by the Owner / Issuer at ${execPlace}, ${state} on this ${execDate}.`
-        : submittedWitnesses.length > 0 && hasValidP2
-        ? `IN WITNESS WHEREOF, the First Party (${roleLabels.party1Short}) and the Second Party (${roleLabels.party2Short}) have set their respective hands hereunto at ${execPlace}, ${state} on this ${execDate} in the presence of the witnesses named below.`
-        : hasValidP2
-        ? `IN WITNESS WHEREOF, the First Party (${roleLabels.party1Short}) and the Second Party (${roleLabels.party2Short}) have executed and signed this Agreement at ${execPlace}, ${state} on this ${execDate}.`
-        : `IN WITNESS WHEREOF, the Declarant has signed and executed this instrument at ${execPlace}, ${state} on this ${execDate}.`;
+        ? `Issued and signed by the Owner / Issuer at ${execLocComma} on this ${execDate}.`
+        : effectiveWitnesses.length > 0 && hasBilateralSig
+        ? `IN WITNESS WHEREOF, the First Party (${roleLabels.party1Short}) and the Second Party (${roleLabels.party2Short}) have set their respective hands hereunto at ${execLocComma} on this ${execDate} in the presence of the witnesses named below.`
+        : hasBilateralSig
+        ? `IN WITNESS WHEREOF, the First Party (${roleLabels.party1Short}) and the Second Party (${roleLabels.party2Short}) have executed and signed this Agreement at ${execLocComma} on this ${execDate}.`
+        : `IN WITNESS WHEREOF, the Declarant has signed and executed this instrument at ${execLocComma} on this ${execDate}.`;
 
       const closingStatement = normalizeDatesInProse(cleanLegalProseText(pickVal(order.legalData?.closingStatement)) || defaultClosing);
       doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(closingStatement, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
@@ -993,14 +1024,14 @@ export async function generateLegalAgreementPdf(
       const curRightEdge = 595.28 - activeRight();
       const curWidth = activeWidth();
 
-      if (hasValidP2 && p2) {
+      if (hasBilateralSig) {
         const colW = Math.min(185, Math.round(curWidth * 0.44));
         doc.moveTo(curLeft, sigY + 15).lineTo(curLeft + colW, sigY + 15).lineWidth(0.8).stroke('#334155');
         doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(p1.fullName, curLeft, sigY + 21, { width: colW });
         doc.font('Helvetica').fontSize(7.5).fillColor('#475569').text(roleLabels.party1Full, curLeft, sigY + 34, { width: colW });
 
         doc.moveTo(curRightEdge - colW, sigY + 15).lineTo(curRightEdge, sigY + 15).lineWidth(0.8).stroke('#334155');
-        doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(p2.fullName || roleLabels.party2Short, curRightEdge - colW, sigY + 21, { align: 'right', width: colW });
+        doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(p2?.fullName || roleLabels.party2Short, curRightEdge - colW, sigY + 21, { align: 'right', width: colW });
         doc.font('Helvetica').fontSize(7.5).fillColor('#475569').text(roleLabels.party2Full, curRightEdge - colW, sigY + 34, { align: 'right', width: colW });
       } else {
         const sigW = Math.min(200, curWidth);
@@ -1009,13 +1040,15 @@ export async function generateLegalAgreementPdf(
         doc.font('Helvetica').fontSize(7.5).fillColor('#475569').text(roleLabels.party1Full, curRightEdge - sigW, sigY + 34, { align: 'center', width: sigW });
       }
 
-      // Witnesses — rendered ONLY if real witness details were submitted
-      if (submittedWitnesses.length > 0) {
+      // Witnesses — rendered for submitted witnesses OR bilateral Agreements
+      if (effectiveWitnesses.length > 0) {
         doc.y = sigY + 55;
         ensurePageSpace(65);
-        const witnessRows = submittedWitnesses.map((w, idx) => ({
+        const witnessRows = effectiveWitnesses.map((w, idx) => ({
           label: `${idx + 1}. ${w.name}`,
-          value: [w.address, w.phone ? `Tel: ${w.phone}` : ''].filter(Boolean).join(' • ') || 'Attesting Witness'
+          value: w.isBlankSlot
+            ? 'Signature: ______________________'
+            : [w.address, w.phone ? `Tel: ${w.phone}` : ''].filter(Boolean).join(' • ') || 'Attesting Witness   |   Signature: ______________'
         }));
         drawBorderedRows(witnessRows, 'WITNESSES:');
       }

@@ -662,6 +662,8 @@ function unwrapWebsiteAContainers(order: Order): UnwrappedContainers {
       nk.includes('landlord') ||
       nk.includes('lessor') ||
       nk.includes('seller') ||
+      nk.includes('vendor') ||
+      nk.includes('client') ||
       nk.includes('disclosing')
     ) {
       result.block2FirstPartyScopes.push(flatBucket);
@@ -671,10 +673,17 @@ function unwrapWebsiteAContainers(order: Order): UnwrappedContainers {
       nk.includes('party2') ||
       nk.includes('tenant') ||
       nk.includes('lessee') ||
+      nk.includes('licensee') ||
       nk.includes('buyer') ||
       nk.includes('purchaser') ||
+      nk.includes('vendee') ||
+      nk.includes('transferee') ||
       nk.includes('receiving') ||
-      nk.includes('counterparty')
+      nk.includes('serviceprovider') ||
+      nk.includes('freelancer') ||
+      nk.includes('contractor') ||
+      nk.includes('counterparty') ||
+      nk.includes('borrower')
     ) {
       result.block3SecondPartyScopes.push(flatBucket);
     } else if (
@@ -1171,23 +1180,76 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
     occupantDetails: ''
   };
 
-  // Second party ONLY if block3 / party2 / tenant / secondParty genuinely has details
+  // Second party if block3 / party2 / tenant / buyer / purchaser / service provider genuinely has details
   const p2StrictScopes = [p2Raw, ...block3SecondPartyScopes];
-  const p2FullName = pickFrom(p2StrictScopes, ['fullName', 'name', 'secondPartyName', 'secondParty', 'tenantName', 'lesseeName'], '') ||
-    pickFrom(scopes, ['secondPartyName', 'secondParty', 'tenantName', 'lesseeName', 'party2Name'], '');
-  const p2Phone = pickFrom(p2StrictScopes, ['phone', 'mobile', 'mobileNumber', 'contactNumber'], '') ||
-    pickFrom(scopes, ['tenantPhone', 'lesseePhone', 'party2Phone'], '');
-  const p2Email = pickFrom(p2StrictScopes, ['email', 'emailAddress'], '') ||
-    pickFrom(scopes, ['tenantEmail', 'lesseeEmail', 'party2Email'], '');
-  const p2Address = pickFrom(p2StrictScopes, ['address', 'fullAddress', 'permanentAddress', 'currentAddress'], '') ||
-    pickFrom(scopes, ['tenantAddress', 'lesseeAddress', 'party2Address'], '');
-  const p2Relative = pickFrom(p2StrictScopes, ['fatherHusbandName', 'fatherOrHusbandName', 'relativeName', 'fatherName', 'husbandName'], '');
-  const p2Age = pickFrom(p2StrictScopes, ['age', 'dob', 'dateOfBirth', 'ageDob', 'ageOrDob'], '');
-  const p2Entity = pickFrom(p2StrictScopes, ['entityType', 'secondPartyEntityType', 'party2EntityType', 'lesseeEntityType', 'tenantEntityType'], '');
-  const p2Pan = pickFrom(p2StrictScopes, ['pan', 'panNumber', 'panCard'], '');
-  const p2Aadhaar = pickFrom(p2StrictScopes, ['aadhaar', 'aadhaarNumber', 'aadhaarLast4'], '');
+  const p2FullName = pickFrom(
+    p2StrictScopes,
+    [
+      'fullName', 'name', 'secondPartyName', 'secondPartyFullName', 'secondParty',
+      'tenantName', 'lesseeName', 'buyerName', 'buyerFullName', 'buyer',
+      'purchaserName', 'purchaserFullName', 'purchaser', 'vendeeName',
+      'transfereeName', 'receivingPartyName', 'receivingParty',
+      'serviceProviderName', 'freelancerName', 'contractorName',
+      'vendorName', 'counterpartyName', 'sponsorName', 'borrowerName', 'party2Name'
+    ],
+    ''
+  ) ||
+    pickFrom(
+      scopes,
+      [
+        'secondPartyName', 'secondPartyFullName', 'secondParty', 'tenantName',
+        'lesseeName', 'party2Name', 'buyerName', 'buyerFullName', 'buyer',
+        'purchaserName', 'purchaserFullName', 'purchaser', 'vendeeName',
+        'transfereeName', 'receivingPartyName', 'receivingParty',
+        'serviceProviderName', 'freelancerName', 'contractorName',
+        'counterpartyName', 'borrowerName'
+      ],
+      ''
+    );
+  const p2Phone = pickFrom(p2StrictScopes, ['phone', 'mobile', 'mobileNumber', 'contactNumber', 'whatsapp'], '') ||
+    pickFrom(
+      scopes,
+      [
+        'secondPartyPhone', 'secondPartyMobile', 'secondPartyContact',
+        'tenantPhone', 'tenantMobile', 'lesseePhone', 'lesseeMobile',
+        'buyerPhone', 'buyerMobile', 'buyerContact', 'purchaserPhone', 'purchaserMobile',
+        'receivingPartyPhone', 'serviceProviderPhone', 'party2Phone', 'party2Mobile'
+      ],
+      ''
+    );
+  const p2Email = pickFrom(p2StrictScopes, ['email', 'emailAddress', 'emailId'], '') ||
+    pickFrom(
+      scopes,
+      [
+        'secondPartyEmail', 'tenantEmail', 'lesseeEmail',
+        'buyerEmail', 'purchaserEmail', 'receivingPartyEmail',
+        'serviceProviderEmail', 'party2Email'
+      ],
+      ''
+    );
+  const p2Address = pickFrom(p2StrictScopes, ['address', 'fullAddress', 'permanentAddress', 'currentAddress', 'residentialAddress'], '') ||
+    pickFrom(
+      scopes,
+      [
+        'secondPartyAddress', 'secondPartyFullAddress', 'tenantAddress', 'lesseeAddress',
+        'buyerAddress', 'buyerFullAddress', 'buyerResidentialAddress',
+        'purchaserAddress', 'purchaserFullAddress', 'receivingPartyAddress',
+        'serviceProviderAddress', 'party2Address'
+      ],
+      ''
+    );
+  const p2Relative = pickFrom(p2StrictScopes, ['fatherHusbandName', 'fatherOrHusbandName', 'relativeName', 'fatherName', 'husbandName'], '') ||
+    pickFrom(scopes, ['secondPartyFatherName', 'buyerFatherName', 'buyerFatherHusbandName', 'purchaserFatherName', 'tenantFatherName', 'party2FatherName'], '');
+  const p2Age = pickFrom(p2StrictScopes, ['age', 'dob', 'dateOfBirth', 'ageDob', 'ageOrDob'], '') ||
+    pickFrom(scopes, ['buyerAge', 'buyerDob', 'secondPartyAge', 'secondPartyDob', 'tenantAge', 'party2Age'], '');
+  const p2Entity = pickFrom(p2StrictScopes, ['entityType', 'secondPartyEntityType', 'party2EntityType', 'lesseeEntityType', 'tenantEntityType', 'buyerEntityType'], '') ||
+    pickFrom(scopes, ['secondPartyEntityType', 'party2EntityType', 'buyerEntityType', 'lesseeEntityType', 'tenantEntityType'], '');
+  const p2Pan = pickFrom(p2StrictScopes, ['pan', 'panNumber', 'panCard'], '') ||
+    pickFrom(scopes, ['secondPartyPan', 'buyerPan', 'buyerPanNumber', 'purchaserPan', 'tenantPan', 'party2Pan'], '');
+  const p2Aadhaar = pickFrom(p2StrictScopes, ['aadhaar', 'aadhaarNumber', 'aadhaarLast4', 'aadhar', 'aadharNumber'], '') ||
+    pickFrom(scopes, ['secondPartyAadhaar', 'buyerAadhaar', 'buyerAadhaarNumber', 'purchaserAadhaar', 'tenantAadhaar', 'party2Aadhaar'], '');
   const hasRealParty2 = Boolean(
-    (p2FullName && !/^(second party|none|na|n\/a)$/i.test(p2FullName)) ||
+    (p2FullName && !/^(second party|buyer|tenant|none|na|n\/a|not provided)$/i.test(p2FullName.trim())) ||
     p2Phone ||
     p2Email ||
     p2Address ||
@@ -1198,17 +1260,17 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
     ? {
         entityType: p2Entity,
         fullName: p2FullName || 'Second Party',
-        relationshipType: pickFrom(p2StrictScopes, ['relationshipType', 'party2RelationshipType'], 'S/o'),
+        relationshipType: pickFrom(p2StrictScopes, ['relationshipType', 'party2RelationshipType', 'buyerRelationshipType'], 'S/o'),
         relativeName: p2Relative,
         age: p2Age,
-        dob: pickFrom(p2StrictScopes, ['dob', 'dateOfBirth'], ''),
+        dob: pickFrom(p2StrictScopes, ['dob', 'dateOfBirth'], '') || pickFrom(scopes, ['buyerDob', 'secondPartyDob', 'party2Dob'], ''),
         ageOrDob: p2Age,
         pan: p2Pan,
         aadhaar: p2Aadhaar,
         phone: p2Phone,
         email: p2Email,
         address: p2Address,
-        pincode: pickFrom(p2StrictScopes, ['pincode', 'pinCode'], ''),
+        pincode: pickFrom(p2StrictScopes, ['pincode', 'pinCode'], '') || pickFrom(scopes, ['buyerPincode', 'secondPartyPincode', 'party2Pincode'], ''),
         signedByPoa: false,
         poaHolderName: '',
         propertyOwnershipProofType: '',
@@ -1254,13 +1316,45 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
     }
   }
 
-  // Also check explicit witness1Name / witness2Name inside block5 or scopes
+  // Also check explicit witness1Name / witness2Name / witness1 / firstWitnessName inside block5 or scopes
   if (witnesses.length === 0) {
     const witnessScopes = [...block5WitnessMetaScopes, ...scopes];
+    const ordinalNames = ['first', 'second', 'third'];
     for (const idx of [1, 2, 3]) {
-      const wn = pickFrom(witnessScopes, [`witness${idx}Name`, `witness${idx}FullName`, idx === 1 ? 'witnessName' : ''], '');
-      const wa = pickFrom(witnessScopes, [`witness${idx}Address`, idx === 1 ? 'witnessAddress' : ''], '');
-      const wp = pickFrom(witnessScopes, [`witness${idx}Phone`, `witness${idx}Mobile`, idx === 1 ? 'witnessPhone' : ''], '');
+      const ord = ordinalNames[idx - 1];
+      const wn = pickFrom(
+        witnessScopes,
+        [
+          `witness${idx}Name`,
+          `witness${idx}FullName`,
+          `witnessName${idx}`,
+          `${ord}WitnessName`,
+          `witness${idx}`,
+          idx === 1 ? 'witnessName' : ''
+        ].filter(Boolean),
+        ''
+      );
+      const wa = pickFrom(
+        witnessScopes,
+        [
+          `witness${idx}Address`,
+          `witnessAddress${idx}`,
+          `${ord}WitnessAddress`,
+          idx === 1 ? 'witnessAddress' : ''
+        ].filter(Boolean),
+        ''
+      );
+      const wp = pickFrom(
+        witnessScopes,
+        [
+          `witness${idx}Phone`,
+          `witness${idx}Mobile`,
+          `witnessPhone${idx}`,
+          `${ord}WitnessPhone`,
+          idx === 1 ? 'witnessPhone' : ''
+        ].filter(Boolean),
+        ''
+      );
       if (!isPlaceholderWitnessText(wn) || !isPlaceholderWitnessText(wa) || !isPlaceholderWitnessText(wp)) {
         witnesses.push({
           name: isPlaceholderWitnessText(wn) ? `Witness ${idx}` : wn,

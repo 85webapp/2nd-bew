@@ -360,7 +360,50 @@ const BASIC_REQUEST_KEYS = new Set(
     'photourl',
     'mediaurls',
     'uploadedfiles',
-    'esignstatus'
+    'esignstatus',
+    'utmsource',
+    'utmmedium',
+    'utmcampaign',
+    'utmterm',
+    'utmcontent',
+    'referrer',
+    'useragent',
+    'ip',
+    'ipaddress',
+    'device',
+    'platform',
+    'appversion',
+    'language',
+    'preferredlanguage',
+    'callmeback',
+    'is1hourrequest',
+    'requestcallback',
+    'callbackslot',
+    'query',
+    'requirement',
+    'requirements',
+    'enquiry',
+    'inquiry',
+    'servicecategory',
+    'categoryname',
+    'subcategoryname',
+    'leadid',
+    'sessionid',
+    'draftreferenceid',
+    'consentid',
+    'noticeversion',
+    'actionevent',
+    'clienttimestamp',
+    'servertimestamputc',
+    'servertimestampist',
+    'recordhash',
+    'allaccepted',
+    'checkbox1',
+    'checkbox2',
+    'checkbox3',
+    'checkbox4',
+    'checkbox5',
+    'availableoptions'
   ]
 );
 
@@ -657,7 +700,7 @@ export function classifySubmissionKind(order = {}) {
   const legalData = order.legalData || {};
   const regData = order.registrationData || {};
 
-  // Structural evidence of a Full Form submission
+  // Structural evidence of a Full Form submission ("data jada = form")
   const hasFullFormExplicitFlag =
     order.isFullForm === true ||
     raw.isFullForm === true ||
@@ -678,14 +721,97 @@ export function classifySubmissionKind(order = {}) {
       orig.entryType
     ].some((v) => typeof v === 'string' && EXACT_FORM_FLAG_RE.test(v.trim()));
 
+  const hasNonEmptyTermsOrChecklist = (node) => {
+    if (!node || typeof node !== 'object') return false;
+    const termKeys = [
+      'termsResponses',
+      'termsAndConditions',
+      'checkboxResponses',
+      'declarationResponses',
+      'acceptedTerms',
+      'termsAndDeclarations',
+      'declarations',
+      'checkboxes',
+      'amenities',
+      'fixtures',
+      'selectedCheckboxes',
+      'selectedOptions',
+      'checkedItems',
+      'tickedBoxes'
+    ];
+    for (const tk of termKeys) {
+      const val = node[tk];
+      if (Array.isArray(val) && val.length > 0) return true;
+      if (val && typeof val === 'object' && Object.keys(val).length > 0) return true;
+      if (typeof val === 'string' && val.trim().length > 10) return true;
+    }
+    return false;
+  };
+
+  const mainDocContainer =
+    raw.documentSections?.['Main Document'] ||
+    orig.documentSections?.['Main Document'] ||
+    {};
+
+  const hasTermsOrDeclarations = [
+    order,
+    raw,
+    orig,
+    legalData,
+    raw.formData,
+    raw.fields,
+    raw.answers,
+    orig.formData,
+    mainDocContainer
+  ].some(hasNonEmptyTermsOrChecklist);
+
+  const pagesArr =
+    (Array.isArray(raw.pages) && raw.pages) ||
+    (Array.isArray(raw.formPages) && raw.formPages) ||
+    (Array.isArray(orig.pages) && orig.pages) ||
+    (Array.isArray(orig.formPages) && orig.formPages) ||
+    [];
+  const nonMetaSectionsCount = (list) => {
+    if (!Array.isArray(list)) return 0;
+    return list.filter((s) => {
+      if (!s || typeof s !== 'object') return false;
+      const t = String(s.sectionTitle || s.title || s.name || s.pageTitle || '').toLowerCase();
+      if (/submission\s*overview|consent|proof|available\s*options|1[\s-]*hour.*(?:call|request)/i.test(t)) return false;
+      const items = s.fields || s.items || s.questions || s.rows || [];
+      return Array.isArray(items) ? items.some((it) => isFilledVal(it?.value ?? it?.answer ?? it?.text ?? it)) : isFilledVal(s);
+    }).length;
+  };
+
+  const qaSecCount = nonMetaSectionsCount(raw.qaDocument?.sections || orig.qaDocument?.sections);
+  const rawSecCount = nonMetaSectionsCount(raw.sections || orig.sections);
+  const rawBlocksObj =
+    (raw.Blocks && typeof raw.Blocks === 'object' && !Array.isArray(raw.Blocks) ? raw.Blocks : null) ||
+    (raw.blocks && typeof raw.blocks === 'object' && !Array.isArray(raw.blocks) ? raw.blocks : null) ||
+    (orig.Blocks && typeof orig.Blocks === 'object' && !Array.isArray(orig.Blocks) ? orig.Blocks : null);
+  const nonMetaBlockCount = rawBlocksObj
+    ? Object.entries(rawBlocksObj).filter(([bk, bv]) => {
+        if (/proof|consent|overview|available/i.test(bk)) return false;
+        return isFilledVal(bv);
+      }).length
+    : 0;
+  const hasMultiPageStructure = pagesArr.length >= 2 || qaSecCount >= 2 || rawSecCount >= 2 || nonMetaBlockCount >= 2;
+
   const p1 = legalData.party1 || raw.party1 || {};
+  const p2 = legalData.party2 || raw.party2 || {};
+  const hasSecondPartyFields = Boolean(
+    (p2 && typeof p2 === 'object' && isFilledVal(p2)) ||
+      isFilledVal(raw.buyerName || raw.buyerFullName || raw.secondPartyName || raw.secondParty || raw.tenantName || raw.lesseeName || orig.buyerName || orig.secondPartyName)
+  );
+
   const hasRichLegalFormData = Boolean(
-    order.stampData?.verified ||
+    hasTermsOrDeclarations ||
+      hasMultiPageStructure ||
+      hasSecondPartyFields ||
+      order.stampData?.verified ||
       (Array.isArray(order.uploadedFiles) && order.uploadedFiles.length > 0) ||
       (Array.isArray(order.mediaUrls) && order.mediaUrls.length > 0) ||
       isFilledVal(order.photoUrl) ||
       (Array.isArray(legalData.clauses) && legalData.clauses.length > 0) ||
-      (legalData.party2 && typeof legalData.party2 === 'object' && isFilledVal(legalData.party2)) ||
       (legalData.propertyDetails && typeof legalData.propertyDetails === 'object' && isFilledVal(legalData.propertyDetails)) ||
       (legalData.affidavitDetails && typeof legalData.affidavitDetails === 'object' && isFilledVal(legalData.affidavitDetails)) ||
       (Array.isArray(legalData.witnesses) && legalData.witnesses.length > 0) ||
@@ -694,6 +820,7 @@ export function classifySubmissionKind(order = {}) {
       isFilledVal(p1.age) ||
       isFilledVal(p1.pan) ||
       isFilledVal(p1.aadhaarLast4) ||
+      isFilledVal(p1.aadhaar) ||
       isFilledVal(p1.entityType) ||
       isFilledVal(p1.poaHolderName) ||
       isFilledVal(order.stampDutyPaidBy)
@@ -714,24 +841,21 @@ export function classifySubmissionKind(order = {}) {
 
   const hasStrongFullFormEvidence = hasFullFormExplicitFlag || hasRichLegalFormData || hasRichRegFormData;
 
-  // 1. 1-Hour Callback / Quick Request takes precedence unless undeniable full-form data exists
+  // 1. Explicit 1-Hour Callback / Quick Request takes precedence unless rich full-form data exists
   if (isCallbackRequestLike(order, raw, orig) && !hasStrongFullFormEvidence) {
     return 'request';
   }
 
-  // 2. Undeniable Full Form evidence
+  // 2. Undeniable Full Form evidence (Terms & Conditions, multi-page form, Party 2, IDs, clauses, etc.)
   if (hasStrongFullFormEvidence) {
     return 'form';
   }
 
-  // 3. Blocks / structuredBlocks / qaDocument / sections rich inspection
+  // 3. Blocks / structuredBlocks / qaDocument / sections substantive field count ("data jada = form, kam data = request")
   const extraNonBasic = new Map();
-  const blocksObj =
-    (raw.Blocks && typeof raw.Blocks === 'object' && !Array.isArray(raw.Blocks) ? raw.Blocks : null) ||
-    (raw.blocks && typeof raw.blocks === 'object' && !Array.isArray(raw.blocks) ? raw.blocks : null) ||
-    (orig.Blocks && typeof orig.Blocks === 'object' && !Array.isArray(orig.Blocks) ? orig.Blocks : null);
-  if (blocksObj) {
-    for (const blockVal of Object.values(blocksObj)) {
+  if (rawBlocksObj) {
+    for (const [bKey, blockVal] of Object.entries(rawBlocksObj)) {
+      if (/proof|consent|available/i.test(bKey)) continue;
       collectExtraFieldEntries(blockVal, extraNonBasic);
     }
   }
@@ -769,7 +893,7 @@ export function classifySubmissionKind(order = {}) {
     for (const sec of secList) {
       if (!sec || typeof sec !== 'object') continue;
       const secTitle = String(sec.sectionTitle || sec.title || '');
-      if (CALLBACK_TEXT_RE.test(secTitle)) continue;
+      if (CALLBACK_TEXT_RE.test(secTitle) || /submission\s*overview|consent|proof|available\s*options/i.test(secTitle)) continue;
       const items = sec.fields || sec.items || sec.questions || [];
       if (Array.isArray(items)) {
         for (const item of items) {
@@ -801,12 +925,13 @@ export function classifySubmissionKind(order = {}) {
     collectExtraFieldEntries(container, extraNonBasic);
   }
 
-  // If 2 or more custom form-specific fields exist beyond identity/contact/address/callback metadata -> Form
-  if (extraNonBasic.size >= 2) {
+  // If substantial custom form-specific fields exist (>= 4 beyond name/phone/email/address/basic inquiry) -> Form
+  // Otherwise, lightweight basic data -> Request ("data jada = form, kam data = request")
+  if (extraNonBasic.size >= 4) {
     return 'form';
   }
 
-  // 4. Fallback to explicit submissionKind stored on the order
+  // 4. Fallback to explicit submissionKind stored on the order (only if not minimal data-less)
   const fallbackKinds = [order.submissionKind, raw.submissionKind, orig.submissionKind];
   for (const fk of fallbackKinds) {
     if (typeof fk === 'string') {

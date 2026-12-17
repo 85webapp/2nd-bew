@@ -18,6 +18,7 @@ import { RegistrationChecklistView } from './RegistrationChecklistView';
 import { SubmittedFormDetailsView, buildViewQaDocument } from './SubmittedFormDetailsView';
 import { extractNestedOrderContext } from '../utils/formFieldExtractor';
 import { downloadPdfSafely } from '../utils/pdfDownload';
+import { classifyOrder } from '../utils/orderClassification';
 import { isOrderCompletedEsign } from './CompletedDocumentsView';
 import { 
   ArrowLeft, 
@@ -52,11 +53,15 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
   const [isSelectedMenuOpen, setIsSelectedMenuOpen] = useState(false);
   const selectedDropdownRef = useRef<HTMLDivElement | null>(null);
   const nestedCtx = useMemo(() => extractNestedOrderContext(order), [order]);
-  const isLegal = order.category === 'legal';
+  const orderMeta = useMemo(() => classifyOrder(order), [order]);
+  const isLegal = orderMeta.category === 'legal';
+  const isRequest = orderMeta.submissionKind === 'request';
+  const isLegalForm = isLegal && !isRequest;
 
   useEffect(() => {
     setSelectedSectionId(viewQaDoc.sections[0]?.id ?? null);
     setIsSelectedMenuOpen(false);
+    setViewSection('all');
   }, [order.id]);
 
   useEffect(() => {
@@ -149,7 +154,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
       return;
     }
 
-    if (isLegal && order.id) {
+    if (isLegalForm && order.id) {
       setIsDownloadingPdf(true);
       const useOverlay = Boolean(activeOverlay || viewSection === 'stamp_paper');
       const getRenderUrl = `/api/esign?action=render-pdf&orderId=${encodeURIComponent(order.id)}&overlay=${useOverlay ? 'true' : 'false'}&disposition=attachment`;
@@ -166,7 +171,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
         filename: `${safeName}_${order.id}.pdf`
       });
       setIsDownloadingPdf(false);
-    } else if (order.stampData?.pdfUrl) {
+    } else if (!isRequest && order.stampData?.pdfUrl) {
       setIsDownloadingPdf(true);
       await downloadPdfSafely({
         url: order.stampData.pdfUrl,
@@ -182,7 +187,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
 
   useEffect(() => {
     const aiVersion = Number(order.legalData?.aiDraftVersion || 0);
-    if (!isLegal || (order.legalData?.aiFormatted && aiVersion >= 6) || !onUpdateOrder) return;
+    if (!isLegalForm || (order.legalData?.aiFormatted && aiVersion >= 7) || !onUpdateOrder) return;
     if (!order.id || autoFormattedIdsRef.current.has(order.id)) return;
     autoFormattedIdsRef.current.add(order.id);
 
@@ -213,7 +218,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [order.id, isLegal, order.legalData?.aiFormatted, order.legalData?.aiDraftVersion]);
+  }, [order.id, isLegalForm, order.legalData?.aiFormatted, order.legalData?.aiDraftVersion]);
 
   return (
     <div className="space-y-6 pb-24 max-w-5xl mx-auto">
@@ -297,6 +302,11 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
               <span className="inline-flex items-center gap-1 text-xs px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
                 <span>e-Stamp Attached</span>
+              </span>
+            ) : isRequest ? (
+              <span className="inline-flex items-center gap-1 text-xs px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200 font-semibold">
+                <Clock className="w-3.5 h-3.5 text-slate-500" />
+                <span>Callback / Inquiry Request</span>
               </span>
             ) : (
               <span className="inline-flex items-center gap-1 text-xs px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 font-semibold">
@@ -432,23 +442,25 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
                 : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
             }`}
           >
-            All Details &amp; Document
+            {isRequest ? 'All Request Details' : 'All Details & Document'}
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setViewSection('document');
-              setIsSelectedMenuOpen(false);
-            }}
-            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-              viewSection === 'document'
-                ? 'bg-slate-900 text-white'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-            }`}
-          >
-            {isLegal ? 'A4 Legal Draft Only' : 'Compliance Checklist Only'}
-          </button>
-          {isLegal && (
+          {!isRequest && (
+            <button
+              type="button"
+              onClick={() => {
+                setViewSection('document');
+                setIsSelectedMenuOpen(false);
+              }}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                viewSection === 'document'
+                  ? 'bg-slate-900 text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              {isLegal ? 'A4 Legal Draft Only' : 'Compliance Checklist Only'}
+            </button>
+          )}
+          {isLegalForm && (
             <button
               type="button"
               onClick={() => {
@@ -546,29 +558,43 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
       )}
 
       {/* ================= DOCUMENT RENDERING CONTENT ================= */}
-      {(viewSection === 'all' || viewSection === 'document') && (
-        isLegal ? (
-          <DocumentErrorBoundary onBack={onBack} backLabel="Back to Orders">
-            <DocumentRenderer order={order} hideRibbon={true} showEStampOverlay={activeOverlay} />
-          </DocumentErrorBoundary>
-        ) : (
-          <RegistrationChecklistView
-            order={order}
-            onUpdateOrder={onUpdateOrder || (() => {})}
-            onSendNotification={onSendNotification || (() => {})}
-          />
-        )
-      )}
+      {isRequest ? (
+        <div className="no-print bg-slate-50 border border-slate-200 rounded-2xl p-5 text-xs text-slate-600 flex items-start gap-3">
+          <Clock className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
+          <div>
+            <div className="font-bold text-slate-900 mb-0.5">Request / Inquiry Submission</div>
+            <p className="leading-relaxed">
+              This entry is classified as a callback or inquiry request (minimal contact details without full form submission), so A4 legal document drafting is not generated. All submitted details are displayed above.
+            </p>
+          </div>
+        </div>
+      ) : (
+        <>
+          {(viewSection === 'all' || viewSection === 'document') && (
+            isLegalForm ? (
+              <DocumentErrorBoundary onBack={onBack} backLabel="Back to Orders">
+                <DocumentRenderer order={order} hideRibbon={true} showEStampOverlay={activeOverlay} />
+              </DocumentErrorBoundary>
+            ) : (
+              <RegistrationChecklistView
+                order={order}
+                onUpdateOrder={onUpdateOrder || (() => {})}
+                onSendNotification={onSendNotification || (() => {})}
+              />
+            )
+          )}
 
-      {viewSection === 'stamp_paper' && isLegal && (
-        <DocumentErrorBoundary onBack={onBack} backLabel="Back to Orders">
-          <DocumentRenderer
-            order={order}
-            hideRibbon={true}
-            showEStampOverlay={true}
-            useSampleEStamp={true}
-          />
-        </DocumentErrorBoundary>
+          {viewSection === 'stamp_paper' && isLegalForm && (
+            <DocumentErrorBoundary onBack={onBack} backLabel="Back to Orders">
+              <DocumentRenderer
+                order={order}
+                hideRibbon={true}
+                showEStampOverlay={true}
+                useSampleEStamp={true}
+              />
+            </DocumentErrorBoundary>
+          )}
+        </>
       )}
 
     </div>

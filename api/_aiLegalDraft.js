@@ -11,7 +11,7 @@
 import { GoogleGenAI, Type } from '@google/genai';
 
 const DEFAULT_GEMINI_TIMEOUT_MS = 30000;
-const CURRENT_AI_DRAFT_VERSION = 6;
+const CURRENT_AI_DRAFT_VERSION = 7;
 
 let cachedAiClient = null;
 let cachedKey = '';
@@ -247,6 +247,28 @@ function normalizeDatesInProse(text) {
   return s;
 }
 
+function dedupeLocationRepeats(text) {
+  let s = String(text || '');
+  if (!s) return '';
+  return s
+    .replace(/\b([A-Za-z][A-Za-z\s]{1,32}?)\s*,\s*\1\b/gi, '$1')
+    .replace(/\b([A-Za-z][A-Za-z\s]{1,32}?)\s*\(\s*\1\s*\)/gi, '$1')
+    .replace(/\b([A-Za-z][A-Za-z\s]{1,32}?)\s*[-–—]\s*\1\b/gi, '$1');
+}
+
+function formatPlaceAndState(place, state, mode = 'comma') {
+  const cleanPlace = cleanLegalProseText(String(place || ''));
+  const cleanState = cleanLegalProseText(String(state || ''));
+  if (!cleanPlace && !cleanState) return 'New Delhi';
+  if (!cleanPlace) return cleanState;
+  if (!cleanState) return cleanPlace;
+  const np = normKey(cleanPlace);
+  const ns = normKey(cleanState);
+  if (np === ns || np.includes(ns) || (np === 'newdelhi' && ns === 'delhi')) return cleanPlace;
+  if (ns.includes(np)) return cleanState;
+  return mode === 'paren' ? `${cleanPlace} (${cleanState})` : `${cleanPlace}, ${cleanState}`;
+}
+
 function cleanLegalProseText(rawText) {
   let s = String(rawText || '').trim();
   if (!s) return '';
@@ -259,16 +281,16 @@ function cleanLegalProseText(rawText) {
     .replace(/\bTotal\s*Amount\s*Payable\s*Post[\s-]*Delivery\s*:?\s*[^\n;•.]*/gi, '')
     .replace(/\bOrder\s*:\s*cot_har_[a-zA-Z0-9_-]+/gi, '')
     .replace(/\bcot_har_[a-zA-Z0-9_-]+/gi, '')
-    .replace(/^(?:Covenant|Affirmation|Clause)\s*\d+\s*:\s*/i, '')
-    .replace(/\btopic\s*:\s*([^,;]+?)\s*,\s*answer\s*:\s*([^;\n]+)/gi, (_m, topic, ans) => {
-      const t = String(topic || '').trim();
-      const a = String(ans || '').trim();
-      if (!a || /^(filled|confirmed|yes|true|checked|ticked|is\s*above\s*18)$/i.test(a)) return t;
-      if (isMissingPlaceholderValue(a)) return '';
-      return `${t}: ${a}`;
-    });
+    .replace(/^(?:Covenant|Affirmation|Clause)\s*\d+\s*:\s*/i, '');
+  s = s.replace(/\btopic\s*:\s*([^,;]+?)\s*,\s*answer\s*:\s*([^;\n]+)/gi, (_m, topic, ans) => {
+    const t = String(topic || '').trim();
+    const a = String(ans || '').trim();
+    if (!a || /^(filled|confirmed|yes|true|checked|ticked|is\s*above\s*18)$/i.test(a)) return t;
+    if (isMissingPlaceholderValue(a)) return '';
+    return `${t}: ${a}`;
+  });
   s = stripInlineMissingFragments(s);
-  s = normalizeDatesInProse(s);
+  s = dedupeLocationRepeats(normalizeDatesInProse(s));
   s = s
     .replace(/\s{2,}/g, ' ')
     .replace(/\s+([.,;:])/g, '$1')
@@ -278,6 +300,18 @@ function cleanLegalProseText(rawText) {
   if (!s || isBannedNoiseText(s)) return '';
   return s;
 }
+
+const UPPERCASE_ACRONYMS = new Set([
+  'PAN', 'GST', 'GSTIN', 'IMEI', 'DOB', 'PIN', 'IFSC', 'UPI', 'UTR',
+  'RTO', 'RC', 'NOC', 'NDA', 'ITR', 'FIR', 'NCR', 'LLP', 'OPC',
+  'MSME', 'FSSAI', 'KYC', 'OTP', 'EMI', 'TAN', 'CIN', 'DIN', 'HSN',
+  'SAC', 'RAM', 'ROM', 'SSD', 'HDD', 'CPU', 'GPU', 'USB', 'LED', 'OLED',
+  'AMOLED', 'TV', 'AC', 'UIDAI', 'PVC', 'PVT', 'LTD', 'HUF', 'POA', 'UT', 'NCT', 'ID'
+]);
+
+const LOWERCASE_CONNECTORS = new Set([
+  'of', 'and', 'or', 'for', 'the', 'in', 'at', 'to', 'on', 'by', 'from', 'with', 'as', 'per', 'via', 'a', 'an'
+]);
 
 const COMMON_TYPO_REPLACEMENTS = [
   [/\bthife\b/gi, 'thief'],
@@ -289,23 +323,79 @@ const COMMON_TYPO_REPLACEMENTS = [
   [/\bmy\s+pocket\s+was\s+cut\b/gi, 'my pocket was picked'],
   [/(?<!\ba\s)\bthief\s+picked\s+my\s+pocket\b/gi, 'a thief picked my pocket'],
   [/\b(\d[\d,]*)\s+cash\b/gi, '₹$1 in cash'],
-  [/\band\s+pan\s+lost\b/gi, 'along with my PAN Card were lost'],
+  [/\band\s+(?:pan|pen)\s+lost\b/gi, 'along with my PAN Card were lost'],
+  [/\bpen\s*card\b/gi, 'PAN Card'],
+  [/\bpen\s*(?:no\.?|number)\b/gi, 'PAN Number'],
   [/\bpancard\b/gi, 'PAN Card'],
   [/\bpan\s+card\b/gi, 'PAN Card'],
-  [/\badhar\b/gi, 'Aadhaar'],
-  [/\baadhar\b/gi, 'Aadhaar'],
-  [/\badhaar\b/gi, 'Aadhaar'],
+  [/\bpan\s*(?:no\.?|number)\b/gi, 'PAN Number'],
+  [/\bpan\b/gi, 'PAN'],
+  [/\b(?:adhar|aadhar|adhaar|addhar|aadhaar)\s*card\b/gi, 'Aadhaar Card'],
+  [/\b(?:adhar|aadhar|adhaar|addhar)\b/gi, 'Aadhaar'],
+  [/\bgstin\b/gi, 'GSTIN'],
+  [/\bgst\b/gi, 'GST'],
+  [/\bimei\b/gi, 'IMEI'],
+  [/\bdob\b/gi, 'DOB'],
+  [/\bpin\s*code\b/gi, 'PIN Code'],
+  [/\bpincode\b/gi, 'PIN Code'],
+  [/\bifsc\b/gi, 'IFSC'],
+  [/\bupi\b/gi, 'UPI'],
+  [/\butr\b/gi, 'UTR'],
+  [/\brto\b/gi, 'RTO'],
+  [/\brc\b/gi, 'RC'],
+  [/\bnoc\b/gi, 'NOC'],
+  [/\bnda\b/gi, 'NDA'],
+  [/\bitr\b/gi, 'ITR'],
+  [/\bfir\b/gi, 'FIR'],
+  [/\bncr\b/gi, 'NCR'],
+  [/\bllp\b/gi, 'LLP'],
+  [/\bopc\b/gi, 'OPC'],
+  [/\bmsme\b/gi, 'MSME'],
+  [/\bfssai\b/gi, 'FSSAI'],
+  [/\bkyc\b/gi, 'KYC'],
+  [/\bemi\b/gi, 'EMI'],
   [/\bduplicat\b/gi, 'duplicate'],
+  [/\bdublicate\b/gi, 'duplicate'],
   [/\borigional\b/gi, 'original'],
-  [/\bdocumnet\b/gi, 'document'],
-  [/\bdocumet\b/gi, 'document'],
-  [/\bcertficate\b/gi, 'certificate'],
-  [/\bcerificate\b/gi, 'certificate'],
-  [/\baffidavite\b/gi, 'affidavit'],
-  [/\bscholarsip\b/gi, 'scholarship'],
-  [/\bscholership\b/gi, 'scholarship'],
-  [/\brecived\b/gi, 'received'],
-  [/\brecieved\b/gi, 'received'],
+  [/\borignal\b/gi, 'original'],
+  [/\b(?:documnet|documet|doucment|doccument)\b/gi, 'document'],
+  [/\b(?:certficate|cerificate|certificat|certfcte)\b/gi, 'certificate'],
+  [/\b(?:affidavite|afidavit|affidevit)\b/gi, 'affidavit'],
+  [/\b(?:agrement|agreemnt|aggreement|agreemnet)\b/gi, 'agreement'],
+  [/\b(?:decration|declartion|decleration)\b/gi, 'declaration'],
+  [/\b(?:scholarsip|scholership)\b/gi, 'scholarship'],
+  [/\b(?:recived|recieved|receved)\b/gi, 'received'],
+  [/\bsubmision|submisson\b/gi, 'submission'],
+  [/\bsubmited\b/gi, 'submitted'],
+  [/\bsubmiting\b/gi, 'submitting'],
+  [/\bspesially|specally\b/gi, 'specially'],
+  [/\bespeically\b/gi, 'especially'],
+  [/\bspecificaly\b/gi, 'specifically'],
+  [/\bwitneses\b/gi, 'witnesses'],
+  [/\bwitneseth\b/gi, 'witnesseth'],
+  [/\bwitnes\b/gi, 'witness'],
+  [/\b(?:devide|divice)\b/gi, 'device'],
+  [/\b(?:warrenty|warenty)\b/gi, 'warranty'],
+  [/\b(?:accesories|acessories|accessoris)\b/gi, 'accessories'],
+  [/\b(?:conditon|condtion)\b/gi, 'condition'],
+  [/\b(?:purchse|purchas|parchase)\b/gi, 'purchase'],
+  [/\b(?:ammount|amout)\b/gi, 'amount'],
+  [/\b(?:tranfer|transfar)\b/gi, 'transfer'],
+  [/\bpermanant\b/gi, 'permanent'],
+  [/\b(?:temparary|temperory)\b/gi, 'temporary'],
+  [/\bseperate\b/gi, 'separate'],
+  [/\b(?:adress|addres)\b/gi, 'address'],
+  [/\b(?:maintanance|maintainance)\b/gi, 'maintenance'],
+  [/\b(?:liabilty|liablity)\b/gi, 'liability'],
+  [/\bresponsibilty\b/gi, 'responsibility'],
+  [/\b(?:stollen|stolan)\b/gi, 'stolen'],
+  [/\b(?:misplased|misplced)\b/gi, 'misplaced'],
+  [/\b(?:identty|identiy)\b/gi, 'identity'],
+  [/\b(?:verifcation|verificaton)\b/gi, 'verification'],
+  [/\b(?:autherized|authorisd|autorized)\b/gi, 'authorized'],
+  [/\b(?:bussiness|busines)\b/gi, 'business'],
+  [/\baccomodation\b/gi, 'accommodation'],
+  [/\bcommision\b/gi, 'commission'],
   [/\bstatin\b/gi, 'station'],
   [/\bstasion\b/gi, 'station'],
   [/\bcomplent\b/gi, 'complaint'],
@@ -319,6 +409,18 @@ const COMMON_TYPO_REPLACEMENTS = [
   [/\bmony\b/gi, 'money'],
   [/\brupes\b/gi, 'rupees'],
   [/\brs\.?\s*(\d)/gi, '₹$1'],
+  [/\bi\s+have\s+sale\b/gi, 'I have sold'],
+  [/\bi\s+am\s+sell\b/gi, 'I am selling'],
+  [/\bdont\b/gi, 'do not'],
+  [/\bdidnt\b/gi, 'did not'],
+  [/\bcant\b/gi, 'cannot'],
+  [/\bwont\b/gi, 'will not'],
+  [/\bisnt\b/gi, 'is not'],
+  [/\barent\b/gi, 'are not'],
+  [/\bwasnt\b/gi, 'was not'],
+  [/\bwerent\b/gi, 'were not'],
+  [/\bhasnt\b/gi, 'has not'],
+  [/\bhavent\b/gi, 'have not'],
   [/\buse\s+py\b/gi, 'use for'],
   [/\bpy\b/gi, 'for'],
   [/\bplz\b/gi, 'please'],
@@ -330,16 +432,74 @@ const COMMON_TYPO_REPLACEMENTS = [
   [/\bno\s*police\s*complaint\s*yet\b/gi, 'no formal police complaint has been lodged thus far'],
 ];
 
+function preserveAcronymsCase(text) {
+  return String(text || '').replace(/\b([A-Za-z]{2,8})\b/g, (word) => {
+    const upper = word.toUpperCase();
+    if (UPPERCASE_ACRONYMS.has(upper)) return upper;
+    if (upper === 'AADHAAR') return 'Aadhaar';
+    return word;
+  });
+}
+
+function formatPersonProperName(raw) {
+  const s = cleanLegalProseText(raw);
+  if (!s) return '';
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s) || /^https?:\/\//i.test(s)) return s;
+  const words = s.split(/\s+/).filter(Boolean);
+  return words.map((w, idx) => {
+    const cleanAlpha = w.replace(/[^A-Za-z]/g, '');
+    const upper = cleanAlpha.toUpperCase();
+    if (UPPERCASE_ACRONYMS.has(upper)) return w.toUpperCase();
+    if (/^(s\/o|d\/o|w\/o|c\/o)$/i.test(w)) return w.charAt(0).toUpperCase() + '/' + w.charAt(2).toLowerCase();
+    if (/^m\/s$/i.test(w)) return 'M/s';
+    const lower = w.toLowerCase();
+    if (idx > 0 && LOWERCASE_CONNECTORS.has(lower)) return lower;
+    if (w === lower || (w === w.toUpperCase() && cleanAlpha.length > 3)) {
+      return lower.replace(/(^|[-'/])([a-z])/g, (_m, sep, ch) => `${sep}${ch.toUpperCase()}`);
+    }
+    return w.charAt(0).toUpperCase() + w.slice(1);
+  }).join(' ');
+}
+
+function polishAddressLine(raw) {
+  let s = cleanLegalProseText(raw);
+  if (!s) return '';
+  for (const [pattern, replacement] of COMMON_TYPO_REPLACEMENTS) {
+    s = s.replace(pattern, replacement);
+  }
+  s = dedupeLocationRepeats(s);
+  const lettersOnly = s.replace(/[^A-Za-z]/g, '');
+  if (lettersOnly && (lettersOnly === lettersOnly.toLowerCase() || /^[a-z]/.test(s))) {
+    s = s.split(/(\s+|,\s*)/).map((part, idx) => {
+      if (!part || /^\s+$|^,\s*$/.test(part)) return part;
+      const cleanAlpha = part.replace(/[^A-Za-z]/g, '');
+      if (!cleanAlpha) return part;
+      if (UPPERCASE_ACRONYMS.has(cleanAlpha.toUpperCase())) return part.toUpperCase();
+      if (idx > 0 && LOWERCASE_CONNECTORS.has(part.toLowerCase())) return part.toLowerCase();
+      if (part === part.toLowerCase()) return part.charAt(0).toUpperCase() + part.slice(1);
+      return part;
+    }).join('');
+  }
+  return preserveAcronymsCase(s).replace(/\s{2,}/g, ' ').trim();
+}
+
 function polishUserSubmittedProse(rawText) {
   let s = cleanLegalProseText(rawText);
   if (!s) return '';
   const formattedDate = formatDateDDMMYYYY(s);
   if (formattedDate) return formattedDate;
-  if (/^[A-Z0-9\-\/]+$/.test(s) || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)) return s;
+  if (/^[A-Z0-9\-\/]+$/.test(s) || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s) || /^https?:\/\//i.test(s)) return s;
   for (const [pattern, replacement] of COMMON_TYPO_REPLACEMENTS) {
     s = s.replace(pattern, replacement);
   }
-  s = normalizeDatesInProse(s).replace(/\bi\b/g, 'I').replace(/\s{2,}/g, ' ').replace(/\s+([.,;:])/g, '$1').trim();
+  s = preserveAcronymsCase(
+    dedupeLocationRepeats(normalizeDatesInProse(s))
+      .replace(/\bi\b/g, 'I')
+      .replace(/([.?!]\s+)([a-z])/g, (_m, sep, ch) => `${sep}${ch.toUpperCase()}`)
+      .replace(/\s{2,}/g, ' ')
+      .replace(/\s+([.,;:])/g, '$1')
+      .trim()
+  );
   if (s && /^[a-z]/.test(s)) s = s.charAt(0).toUpperCase() + s.slice(1);
   return s;
 }
@@ -631,7 +791,7 @@ function syncVerificationClauseCount(verificationClause, totalClauses, category,
   const formattedVerDate = formatDateDDMMYYYY(verificationDate) || normalizeDatesInProse(verificationDate) || getTodayDDMMYYYY();
   if (!raw) {
     if (category === 'affidavit') {
-      const placePart = [verificationPlace, stateName].filter(Boolean).join(', ');
+      const placePart = formatPlaceAndState(verificationPlace, stateName, 'comma');
       const paraRef = n === 1 ? 'paragraph 1' : `paragraphs 1 to ${n}`;
       return `VERIFICATION: Verified at ${placePart || 'the place of execution'} on this ${formattedVerDate} that the contents of ${paraRef} of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom.`;
     }
@@ -1270,16 +1430,43 @@ function extractAiPresenceAndContext(orderData) {
     }
   }
 
+  const block3MatchedKey = Object.keys(blocksObj || {}).find((bk) =>
+    /block3|secondparty|party2|buyer|purchaser|tenant|lessee|receiving|serviceprovider|counterparty/i.test(normKey(bk))
+  );
   const p2Candidate =
     orderData.legalData?.party2 ||
     orderData.party2 ||
     raw.party2 ||
     blocksObj?.block3_second_party_details ||
+    (block3MatchedKey ? blocksObj?.[block3MatchedKey] : null) ||
     null;
-  const p2Name = p2Candidate?.fullName || p2Candidate?.name || raw.secondParty || raw.tenantName || orderData.secondParty || orderData.tenantName || '';
+  const p2Name =
+    p2Candidate?.fullName ||
+    p2Candidate?.name ||
+    p2Candidate?.buyerName ||
+    p2Candidate?.purchaserName ||
+    raw.secondParty ||
+    raw.secondPartyName ||
+    raw.buyerName ||
+    raw.buyerFullName ||
+    raw.purchaserName ||
+    raw.tenantName ||
+    raw.lesseeName ||
+    raw.serviceProviderName ||
+    raw.party2Name ||
+    orderData.secondParty ||
+    orderData.secondPartyName ||
+    orderData.buyerName ||
+    orderData.buyerFullName ||
+    orderData.purchaserName ||
+    orderData.tenantName ||
+    orderData.lesseeName ||
+    orderData.party2Name ||
+    '';
   const hasSubmittedSecondParty = Boolean(
-    (typeof p2Name === 'string' && p2Name.trim() && !isMissingPlaceholderValue(p2Name) && !/^(second party)$/i.test(p2Name.trim())) ||
-    (p2Candidate && typeof p2Candidate === 'object' && Object.values(p2Candidate).some((v) => !isEmptyVal(v)))
+    (typeof p2Name === 'string' && p2Name.trim() && !isMissingPlaceholderValue(p2Name) && !/^(second party|buyer|tenant)$/i.test(p2Name.trim())) ||
+    (p2Candidate && typeof p2Candidate === 'object' && Object.values(p2Candidate).some((v) => !isEmptyVal(v))) ||
+    !isEmptyVal(raw.buyerPhone || raw.buyerEmail || raw.buyerAddress || raw.purchaserAddress || raw.tenantAddress || raw.secondPartyAddress)
   );
 
   const propCandidate = orderData.legalData?.propertyDetails || orderData.propertyDetails || raw.propertyDetails || null;
@@ -1377,14 +1564,17 @@ function buildCategoryBlueprintInstruction(category) {
     case 'agreement':
     default:
       return `MANDATORY INSTRUMENT CATEGORY: FORMAL INDIAN LEGAL AGREEMENT / DEED
-- Dynamically adapt to ANY bilateral/commercial instrument from the form title and submitted View pages (Rent/Lease, Sale/Gadget/Vehicle/Equipment, NDA, Service/Freelancer/Vendor/Consultancy, Co-Founder, Partnership/MOU/Sponsorship, Settlement, Loan).
+- Dynamically adapt to ANY bilateral/commercial instrument from the form title and submitted View pages (Rent/Lease, Used Phone/Laptop/Gadgets Sale, Vehicle/Equipment Sale, NDA, Service/Freelancer/Vendor/Consultancy, Co-Founder, Partnership/MOU/Sponsorship, Settlement, Loan).
 - documentTitle: Formal uppercase Agreement title matching exact transaction.
-- preambleText: Formal execution header naming Place, Date, Stamp Duty (only if > 0), Paid By (only if submitted), and Parties cleanly.
-- recital: Clean "WHEREAS" recitals explaining the transaction using verified submitted facts and complete assembled addresses.
+- statutoryArticle: Appropriate Indian Act/Stamp reference (e.g., "Indian Contract Act, 1872 • Art. 5 Indian Stamp Act").
+- preambleText: Formal execution header naming Place, Date, Stamp Duty (only if > 0), and Stamp Paid By (only if submitted), introducing BOTH First Party and Second Party cleanly (NEVER repeat State twice like "at Uttar Pradesh (Uttar Pradesh)").
+- recital: Cohesive "WHEREAS" recitals setting out transaction background using real submitted details and complete assembled addresses.
 - operativeHeading: "NOW THEREFORE THIS AGREEMENT WITNESSETH AND IT IS HEREBY MUTUALLY AGREED AS UNDER:"
-- clauses: Generate ALL necessary numbered legal clauses weaving 100% of EVERY single non-empty detail across Page 1..N into spotless formal Indian legal English (no raw typos or unformatted slang).
-- particularsTable: Concise 5 to 8 short factual rows for key commercial/asset/property particulars (no duplicate Party details, split address pieces, or long narrative paragraphs).
-- verificationClause: "".`;
+- clauses: Crisp, non-repetitive numbered legal clauses weaving 100% of EVERY non-empty detail submitted across ALL View pages into formal, spotless Indian legal English.
+- particularsTable: Concise 5 to 8 short factual rows for key commercial/asset/property terms (never duplicate Party details, split address pieces, or long narrative paragraphs).
+- verificationClause: "".
+- includeSecondParty MUST be true.
+- closingStatement: "IN WITNESS WHEREOF, the First Party and the Second Party have set their respective hands hereunto at [Place] on [Date] in the presence of the witnesses named below."`;
   }
 }
 
@@ -1434,30 +1624,35 @@ export async function structureLegalDraftWithGemini(orderData, options = {}) {
     /\bdate\s*of\s*birth\b/i, /\bdob\b/i, /\bbirth\s*date\b/i,
     /^age$/i, /^ageordob$/i, /\bdeponent.*age\b/i
   ]);
-  const stateName = cleanLegalProseText(String(orderData.legalData?.state || orderData.state || 'Delhi')) || 'Delhi';
-  const verificationPlace =
+  const stateName = formatPersonProperName(cleanLegalProseText(String(orderData.legalData?.state || orderData.state || 'Delhi'))) || 'Delhi';
+  const rawVerPlace =
     findAuthoritativeViewField(allViewEntries, [/verification\s*(?:city|place)/i]) ||
-    cleanLegalProseText(String(orderData.legalData?.executionPlace || stateName)) ||
-    'New Delhi';
+    cleanLegalProseText(String(orderData.legalData?.executionPlace || ''));
+  const verificationPlace = formatPersonProperName(rawVerPlace) || stateName || 'New Delhi';
+  const formattedExecLoc = formatPlaceAndState(verificationPlace, stateName, 'comma');
   const rawVerDate =
     findAuthoritativeViewField(allViewEntries, [/verification\s*date/i]) ||
     cleanLegalProseText(String(orderData.legalData?.executionDate || ''));
   const verificationDate = formatDateDDMMYYYY(rawVerDate) || normalizeDatesInProse(rawVerDate) || getTodayDDMMYYYY();
 
-  const systemInstruction = `You are a Senior Advocate & Conveyancing Counsel in India preparing an authentic, spotless, court/notary-ready Indian legal instrument dynamically for ANY submitted legal form type.
+  const systemInstruction = `You are a Senior Advocate & Conveyancing Counsel in India drafting an authentic, spotless, court/notary-ready Indian legal instrument dynamically for ANY submitted legal form type.
 
 ${categoryBlueprint}
 
-MANDATORY DATA COMPLETENESS, DATE FORMAT, ADDRESS ASSEMBLY & PROSE POLISHING RULES:
+MANDATORY DATA COMPLETENESS, GRAMMAR, SPELLING, CAPITALIZATION & PLACE RULES:
 1. DYNAMIC COVERAGE ACROSS ALL ~28-30 FORMS (ZERO HARDCODED ASSUMPTIONS):
    - Inspect EVERY non-empty field, date, party detail, asset/property detail, checkbox, and narrative inside \`completeViewFormPages\` and \`submittedOrderPayload\`.
    - Weave EVERY meaningful user-submitted detail naturally into the instrument (omitting ONLY proof logs, billing total price, internal IDs, and unsubmitted/empty fields). NEVER invent facts not present in the input.
-2. EXPLICIT SPECIFICS IN CLAUSES (NEVER VAGUE GENERIC BOILERPLATE):
-   - ALWAYS name the exact submitted document, certificate, property, vehicle, gadget, business, bank account, or reference number directly inside numbered clauses (e.g., write "my original PAN Card (bearing Document No. BIFY8AFJN8)" — NEVER write vague phrases like "my original document", "the original document", or "a certain original document").
-   - Rewrite rough English, typos, broken grammar, or Hinglish fragments into grammatically spotless, authoritative Indian legal prose with proper sentence case and punctuation.
+2. SPOTLESS SPELLING, GRAMMAR, CAPITALIZATION & ACRONYMS (CRITICAL — NEVER COPY RAW TYPOS VERBATIM):
+   - NEVER dump unedited form inputs with typos, lowercase names/places, or broken English/Hinglish! Repair ALL spelling, grammar, sentence structure, punctuation, and casing cleanly:
+     • Capitalize personal names, father/relative names, cities, states, landmarks, and institutions in proper Title Case (e.g., "rahul sharma" -> "Rahul Sharma", "uttar pradesh" -> "Uttar Pradesh").
+     • Always capitalize Indian acronyms & terms properly: PAN / PAN Card (NEVER "pen card" or "pan"), Aadhaar / Aadhaar Card (NEVER "adhar"/"aadhar"), GST, GSTIN, IMEI, DOB, PIN Code, IFSC, UPI, UTR, RTO, RC, NOC, NDA, ITR, FIR, LLP, OPC, MSME, FSSAI, EMI, KYC.
+     • Rewrite rough user text (e.g., "i have sale my phone" -> "Seller has agreed to sell and transfer the said device", "recieved", "spesially", "agrement") into authoritative, grammatically flawless Indian legal English.
+   - ALWAYS name the exact submitted document, certificate, property, vehicle, gadget, business, bank account, or reference number directly inside numbered clauses (e.g., write "my original PAN Card (bearing Document No. BIFY8AFJN8)" — NEVER write vague phrases like "my original document").
    - STRICTLY BANNED: NEVER write robotic filler like "That regarding [Field], it is affirmed/confirmed that..." or raw "Field: Value." key-value dumps inside numbered clauses!
-3. INDIAN DATE FORMAT DD/MM/YYYY EVERYWHERE (CRITICAL):
-   - Format EVERY calendar date strictly as DD/MM/YYYY (day first, then month, then 4-digit year, e.g., 14/12/2026 or 14/10/2009) across preambleText, verificationClause, closingStatement, clauses, and particularsTable. NEVER output YYYY-MM-DD dates anywhere.
+3. ZERO DUPLICATE CITY/STATE NAMES & STRICT DD/MM/YYYY DATES (CRITICAL):
+   - NEVER repeat a city or state name twice (NEVER output "Uttar Pradesh, Uttar Pradesh", "Uttar Pradesh (Uttar Pradesh)", or "New Delhi, New Delhi"!). Use the exact formatted execution location \`${formattedExecLoc}\` when city equals state.
+   - Format EVERY calendar date strictly as DD/MM/YYYY (day first, then month, then 4-digit year, e.g., 14/12/2026) across preambleText, verificationClause, closingStatement, clauses, and particularsTable. NEVER output YYYY-MM-DD dates anywhere.
 4. SPLIT-ADDRESS ASSEMBLY (CRITICAL):
    - Use the consolidated full address(es) from \`assembledAddresses\` cleanly in Preamble / Party Introductions / Scheduled Premises / Witness blocks.
    - NEVER dump separate address parts ("House No", "Street", "Locality", "PIN Code") as leftover rows in \`particularsTable\` or extra clauses!
@@ -1468,8 +1663,8 @@ MANDATORY DATA COMPLETENESS, DATE FORMAT, ADDRESS ASSEMBLY & PROSE POLISHING RUL
    - Keep \`particularsTable\` concise (4 to 8 short key-value factual rows max so it fits cleanly without spilling). Put narrative facts inside numbered \`clauses\`.
    - NEVER output "Not Provided", "Not Applicable", "N/A", "TBD", "Unknown", "None", "Nil", "____", "[Insert ...]", raw metadata flags ("(Mandatory)", "Ticked (Checked)", "Terms Responses", "Is Above18", "Page Number", "Section Title", "Total Price", "cot_har_..."), or platform indemnity text.
 7. STRUCTURAL FLAGS:
-   - WITNESSES: \`hasSubmittedWitnesses\` is ${presence.hasSubmittedWitnesses ? 'TRUE' : 'FALSE (set includeWitnesses = false and omit witnesses completely)'}.
-   - SECOND PARTY: \`hasSubmittedSecondParty\` is ${presence.hasSubmittedSecondParty ? 'TRUE' : 'FALSE (set includeSecondParty = false and never write Second Party)'}.
+   - WITNESSES: \`hasSubmittedWitnesses\` is ${presence.hasSubmittedWitnesses ? 'TRUE (include submitted witnesses cleanly)' : presence.docCategory === 'agreement' ? 'FALSE (bilateral agreement: reference Witness 1 / Witness 2 signature lines at closing)' : 'FALSE (set includeWitnesses = false and omit witnesses completely)'}.
+   - SECOND PARTY: \`hasSubmittedSecondParty\` is ${presence.hasSubmittedSecondParty ? 'TRUE' : presence.docCategory === 'agreement' ? 'TRUE (bilateral agreement: treat as First Party and Second Party)' : 'FALSE (set includeSecondParty = false and never write Second Party)'}.
    - PROPERTY TERMS: \`hasSubmittedPropertyTerms\` is ${presence.hasSubmittedPropertyTerms ? 'TRUE' : 'FALSE (set includePropertySchedule = false)'}.`;
 
   const promptPayload = {
@@ -1652,37 +1847,43 @@ MANDATORY DATA COMPLETENESS, DATE FORMAT, ADDRESS ASSEMBLY & PROSE POLISHING RUL
           .slice(0, 8)
       : [];
 
-    const finalIncludeWitnesses = presence.hasSubmittedWitnesses && parsed.includeWitnesses !== false;
+    const finalIncludeWitnesses =
+      presence.docCategory === 'agreement'
+        ? parsed.includeWitnesses !== false
+        : presence.hasSubmittedWitnesses && parsed.includeWitnesses !== false;
     const finalIncludeSecondParty =
       presence.docCategory !== 'affidavit' &&
       presence.docCategory !== 'noc' &&
-      presence.hasSubmittedSecondParty &&
+      (presence.hasSubmittedSecondParty || presence.docCategory === 'agreement') &&
       parsed.includeSecondParty !== false;
     const finalIncludePropertySchedule = presence.hasSubmittedPropertyTerms && parsed.includePropertySchedule !== false;
 
-    let closingText = cleanLegalProseText(typeof parsed.closingStatement === 'string' ? parsed.closingStatement : '');
+    let closingText = polishUserSubmittedProse(typeof parsed.closingStatement === 'string' ? parsed.closingStatement : '');
     if (!finalIncludeWitnesses && /witness/i.test(closingText) && !/IN WITNESS WHEREOF/i.test(closingText)) {
       closingText = '';
     } else if (!finalIncludeWitnesses) {
-      closingText = closingText.replace(/\s*in the presence of the (?:following )?witnesses\s*:?/gi, '').trim();
+      closingText = closingText.replace(/\s*in the presence of the (?:following )?witnesses(?:\s*named\s*below)?\s*:?/gi, '').trim();
     }
 
-    let cleanPreamble = cleanLegalProseText(String(parsed.preambleText || ''));
+    let cleanPreamble = polishUserSubmittedProse(String(parsed.preambleText || ''));
     if (shouldDiscardPrebuiltPreamble(cleanPreamble, viewDobOrAge, false)) {
       cleanPreamble = '';
     }
 
-    const cleanRecital = cleanLegalProseText(String(parsed.recital || ''));
+    const cleanRecital = polishUserSubmittedProse(String(parsed.recital || ''));
     const cleanOpHeading = cleanLegalProseText(String(parsed.operativeHeading || ''));
     const rawVerification =
       presence.docCategory === 'affidavit' || presence.docCategory === 'declaration'
-        ? cleanLegalProseText(String(parsed.verificationClause || ''))
+        ? polishUserSubmittedProse(String(parsed.verificationClause || ''))
         : '';
 
     const baseParty1 = (existingLegal.party1 && typeof existingLegal.party1 === 'object') ? { ...existingLegal.party1 } : {};
-    const mergedParty1Addr = mergeAddressSegments(
-      [baseParty1.address || baseParty1.fullAddress || orderData.party1?.address, assembledAddrs.party1FullAddress],
-      baseParty1.pincode || assembledAddrs.party1Pincode
+    if (baseParty1.fullName) baseParty1.fullName = formatPersonProperName(String(baseParty1.fullName)) || baseParty1.fullName;
+    const mergedParty1Addr = polishAddressLine(
+      mergeAddressSegments(
+        [baseParty1.address || baseParty1.fullAddress || orderData.party1?.address, assembledAddrs.party1FullAddress],
+        baseParty1.pincode || assembledAddrs.party1Pincode
+      )
     );
     if (mergedParty1Addr) baseParty1.address = mergedParty1Addr;
     if (assembledAddrs.party1Pincode && !baseParty1.pincode) baseParty1.pincode = assembledAddrs.party1Pincode;
@@ -1693,13 +1894,16 @@ MANDATORY DATA COMPLETENESS, DATE FORMAT, ADDRESS ASSEMBLY & PROSE POLISHING RUL
     }
 
     const baseParty2 =
-      finalIncludeSecondParty && ((existingLegal.party2 && typeof existingLegal.party2 === 'object') || orderData.party2 || assembledAddrs.party2FullAddress)
+      finalIncludeSecondParty && ((existingLegal.party2 && typeof existingLegal.party2 === 'object') || orderData.party2 || assembledAddrs.party2FullAddress || presence.hasSubmittedSecondParty)
         ? { ...(existingLegal.party2 || orderData.party2 || {}) }
         : undefined;
     if (baseParty2) {
-      const mergedParty2Addr = mergeAddressSegments(
-        [baseParty2.address || baseParty2.fullAddress, assembledAddrs.party2FullAddress],
-        baseParty2.pincode || assembledAddrs.party2Pincode
+      if (baseParty2.fullName) baseParty2.fullName = formatPersonProperName(String(baseParty2.fullName)) || baseParty2.fullName;
+      const mergedParty2Addr = polishAddressLine(
+        mergeAddressSegments(
+          [baseParty2.address || baseParty2.fullAddress, assembledAddrs.party2FullAddress],
+          baseParty2.pincode || assembledAddrs.party2Pincode
+        )
       );
       if (mergedParty2Addr) baseParty2.address = mergedParty2Addr;
       if (assembledAddrs.party2Pincode && !baseParty2.pincode) baseParty2.pincode = assembledAddrs.party2Pincode;
@@ -1786,14 +1990,16 @@ MANDATORY DATA COMPLETENESS, DATE FORMAT, ADDRESS ASSEMBLY & PROSE POLISHING RUL
       }
     }
 
-    const nextDocTitle = cleanLegalProseText(String(parsed.documentTitle || existingLegal.documentTitle || orderData.formName || 'Legal Document'));
+    const nextDocTitle = dedupeLocationRepeats(
+      cleanLegalProseText(String(parsed.documentTitle || existingLegal.documentTitle || orderData.formName || 'Legal Document'))
+    );
     const rawMergedClauses = deduplicateAndCleanClauses([...aiClauses, ...extraDeclClauses]);
     const baseClauses = rawMergedClauses.length > 0 ? rawMergedClauses : deduplicateAndCleanClauses(existingLegal.clauses || []);
     const finalClauses = refineClausesWithDocumentSpecifics(
       baseClauses.map((c) => ({
         ...c,
-        title: normalizeDatesInProse(c.title),
-        body: normalizeDatesInProse(c.body),
+        title: polishUserSubmittedProse(c.title),
+        body: polishUserSubmittedProse(c.body),
       })),
       allViewEntries,
       {
@@ -1819,11 +2025,11 @@ MANDATORY DATA COMPLETENESS, DATE FORMAT, ADDRESS ASSEMBLY & PROSE POLISHING RUL
       documentCategory: presence.docCategory,
       instrumentStyle: presence.docCategory,
       executionDate: normalizedExecDate,
-      preambleText: normalizeDatesInProse(cleanPreamble),
-      recital: normalizeDatesInProse(cleanRecital),
+      preambleText: dedupeLocationRepeats(normalizeDatesInProse(cleanPreamble)),
+      recital: dedupeLocationRepeats(normalizeDatesInProse(cleanRecital)),
       operativeHeading: cleanOpHeading || cleanLegalProseText(String(existingLegal.operativeHeading || '')),
       verificationClause: finalVerificationClause,
-      closingStatement: normalizeDatesInProse(closingText || cleanLegalProseText(String(existingLegal.closingStatement || ''))),
+      closingStatement: dedupeLocationRepeats(normalizeDatesInProse(closingText || polishUserSubmittedProse(String(existingLegal.closingStatement || '')))),
       particularsTable: cleanedParticulars,
       keyParticulars: [],
       party1: baseParty1,

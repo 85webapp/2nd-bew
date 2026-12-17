@@ -293,6 +293,46 @@ export function normalizeDatesInProse(text: string): string {
 }
 
 /**
+ * Removes duplicate consecutive city/state tokens like "Uttar Pradesh, Uttar Pradesh"
+ * or "New Delhi (New Delhi)" without harming legitimate multi-part addresses.
+ */
+export function dedupeLocationRepeats(text: string): string {
+  let s = String(text || '');
+  if (!s) return '';
+  s = s
+    .replace(/\b([A-Za-z][A-Za-z\s]{1,32}?)\s*,\s*\1\b/gi, '$1')
+    .replace(/\b([A-Za-z][A-Za-z\s]{1,32}?)\s*\(\s*\1\s*\)/gi, '$1')
+    .replace(/\b([A-Za-z][A-Za-z\s]{1,32}?)\s*[-–—]\s*\1\b/gi, '$1');
+  return s;
+}
+
+/**
+ * Formats an execution/verification place + state cleanly without repeating identical
+ * names (e.g. avoids "Uttar Pradesh, Uttar Pradesh" or "New Delhi (New Delhi)").
+ */
+export function formatPlaceAndState(
+  place?: string | null,
+  state?: string | null,
+  mode: 'comma' | 'paren' = 'comma'
+): string {
+  const cleanPlace = cleanLegalProseText(String(place || ''));
+  const cleanState = cleanLegalProseText(String(state || ''));
+  if (!cleanPlace && !cleanState) return 'New Delhi';
+  if (!cleanPlace) return cleanState;
+  if (!cleanState) return cleanPlace;
+
+  const np = normStr(cleanPlace);
+  const ns = normStr(cleanState);
+  if (np === ns || np.includes(ns) || (np === 'newdelhi' && ns === 'delhi')) {
+    return cleanPlace;
+  }
+  if (ns.includes(np)) {
+    return cleanState;
+  }
+  return mode === 'paren' ? `${cleanPlace} (${cleanState})` : `${cleanPlace}, ${cleanState}`;
+}
+
+/**
  * Strips raw UI/form metadata artifacts while preserving clean legal prose
  * and normalizing calendar dates to Indian DD/MM/YYYY format.
  */
@@ -325,6 +365,7 @@ export function cleanLegalProseText(rawText: string): string {
 
   s = stripInlineMissingFragments(s);
   s = normalizeDatesInProse(s);
+  s = dedupeLocationRepeats(s);
 
   s = s
     .replace(/\s{2,}/g, ' ')
@@ -337,6 +378,19 @@ export function cleanLegalProseText(rawText: string): string {
   return s;
 }
 
+const UPPERCASE_ACRONYMS = new Set([
+  'PAN', 'GST', 'GSTIN', 'IMEI', 'DOB', 'PIN', 'IFSC', 'UPI', 'UTR',
+  'RTO', 'RC', 'NOC', 'NDA', 'ITR', 'FIR', 'NCR', 'LLP', 'OPC',
+  'MSME', 'FSSAI', 'KYC', 'OTP', 'EMI', 'TAN', 'CIN', 'DIN', 'HSN',
+  'SAC', 'RAM', 'ROM', 'SSD', 'HDD', 'CPU', 'GPU', 'USB', 'LED', 'OLED',
+  'AMOLED', 'TV', 'AC', 'UIDAI', 'PVC', 'PVT', 'LTD', 'HUF', 'POA', 'POA.',
+  'UT', 'NCT', 'POA', 'ID'
+]);
+
+const LOWERCASE_CONNECTORS = new Set([
+  'of', 'and', 'or', 'for', 'the', 'in', 'at', 'to', 'on', 'by', 'from', 'with', 'as', 'per', 'via', 'a', 'an'
+]);
+
 const COMMON_TYPO_REPLACEMENTS: Array<[RegExp, string]> = [
   [/\bthife\b/gi, 'thief'],
   [/\btheif\b/gi, 'thief'],
@@ -347,23 +401,79 @@ const COMMON_TYPO_REPLACEMENTS: Array<[RegExp, string]> = [
   [/\bmy\s+pocket\s+was\s+cut\b/gi, 'my pocket was picked'],
   [/(?<!\ba\s)\bthief\s+picked\s+my\s+pocket\b/gi, 'a thief picked my pocket'],
   [/\b(\d[\d,]*)\s+cash\b/gi, '₹$1 in cash'],
-  [/\band\s+pan\s+lost\b/gi, 'along with my PAN Card were lost'],
+  [/\band\s+(?:pan|pen)\s+lost\b/gi, 'along with my PAN Card were lost'],
+  [/\bpen\s*card\b/gi, 'PAN Card'],
+  [/\bpen\s*(?:no\.?|number)\b/gi, 'PAN Number'],
   [/\bpancard\b/gi, 'PAN Card'],
   [/\bpan\s+card\b/gi, 'PAN Card'],
-  [/\badhar\b/gi, 'Aadhaar'],
-  [/\baadhar\b/gi, 'Aadhaar'],
-  [/\badhaar\b/gi, 'Aadhaar'],
+  [/\bpan\s*(?:no\.?|number)\b/gi, 'PAN Number'],
+  [/\bpan\b/gi, 'PAN'],
+  [/\b(?:adhar|aadhar|adhaar|addhar|aadhaar)\s*card\b/gi, 'Aadhaar Card'],
+  [/\b(?:adhar|aadhar|adhaar|addhar)\b/gi, 'Aadhaar'],
+  [/\bgstin\b/gi, 'GSTIN'],
+  [/\bgst\b/gi, 'GST'],
+  [/\bimei\b/gi, 'IMEI'],
+  [/\bdob\b/gi, 'DOB'],
+  [/\bpin\s*code\b/gi, 'PIN Code'],
+  [/\bpincode\b/gi, 'PIN Code'],
+  [/\bifsc\b/gi, 'IFSC'],
+  [/\bupi\b/gi, 'UPI'],
+  [/\butr\b/gi, 'UTR'],
+  [/\brto\b/gi, 'RTO'],
+  [/\brc\b/gi, 'RC'],
+  [/\bnoc\b/gi, 'NOC'],
+  [/\bnda\b/gi, 'NDA'],
+  [/\bitr\b/gi, 'ITR'],
+  [/\bfir\b/gi, 'FIR'],
+  [/\bncr\b/gi, 'NCR'],
+  [/\bllp\b/gi, 'LLP'],
+  [/\bopc\b/gi, 'OPC'],
+  [/\bmsme\b/gi, 'MSME'],
+  [/\bfssai\b/gi, 'FSSAI'],
+  [/\bkyc\b/gi, 'KYC'],
+  [/\bemi\b/gi, 'EMI'],
   [/\bduplicat\b/gi, 'duplicate'],
+  [/\bdublicate\b/gi, 'duplicate'],
   [/\borigional\b/gi, 'original'],
-  [/\bdocumnet\b/gi, 'document'],
-  [/\bdocumet\b/gi, 'document'],
-  [/\bcertficate\b/gi, 'certificate'],
-  [/\bcerificate\b/gi, 'certificate'],
-  [/\baffidavite\b/gi, 'affidavit'],
-  [/\bscholarsip\b/gi, 'scholarship'],
-  [/\bscholership\b/gi, 'scholarship'],
-  [/\brecived\b/gi, 'received'],
-  [/\brecieved\b/gi, 'received'],
+  [/\borignal\b/gi, 'original'],
+  [/\b(?:documnet|documet|doucment|doccument)\b/gi, 'document'],
+  [/\b(?:certficate|cerificate|certificat|certfcte)\b/gi, 'certificate'],
+  [/\b(?:affidavite|afidavit|affidevit)\b/gi, 'affidavit'],
+  [/\b(?:agrement|agreemnt|aggreement|agreemnet)\b/gi, 'agreement'],
+  [/\b(?:decration|declartion|decleration)\b/gi, 'declaration'],
+  [/\b(?:scholarsip|scholership)\b/gi, 'scholarship'],
+  [/\b(?:recived|recieved|receved)\b/gi, 'received'],
+  [/\bsubmision|submisson\b/gi, 'submission'],
+  [/\bsubmited\b/gi, 'submitted'],
+  [/\bsubmiting\b/gi, 'submitting'],
+  [/\bspesially|specally\b/gi, 'specially'],
+  [/\bespeically\b/gi, 'especially'],
+  [/\bspecificaly\b/gi, 'specifically'],
+  [/\bwitneses\b/gi, 'witnesses'],
+  [/\bwitneseth\b/gi, 'witnesseth'],
+  [/\bwitnes\b/gi, 'witness'],
+  [/\b(?:devide|divice)\b/gi, 'device'],
+  [/\b(?:warrenty|warenty)\b/gi, 'warranty'],
+  [/\b(?:accesories|acessories|accessoris)\b/gi, 'accessories'],
+  [/\b(?:conditon|condtion)\b/gi, 'condition'],
+  [/\b(?:purchse|purchas|parchase)\b/gi, 'purchase'],
+  [/\b(?:ammount|amout)\b/gi, 'amount'],
+  [/\b(?:tranfer|transfar)\b/gi, 'transfer'],
+  [/\bpermanant\b/gi, 'permanent'],
+  [/\b(?:temparary|temperory)\b/gi, 'temporary'],
+  [/\bseperate\b/gi, 'separate'],
+  [/\b(?:adress|addres)\b/gi, 'address'],
+  [/\b(?:maintanance|maintainance)\b/gi, 'maintenance'],
+  [/\b(?:liabilty|liablity)\b/gi, 'liability'],
+  [/\bresponsibilty\b/gi, 'responsibility'],
+  [/\b(?:stollen|stolan)\b/gi, 'stolen'],
+  [/\b(?:misplased|misplced)\b/gi, 'misplaced'],
+  [/\b(?:identty|identiy)\b/gi, 'identity'],
+  [/\b(?:verifcation|verificaton)\b/gi, 'verification'],
+  [/\b(?:autherized|authorisd|autorized)\b/gi, 'authorized'],
+  [/\b(?:bussiness|busines)\b/gi, 'business'],
+  [/\baccomodation\b/gi, 'accommodation'],
+  [/\bcommision\b/gi, 'commission'],
   [/\bstatin\b/gi, 'station'],
   [/\bstasion\b/gi, 'station'],
   [/\bcomplent\b/gi, 'complaint'],
@@ -377,6 +487,18 @@ const COMMON_TYPO_REPLACEMENTS: Array<[RegExp, string]> = [
   [/\bmony\b/gi, 'money'],
   [/\brupes\b/gi, 'rupees'],
   [/\brs\.?\s*(\d)/gi, '₹$1'],
+  [/\bi\s+have\s+sale\b/gi, 'I have sold'],
+  [/\bi\s+am\s+sell\b/gi, 'I am selling'],
+  [/\bdont\b/gi, 'do not'],
+  [/\bdidnt\b/gi, 'did not'],
+  [/\bcant\b/gi, 'cannot'],
+  [/\bwont\b/gi, 'will not'],
+  [/\bisnt\b/gi, 'is not'],
+  [/\barent\b/gi, 'are not'],
+  [/\bwasnt\b/gi, 'was not'],
+  [/\bwerent\b/gi, 'were not'],
+  [/\bhasnt\b/gi, 'has not'],
+  [/\bhavent\b/gi, 'have not'],
   [/\buse\s+py\b/gi, 'use for'],
   [/\bpy\b/gi, 'for'],
   [/\bplz\b/gi, 'please'],
@@ -387,6 +509,81 @@ const COMMON_TYPO_REPLACEMENTS: Array<[RegExp, string]> = [
   [/\byes,\s*searched\s*thoroughly\s*but\s*no\s*police\s*complaint\s*yet\b/gi, 'conducted a thorough search, though no formal police complaint has been lodged thus far'],
   [/\bno\s*police\s*complaint\s*yet\b/gi, 'no formal police complaint has been lodged thus far'],
 ];
+
+function preserveAcronymsCase(text: string): string {
+  return text.replace(/\b([A-Za-z]{2,8})\b/g, (word) => {
+    const upper = word.toUpperCase();
+    if (UPPERCASE_ACRONYMS.has(upper)) return upper;
+    if (upper === 'AADHAAR') return 'Aadhaar';
+    return word;
+  });
+}
+
+/**
+ * Formats personal/company names and places in proper Title Case when typed in all-lowercase
+ * or mixed casual casing, while preserving uppercase acronyms (PVT, LTD, LLP, PAN, etc.).
+ */
+export function formatPersonProperName(raw: string): string {
+  const s = cleanLegalProseText(raw);
+  if (!s) return '';
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s) || /^https?:\/\//i.test(s)) return s;
+  const words = s.split(/\s+/).filter(Boolean);
+  const formatted = words.map((w, idx) => {
+    const cleanAlpha = w.replace(/[^A-Za-z]/g, '');
+    const upper = cleanAlpha.toUpperCase();
+    if (UPPERCASE_ACRONYMS.has(upper)) {
+      return w.toUpperCase();
+    }
+    if (/^(s\/o|d\/o|w\/o|c\/o)$/i.test(w)) {
+      return w.charAt(0).toUpperCase() + '/' + w.charAt(2).toLowerCase();
+    }
+    if (/^m\/s$/i.test(w)) return 'M/s';
+    const lower = w.toLowerCase();
+    if (idx > 0 && LOWERCASE_CONNECTORS.has(lower)) {
+      return lower;
+    }
+    // Preserve intentional CamelCase/McDonald style if not all-lower or all-upper
+    const isAllLower = w === lower;
+    const isAllUpper = w === w.toUpperCase() && cleanAlpha.length > 3;
+    if (isAllLower || isAllUpper) {
+      return lower.replace(/(^|[-'/])([a-z])/g, (_m, sep, ch) => `${sep}${ch.toUpperCase()}`);
+    }
+    return w.charAt(0).toUpperCase() + w.slice(1);
+  });
+  return formatted.join(' ');
+}
+
+/**
+ * Formats Indian residential/commercial addresses into clean sentence/title casing
+ * without duplicating consecutive city/state tokens or damaging PIN codes.
+ */
+export function polishAddressLine(raw: string): string {
+  let s = cleanLegalProseText(raw);
+  if (!s) return '';
+  for (const [pattern, replacement] of COMMON_TYPO_REPLACEMENTS) {
+    s = s.replace(pattern, replacement);
+  }
+  s = dedupeLocationRepeats(s);
+  // Title-case lowercase address words while keeping numbers/acronyms intact
+  const lettersOnly = s.replace(/[^A-Za-z]/g, '');
+  if (lettersOnly && (lettersOnly === lettersOnly.toLowerCase() || /^[a-z]/.test(s))) {
+    s = s
+      .split(/(\s+|,\s*)/)
+      .map((part, idx) => {
+        if (!part || /^\s+$|^,\s*$/.test(part)) return part;
+        const cleanAlpha = part.replace(/[^A-Za-z]/g, '');
+        if (!cleanAlpha) return part;
+        if (UPPERCASE_ACRONYMS.has(cleanAlpha.toUpperCase())) return part.toUpperCase();
+        if (idx > 0 && LOWERCASE_CONNECTORS.has(part.toLowerCase())) return part.toLowerCase();
+        if (part === part.toLowerCase()) {
+          return part.charAt(0).toUpperCase() + part.slice(1);
+        }
+        return part;
+      })
+      .join('');
+  }
+  return preserveAcronymsCase(s).replace(/\s{2,}/g, ' ').trim();
+}
 
 /**
  * Polishes raw user-typed inputs into clean sentence-case prose for fallback rendering,
@@ -400,7 +597,7 @@ export function polishUserSubmittedProse(rawText: string): string {
   if (formattedDate) return formattedDate;
 
   // Skip polishing pure codes/IDs/emails/URLs
-  if (/^[A-Z0-9\-\/]+$/.test(s) || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)) {
+  if (/^[A-Z0-9\-\/]+$/.test(s) || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s) || /^https?:\/\//i.test(s)) {
     return s;
   }
 
@@ -408,11 +605,14 @@ export function polishUserSubmittedProse(rawText: string): string {
     s = s.replace(pattern, replacement);
   }
 
-  s = normalizeDatesInProse(s)
+  s = dedupeLocationRepeats(normalizeDatesInProse(s))
     .replace(/\bi\b/g, 'I')
+    .replace(/([.?!]\s+)([a-z])/g, (_m, sep, ch) => `${sep}${ch.toUpperCase()}`)
     .replace(/\s{2,}/g, ' ')
     .replace(/\s+([.,;:])/g, '$1')
     .trim();
+
+  s = preserveAcronymsCase(s);
 
   if (s && /^[a-z]/.test(s)) {
     s = s.charAt(0).toUpperCase() + s.slice(1);
@@ -625,8 +825,8 @@ export function deduplicateAndCleanClauses(rawClauses: Array<{ id?: string; titl
     if (isPlatformIndemnityText(rawTitle) || isPlatformIndemnityText(rawBody)) continue;
     if (isBannedNoiseKey(rawTitle) && isBannedNoiseText(rawBody)) continue;
 
-    const cleanBody = cleanLegalProseText(rawBody);
-    let cleanTitle = cleanLegalProseText(rawTitle)
+    const cleanBody = polishUserSubmittedProse(rawBody);
+    let cleanTitle = polishUserSubmittedProse(rawTitle)
       .replace(/^Covenant\s*\d+\s*:?\s*/i, '')
       .replace(/^Affirmation\s*\d+\s*:?\s*/i, '')
       .trim();
@@ -1168,7 +1368,14 @@ export function synthesizeNaturalClauseFromEntry(
   const ans = polishUserSubmittedProse(entry.answer);
   if (!topicClean || !ans) return null;
 
-  const titleCaseTopic = topicClean.replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
+  const titleCaseTopic = preserveAcronymsCase(
+    topicClean
+      .replace(/\bpan\b/gi, 'PAN')
+      .replace(/\bimei\b/gi, 'IMEI')
+      .replace(/\bgst\b/gi, 'GST')
+      .replace(/\bdob\b/gi, 'DOB')
+      .replace(/\b[a-z]/g, (ch) => ch.toUpperCase())
+  );
   const topicLower = lowerFirst(topicClean);
 
   if (/^(yes|confirmed|true)$/i.test(ans)) {
@@ -1243,7 +1450,7 @@ export function syncVerificationClauseCount(
 
   if (!raw) {
     if (category === 'affidavit') {
-      const placePart = [verificationPlace, stateName].filter(Boolean).join(', ');
+      const placePart = formatPlaceAndState(verificationPlace, stateName, 'comma');
       const paraRef = n === 1 ? 'paragraph 1' : `paragraphs 1 to ${n}`;
       return `VERIFICATION: Verified at ${placePart || 'the place of execution'} on this ${formattedVerDate} that the contents of ${paraRef} of this Affidavit are true and correct to the best of my personal knowledge and belief, and nothing material has been concealed therefrom.`;
     }

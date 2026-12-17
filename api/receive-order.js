@@ -1003,6 +1003,10 @@ export default async function handler(req, res) {
       }
     })();
 
+    const isInitialLegalForm =
+      initialNormalized.fullFieldMap?.category === 'legal' &&
+      initialNormalized.completePayloadObject?.submissionKind === 'form';
+
     // Persist Main Document to DATABASE_URL IMMEDIATELY in parallel with Proof DB, Gemini AI, Media, and Telegram
     const [initialMainDbSettled, proofSettled, aiSettled, photoSettled, filesSettled, tgSettled] = await Promise.allSettled([
       useNeonMainDb
@@ -1011,7 +1015,7 @@ export default async function handler(req, res) {
       consentProof
         ? saveConsentProofToSecondSupabase(consentProof)
         : Promise.resolve({ saved: false, error: null }),
-      process.env.GEMINI_API_KEY?.trim()
+      isInitialLegalForm && process.env.GEMINI_API_KEY?.trim()
         ? structureLegalDraftWithGemini(decryptedData, { timeoutMs: 5500, singleAttempt: true })
         : Promise.resolve({ aiFormatted: false, orderData: decryptedData }),
       rawPhoto
