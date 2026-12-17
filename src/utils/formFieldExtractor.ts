@@ -1148,16 +1148,16 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
   const p1Scopes = [p1Raw, ...block2FirstPartyScopes, ...scopes];
   const p2Scopes = [p2Raw, ...block3SecondPartyScopes, ...scopes];
 
-  const p1NameRaw = pickFrom(p1Scopes, ['fullName', 'name', 'deponentName', 'applicantName', 'firstPartyName', 'firstParty', 'landlordName', 'lessorName', 'clientName', 'customerName'], '');
+  const p1NameRaw = pickFrom(p1Scopes, ['fullName', 'name', 'deponentName', 'applicantName', 'firstPartyName', 'firstParty', 'sellerName', 'sellerFullName', 'seller', 'landlordName', 'lessorName', 'clientName', 'customerName'], '');
   const orderFallbackName = order?.clientName || (order as any)?.customerName || '';
-  const p1CleanName = p1NameRaw && !/^(client|customer|first party)$/i.test(p1NameRaw)
+  const p1CleanName = p1NameRaw && !/^(client|customer|first party|seller)$/i.test(p1NameRaw)
     ? p1NameRaw
     : (orderFallbackName && !/^(client|customer)$/i.test(orderFallbackName) ? orderFallbackName : '');
 
-  const p1Phone = pickFrom(p1Scopes, ['phone', 'mobile', 'mobileNumber', 'contactNumber', 'registeredPhone', 'whatsapp', 'landlordPhone', 'landlordMobile', 'clientPhone', 'customerPhone'], '');
-  const p1Email = pickFrom(p1Scopes, ['email', 'emailAddress', 'landlordEmail', 'lessorEmail', 'clientEmail', 'customerEmail'], '');
-  const p1Age = pickFrom(p1Scopes, ['age', 'landlordAge', 'lessorAge', 'party1Age', 'deponentAge'], '');
-  const p1Dob = pickFrom(p1Scopes, ['dob', 'dateOfBirth', 'birthDate', 'deponentDob'], '');
+  const p1Phone = pickFrom(p1Scopes, ['phone', 'mobile', 'mobileNumber', 'contactNumber', 'registeredPhone', 'whatsapp', 'sellerPhone', 'sellerMobile', 'sellerContact', 'landlordPhone', 'landlordMobile', 'clientPhone', 'customerPhone'], '');
+  const p1Email = pickFrom(p1Scopes, ['email', 'emailAddress', 'sellerEmail', 'landlordEmail', 'lessorEmail', 'clientEmail', 'customerEmail'], '');
+  const p1Age = pickFrom(p1Scopes, ['age', 'sellerAge', 'landlordAge', 'lessorAge', 'party1Age', 'deponentAge'], '');
+  const p1Dob = pickFrom(p1Scopes, ['dob', 'dateOfBirth', 'birthDate', 'deponentDob', 'sellerDob'], '');
   const p1AgeOrDob = pickFrom(p1Scopes, ['ageDob', 'ageOrDob', 'ageAndDob'], '') ||
     (p1Age && p1Dob ? `${p1Age} Years (DOB: ${p1Dob})` : (p1Age || p1Dob));
 
@@ -1167,12 +1167,32 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
     legalObj.state ||
     '';
 
-  const pickBestAddress = (scopeList: Record<string, any>[], fallback = ''): string => {
-    const addrKeys = new Set([
+  const pickBestAddress = (
+    scopeList: Record<string, any>[],
+    fallback = '',
+    role: 'party1' | 'party2' = 'party1'
+  ): string => {
+    const party1AddrKeys = new Set([
       'address', 'fulladdress', 'residentialaddress', 'permanentaddress',
-      'currentaddress', 'registeredaddress', 'landlordaddress', 'lessoraddress', 'party1address'
+      'currentaddress', 'registeredaddress', 'landlordaddress', 'lessoraddress',
+      'selleraddress', 'sellerfulladdress', 'sellerresidentialaddress',
+      'party1address', 'firstpartyaddress', 'firstpartyfulladdress',
+      'deponentaddress', 'applicantaddress', 'owneraddress'
     ]);
+    const party2AddrKeys = new Set([
+      'address', 'fulladdress', 'residentialaddress', 'permanentaddress',
+      'currentaddress', 'registeredaddress',
+      'buyeraddress', 'buyerfulladdress', 'buyerresidentialaddress',
+      'purchaseraddress', 'purchaserfulladdress', 'secondpartyaddress', 'secondpartyfulladdress',
+      'tenantaddress', 'lesseeaddress', 'party2address', 'receivingpartyaddress', 'serviceprovideraddress'
+    ]);
+    const addrKeys = role === 'party2' ? party2AddrKeys : party1AddrKeys;
+    const rolePreferredKeys = role === 'party2'
+      ? new Set(['buyeraddress', 'buyerfulladdress', 'purchaseraddress', 'secondpartyaddress', 'tenantaddress', 'lesseeaddress', 'party2address'])
+      : new Set(['selleraddress', 'sellerfulladdress', 'landlordaddress', 'lessoraddress', 'party1address', 'firstpartyaddress', 'deponentaddress']);
+
     const stateNorm = normalizeKey(resolvedStateHint);
+    const preferredCandidates: string[] = [];
     const candidates: string[] = [];
     for (const scope of scopeList) {
       for (const [k, v] of Object.entries(scope)) {
@@ -1181,10 +1201,18 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
         const actual = (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v) ? v.value : v;
         if (isValueEmpty(actual)) continue;
         const s = (typeof actual === 'object' ? safeLabelStr(actual) : String(actual)).trim();
-        if (s && !candidates.some((c) => normalizeKey(c) === normalizeKey(s))) {
+        if (!s) continue;
+        if (rolePreferredKeys.has(nk) && !preferredCandidates.some((c) => normalizeKey(c) === normalizeKey(s))) {
+          preferredCandidates.push(s);
+        }
+        if (!candidates.some((c) => normalizeKey(c) === normalizeKey(s))) {
           candidates.push(s);
         }
       }
+    }
+    if (preferredCandidates.length > 0) {
+      preferredCandidates.sort((a, b) => b.length - a.length);
+      return preferredCandidates[0];
     }
     if (fallback && !isValueEmpty(fallback) && !candidates.some((c) => normalizeKey(c) === normalizeKey(fallback))) {
       candidates.push(fallback.trim());
@@ -1221,19 +1249,19 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
   };
 
   const party1: ResolvedPartyDetails = {
-    entityType: pickFrom(p1Scopes, ['entityType', 'firstPartyEntityType', 'party1EntityType', 'landlordEntityType', 'lessorEntityType', 'deponentEntityType', 'applicantEntityType', 'constitutionType', 'partyType'], ''),
+    entityType: pickFrom(p1Scopes, ['entityType', 'firstPartyEntityType', 'party1EntityType', 'sellerEntityType', 'landlordEntityType', 'lessorEntityType', 'deponentEntityType', 'applicantEntityType', 'constitutionType', 'partyType'], ''),
     fullName: p1CleanName || orderFallbackName || 'Client',
-    relationshipType: pickFrom(p1Scopes, ['relationshipType', 'party1RelationshipType', 'relationType'], 'S/o'),
-    relativeName: pickFrom(p1Scopes, ['fatherHusbandName', 'fatherOrHusbandName', 'fatherHusbandSpouseName', 'relativeName', 'fatherName', 'husbandName', 'spouseName', 'landlordFatherName', 'lessorFatherName', 'party1FatherName', 'deponentFatherName'], ''),
+    relationshipType: pickFrom(p1Scopes, ['relationshipType', 'party1RelationshipType', 'sellerRelationshipType', 'relationType'], 'S/o'),
+    relativeName: pickFrom(p1Scopes, ['fatherHusbandName', 'fatherOrHusbandName', 'fatherHusbandSpouseName', 'relativeName', 'fatherName', 'husbandName', 'spouseName', 'sellerFatherName', 'sellerFatherHusbandName', 'landlordFatherName', 'lessorFatherName', 'party1FatherName', 'deponentFatherName'], ''),
     age: p1Age,
     dob: p1Dob,
     ageOrDob: p1AgeOrDob,
-    pan: pickFrom(p1Scopes, ['pan', 'panNumber', 'panCard', 'incomeTaxPan', 'landlordPan', 'lessorPan', 'party1Pan'], regObj.panNumber || ''),
-    aadhaar: pickFrom(p1Scopes, ['aadhaar', 'aadhaarNumber', 'aadhaarCard', 'aadhar', 'aadharNumber', 'aadhaarLast4', 'landlordAadhaar', 'lessorAadhaar'], regObj.aadhaarNumber || ''),
+    pan: pickFrom(p1Scopes, ['pan', 'panNumber', 'panCard', 'incomeTaxPan', 'sellerPan', 'sellerPanNumber', 'landlordPan', 'lessorPan', 'party1Pan'], regObj.panNumber || ''),
+    aadhaar: pickFrom(p1Scopes, ['aadhaar', 'aadhaarNumber', 'aadhaarCard', 'aadhar', 'aadharNumber', 'aadhaarLast4', 'sellerAadhaar', 'sellerAadhaarNumber', 'landlordAadhaar', 'lessorAadhaar'], regObj.aadhaarNumber || ''),
     phone: p1Phone || (order?.clientPhone && !/^(not provided|n\/a)$/i.test(order.clientPhone) ? order.clientPhone : '') || (order as any)?.customerPhone || regObj.contactNumber || '',
     email: p1Email || order?.clientEmail || (order as any)?.customerEmail || regObj.email || '',
-    address: pickBestAddress(p1Scopes, regObj.businessAddress || ''),
-    pincode: pickFrom(p1Scopes, ['pincode', 'pinCode', 'postalCode', 'zip', 'landlordPincode'], ''),
+    address: pickBestAddress(p1Scopes, regObj.businessAddress || '', 'party1'),
+    pincode: pickFrom(p1Scopes, ['sellerPincode', 'landlordPincode', 'pincode', 'pinCode', 'postalCode', 'zip'], ''),
     signedByPoa: Boolean(p1Raw.signedByPoa ?? rawObj.signedByPoa),
     poaHolderName: pickFrom(p1Scopes, ['poaHolderName', 'poaDetails', 'poaHolder'], ''),
     propertyOwnershipProofType: pickFrom(p1Scopes, ['propertyOwnershipProofType', 'proofOfPropertyOwnerType', 'proofOfPropertyOwnership', 'ownershipProofType', 'propertyProofType', 'landlordProofType'], ''),
@@ -1287,7 +1315,8 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
       ],
       ''
     );
-  const p2Address = pickFrom(p2StrictScopes, ['address', 'fullAddress', 'permanentAddress', 'currentAddress', 'residentialAddress'], '') ||
+  const p2Address =
+    pickFrom(p2StrictScopes, ['address', 'fullAddress', 'permanentAddress', 'currentAddress', 'residentialAddress'], '') ||
     pickFrom(
       scopes,
       [
@@ -1297,7 +1326,8 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
         'serviceProviderAddress', 'party2Address'
       ],
       ''
-    );
+    ) ||
+    pickBestAddress(p2StrictScopes, '', 'party2');
   const p2Relative = pickFrom(p2StrictScopes, ['fatherHusbandName', 'fatherOrHusbandName', 'relativeName', 'fatherName', 'husbandName'], '') ||
     pickFrom(scopes, ['secondPartyFatherName', 'buyerFatherName', 'buyerFatherHusbandName', 'purchaserFatherName', 'tenantFatherName', 'party2FatherName'], '');
   const p2Age = pickFrom(p2StrictScopes, ['age', 'dob', 'dateOfBirth', 'ageDob', 'ageOrDob'], '') ||

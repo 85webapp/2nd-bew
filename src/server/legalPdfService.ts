@@ -42,6 +42,7 @@ import {
   normalizeDatesInProse,
   ParticularsRow,
   polishAddressLine,
+  polishParticularValue,
   polishUserSubmittedProse,
   refineClausesWithDocumentSpecifics,
   shouldDiscardPrebuiltPreamble,
@@ -327,15 +328,6 @@ export async function generateLegalAgreementPdf(
       doc.on('data', buffers.push.bind(buffers));
       doc.on('end', () => resolve(Buffer.concat(buffers)));
 
-      const raw = (order.rawPayload && typeof order.rawPayload === 'object') ? order.rawPayload : order;
-      const rawFormData = (raw.formData && typeof raw.formData === 'object')
-        ? raw.formData
-        : (raw.fields && typeof raw.fields === 'object')
-          ? raw.fields
-          : (raw.answers && typeof raw.answers === 'object')
-            ? raw.answers
-            : {};
-
       const pickVal = (...candidates: any[]): string => {
         for (const c of candidates) {
           if (c !== undefined && c !== null) {
@@ -346,9 +338,32 @@ export async function generateLegalAgreementPdf(
         return '';
       };
 
-      const nestedCtx = extractNestedOrderContext(order as any);
-      const inspection = extractCompleteOrderInspection(order as any);
-      const viewQaEntries = collectCompleteViewQaEntries(extractOrderQaDocument(order as any, 'view').sections || []);
+      const raw =
+        (order.rawPayload && typeof order.rawPayload === 'object')
+          ? order.rawPayload
+          : ((order as any).raw_payload && typeof (order as any).raw_payload === 'object')
+            ? (order as any).raw_payload
+            : order;
+      const normalizedOrder: any = {
+        ...order,
+        rawPayload: raw,
+        formName: pickVal(order.formName, (order as any).serviceName, (order as any).service_name, raw.formName, raw.documentTitle, raw.title, order.documentTitle),
+        documentTitle: pickVal(order.documentTitle, order.formName, (order as any).serviceName, (order as any).service_name, raw.documentTitle, raw.title),
+        clientName: pickVal(order.clientName, (order as any).customerName, (order as any).customer_name),
+        clientEmail: pickVal(order.clientEmail, (order as any).customerEmail, (order as any).customer_email),
+        clientPhone: pickVal(order.clientPhone, (order as any).customerPhone, (order as any).customer_phone),
+      };
+      const rawFormData = (raw.formData && typeof raw.formData === 'object')
+        ? raw.formData
+        : (raw.fields && typeof raw.fields === 'object')
+          ? raw.fields
+          : (raw.answers && typeof raw.answers === 'object')
+            ? raw.answers
+            : {};
+
+      const nestedCtx = extractNestedOrderContext(normalizedOrder);
+      const inspection = extractCompleteOrderInspection(normalizedOrder);
+      const viewQaEntries = collectCompleteViewQaEntries(extractOrderQaDocument(normalizedOrder, 'view').sections || []);
       const assembledAddresses = assembleSplitAddresses(viewQaEntries);
       const viewDobOrAge = findAuthoritativeViewField(viewQaEntries, [
         /^dob$/i,
@@ -363,8 +378,8 @@ export async function generateLegalAgreementPdf(
         /\bdeponent.*age\b/i
       ]);
 
-      const docCategory: LegalDocumentCategory = classifyLegalDocumentCategory(order as any, order.legalData, nestedCtx);
-      const safeFormTitle = cleanLegalProseText(pickVal(order.legalData?.documentTitle, order.formName, order.documentTitle)) || 'LEGAL INSTRUMENT';
+      const docCategory: LegalDocumentCategory = classifyLegalDocumentCategory(normalizedOrder, order.legalData, nestedCtx);
+      const safeFormTitle = cleanLegalProseText(pickVal(order.legalData?.documentTitle, normalizedOrder.formName, normalizedOrder.documentTitle, raw.title, raw.formName)) || 'LEGAL INSTRUMENT';
       const docTitle = docCategory === 'affidavit' && !/affidavit/i.test(safeFormTitle)
         ? `AFFIDAVIT — ${safeFormTitle.toUpperCase()}`
         : docCategory === 'noc' && !/no\s*objection|noc/i.test(safeFormTitle)
@@ -623,18 +638,24 @@ export async function generateLegalAgreementPdf(
         'residentialaddress', 'permanentaddress', 'currentaddress', 'pincode', 'postalcode', 'zip', 'witnesses',
         'witness1', 'witness2', 'secondpartyname', 'secondpartyfullname', 'party2name',
         'firstpartyname', 'party1name', 'landlordname', 'tenantname', 'lessorname',
-        'lesseename', 'deponentname'
+        'lesseename', 'deponentname', 'houseno', 'houseflatno', 'flatno', 'doorno',
+        'plotno', 'buildingname', 'apartment', 'street', 'streetname', 'road', 'roadname',
+        'lane', 'landmark', 'nearby', 'area', 'locality', 'colony', 'sector', 'village',
+        'tehsil', 'taluka', 'city', 'town', 'district', 'citydistrict',
+        'title', 'formname', 'documenttitle', 'servicename',
+        'sellername', 'buyername', 'purchasername', 'selleraddress', 'buyeraddress', 'purchaseraddress',
+        'sellerphone', 'buyerphone', 'selleremail', 'buyeremail'
       ]);
 
       // Extract clean, concise particulars rows (short key-value facts only; narratives go into Clauses)
       const particularsRows: ParticularsRow[] = [];
       const seenPartNorm = new Set<string>();
-      const isFreshAi = Boolean(order.legalData?.aiFormatted && Number(order.legalData?.aiDraftVersion || 0) >= 8 && !hasBoilerplateClauses);
+      const isFreshAi = Boolean(order.legalData?.aiFormatted && Number(order.legalData?.aiDraftVersion || 0) >= 9 && !hasBoilerplateClauses);
 
       if (Array.isArray(order.legalData?.particularsTable) && order.legalData.particularsTable.length > 0) {
         for (const r of order.legalData.particularsTable) {
           const lbl = cleanLegalProseText(safePdfStr(r?.label));
-          const val = polishUserSubmittedProse(safePdfStr(r?.value));
+          const val = polishParticularValue(lbl, safePdfStr(r?.value));
           if (!lbl || !val || isMissingPlaceholderValue(val) || isBannedNoiseKey(lbl) || isBannedNoiseText(val) || isPlatformIndemnityText(val)) continue;
           const nl = normalizePdfDedupKey(lbl);
           if (!nl || seenPartNorm.has(nl) || coreSkipNorms.has(nl)) continue;
@@ -687,7 +708,7 @@ export async function generateLegalAgreementPdf(
         if (!nl || seenPartNorm.has(nl) || coreSkipNorms.has(nl) || coreSkipNorms.has(kl)) continue;
         if (isViewEntryCoveredInText(entry, searchableText, searchableNorm)) continue;
 
-        const polishedVal = polishUserSubmittedProse(entry.answer);
+        const polishedVal = polishParticularValue(entry.question, entry.answer);
         if (!polishedVal || polishedVal.length > 70 || particularsRows.length >= 8) continue;
 
         seenPartNorm.add(nl);

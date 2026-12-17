@@ -803,8 +803,30 @@ export function classifySubmissionKind(order = {}) {
   const p2 = legalData.party2 || raw.party2 || {};
   const hasSecondPartyFields = Boolean(
     (p2 && typeof p2 === 'object' && isFilledVal(p2)) ||
-      isFilledVal(raw.buyerName || raw.buyerFullName || raw.secondPartyName || raw.secondParty || raw.tenantName || raw.lesseeName || orig.buyerName || orig.secondPartyName)
+      isFilledVal(raw.buyerName || raw.buyerFullName || raw.purchaserName || raw.secondPartyName || raw.secondParty || raw.tenantName || raw.lesseeName || orig.buyerName || orig.secondPartyName)
   );
+
+  const submissionTitleText = [
+    order.formName,
+    order.documentTitle,
+    order.serviceName,
+    order.title,
+    legalData.documentTitle,
+    raw.formName,
+    raw.documentTitle,
+    raw.serviceName,
+    raw.title,
+    orig.formName,
+    orig.documentTitle,
+    orig.serviceName
+  ]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .join(' ');
+
+  const isGadgetSalesAgreementTitle =
+    /used\s*phones?.*(?:laptop|gadget|gajist|electronic|sales|agreement)|old\s*phones?.*(?:laptop|gadget|gajist|electronic|sales|agreement)|used\s*electronics?.*(?:gadget|sales|purchase|agreement)|(?:phone|mobile).*laptop.*(?:gadget|gajist|electronic|sales|agreement)|(?:gadget|gajist).*sales.*agreement/i.test(
+      submissionTitleText
+    );
 
   const hasRichLegalFormData = Boolean(
     hasTermsOrDeclarations ||
@@ -832,7 +854,36 @@ export function classifySubmissionKind(order = {}) {
       isFilledVal(p1.poaHolderName) ||
       isFilledVal(raw.fatherName || raw.fatherHusbandName || raw.fatherOrHusbandName || orig.fatherName || orig.fatherHusbandName) ||
       isFilledVal(raw.dob || raw.dateOfBirth || orig.dob || orig.dateOfBirth) ||
-      isFilledVal(raw.lostDocumentName || raw.oldName || raw.newName || raw.gapDuration || raw.deviceType || raw.vehicleNumber || raw.brandName || raw.serviceDescription || raw.scopeOfWork) ||
+      isFilledVal(
+        raw.lostDocumentName ||
+          raw.oldName ||
+          raw.newName ||
+          raw.gapDuration ||
+          raw.deviceType ||
+          raw.gadgetType ||
+          raw.deviceBrand ||
+          raw.deviceModel ||
+          raw.imei ||
+          raw.imeiNumber ||
+          raw.serialNumber ||
+          raw.serialNo ||
+          raw.salePrice ||
+          raw.sellingPrice ||
+          raw.considerationAmount ||
+          raw.sellerName ||
+          raw.vehicleNumber ||
+          raw.brandName ||
+          raw.serviceDescription ||
+          raw.scopeOfWork ||
+          orig.deviceType ||
+          orig.deviceBrand ||
+          orig.deviceModel ||
+          orig.imei ||
+          orig.imeiNumber ||
+          orig.serialNumber ||
+          orig.salePrice ||
+          orig.sellingPrice
+      ) ||
       isFilledVal(order.stampDutyPaidBy)
   );
 
@@ -854,6 +905,11 @@ export function classifySubmissionKind(order = {}) {
   // 1. Explicit 1-Hour Callback / Quick Request takes precedence unless rich full-form data exists
   if (isCallbackRequestLike(order, raw, orig) && !hasStrongFullFormEvidence) {
     return 'request';
+  }
+
+  // 1B. Used Phone, Laptop and Gadgets Sales Agreement routes directly into Forms (unless explicit 1-hour callback request)
+  if (isGadgetSalesAgreementTitle) {
+    return 'form';
   }
 
   // 2. Undeniable Full Form evidence (Terms & Conditions, multi-page form, Party 2, IDs, clauses, etc.)

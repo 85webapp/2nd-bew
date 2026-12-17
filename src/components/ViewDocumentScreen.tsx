@@ -200,7 +200,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
 
   useEffect(() => {
     const aiVersion = Number(order.legalData?.aiDraftVersion || 0);
-    if (!isLegalForm || (order.legalData?.aiFormatted && aiVersion >= 8) || !onUpdateOrder) return;
+    if (!isLegalForm || (order.legalData?.aiFormatted && aiVersion >= 9) || !onUpdateOrder) return;
     if (!order.id || autoFormattedIdsRef.current.has(order.id)) return;
     autoFormattedIdsRef.current.add(order.id);
 

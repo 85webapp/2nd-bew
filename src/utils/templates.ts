@@ -507,6 +507,44 @@ export const STATUTORY_FORMAT_TEMPLATES: LegalFormatTemplate[] = [
     standardBody: 'The Seller transfers physical possession to the Buyer, who accepts all future risks, challans, and road liabilities from the exact hour of handover.'
   },
 
+  // 11B. Used Phone, Laptop and Gadgets Sales Agreement
+  {
+    id: 'used_phone_laptop_gadgets_sales',
+    title: 'Used Phone, Laptop and Gadgets Sales Agreement',
+    actReference: 'Sale of Goods Act 1930 & Indian Contract Act 1872 (Article 5 - Movable Property Sale)',
+    category: 'legal',
+    description: 'Second-hand smartphone, laptop, tablet, camera, and electronics sales contract with IMEI/Serial verification, lawful title warranty, and data-wipe covenants.',
+    stampDutyGuideline: '₹ 100/- Non-Judicial e-Stamp Paper',
+    partiesRequired: 'Seller (First Party) and Buyer (Second Party)',
+    mandatoryClauses: [
+      'Device Make, Model, IMEI / Serial Number & Included Accessories Schedule',
+      'Total Sale Consideration, Mode of Payment & Final Settlement Receipt',
+      'Seller Warranty of Lawful Ownership & Non-Stolen / EMI-Free Status',
+      'Physical Inspection, As-Is-Where-Is Working Condition & Post-Handover Risk',
+      'Factory Reset, iCloud / Google Account Unlinking & Buyer Regulatory Responsibility'
+    ],
+    statutoryPreamble: 'THIS USED ELECTRONICS & GADGETS SALES AGREEMENT governs the outright sale, delivery, and transfer of clear ownership over the identified electronic device.',
+    standardBody: 'The Seller transfers lawful title and possession of the verified gadget to the Buyer against full consideration, free from all encumbrances, IMEI blocks, or third-party claims.'
+  },
+  {
+    id: 'used_electronics_gadget_sales',
+    title: 'Used Electronics / Gadget Sales and Purchase Agreement',
+    actReference: 'Sale of Goods Act 1930 & Indian Contract Act 1872',
+    category: 'legal',
+    description: 'Comprehensive movable electronics sales contract with serial/IMEI logging, inspection acknowledgment, and title indemnity.',
+    stampDutyGuideline: '₹ 100/- Non-Judicial e-Stamp Paper',
+    partiesRequired: 'Seller (First Party) and Buyer (Second Party)',
+    mandatoryClauses: [
+      'Asset Identification (Brand, Model, Storage, IMEI / Serial No.)',
+      'Agreed Purchase Price & Mode of Payment',
+      'Non-Stolen Warranty & Clear Title Indemnity',
+      'Physical Inspection & As-Is-Where-Is Delivery',
+      'Complete Data Reset & Account Unlinking Warranty'
+    ],
+    statutoryPreamble: 'THIS USED ELECTRONICS SALES AGREEMENT confirms transfer of ownership and custody of the described electronic gadget.',
+    standardBody: 'The Seller guarantees clear lawful ownership and hands over the tested device to the Buyer against agreed payment.'
+  },
+
   // 12. Full-Time Employment Agreement
   {
     id: 'employment_contract_offer',

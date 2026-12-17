@@ -44,6 +44,7 @@ import {
   normalizeDatesInProse,
   ParticularsRow,
   polishAddressLine,
+  polishParticularValue,
   polishUserSubmittedProse,
   refineClausesWithDocumentSpecifics,
   shouldDiscardPrebuiltPreamble,
@@ -319,9 +320,13 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
   );
 
   const templateMeta = legalData.documentType ? LEGAL_TEMPLATES[legalData.documentType] : undefined;
-  const formatTemplateMeta = STATUTORY_FORMAT_TEMPLATES.find(
-    (f) => f.id === legalData.documentType || f.id === order?.formType
-  );
+  const formatTemplateMeta = STATUTORY_FORMAT_TEMPLATES.find((f) => {
+    if (f.id === legalData.documentType || f.id === order?.formType) return true;
+    const fn = safeStr(order?.formName || legalData.documentTitle).toLowerCase();
+    if (!fn) return false;
+    if (f.id === 'used_phone_laptop_gadgets_sales' && /used\s*phones?.*(?:laptop|gadget|gajist|electronic)|old\s*phones?.*(?:laptop|gadget)/i.test(fn)) return true;
+    return false;
+  });
 
   const pickVal = (...candidates: any[]): string => {
     for (const c of candidates) {
@@ -699,17 +704,23 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       'residentialaddress', 'permanentaddress', 'currentaddress', 'pincode', 'postalcode', 'zip', 'witnesses',
       'witness1', 'witness2', 'secondpartyname', 'secondpartyfullname', 'party2name',
       'firstpartyname', 'party1name', 'landlordname', 'tenantname', 'lessorname',
-      'lesseename', 'deponentname'
+      'lesseename', 'deponentname', 'houseno', 'houseflatno', 'flatno', 'doorno',
+      'plotno', 'buildingname', 'apartment', 'street', 'streetname', 'road', 'roadname',
+      'lane', 'landmark', 'nearby', 'area', 'locality', 'colony', 'sector', 'village',
+      'tehsil', 'taluka', 'city', 'town', 'district', 'citydistrict',
+      'title', 'formname', 'documenttitle', 'servicename',
+      'sellername', 'buyername', 'purchasername', 'selleraddress', 'buyeraddress', 'purchaseraddress',
+      'sellerphone', 'buyerphone', 'selleremail', 'buyeremail'
     ]);
 
     const mergedRows: ParticularsRow[] = [];
     const seen = new Set<string>();
-    const isFreshAi = Boolean(legalData.aiFormatted && Number(legalData.aiDraftVersion || 0) >= 8 && !hasBoilerplateClauses);
+    const isFreshAi = Boolean(legalData.aiFormatted && Number(legalData.aiDraftVersion || 0) >= 9 && !hasBoilerplateClauses);
 
     if (Array.isArray(legalData.particularsTable) && legalData.particularsTable.length > 0) {
       for (const r of legalData.particularsTable) {
         const lbl = cleanLegalProseText(safeStr(r?.label));
-        const val = polishUserSubmittedProse(safeStr(r?.value));
+        const val = polishParticularValue(lbl, safeStr(r?.value));
         if (!lbl || !val || isMissingPlaceholderValue(val) || isBannedNoiseKey(lbl) || isBannedNoiseText(val) || isPlatformIndemnityText(val)) continue;
         const nl = normalizeDedupKey(lbl);
         if (!nl || seen.has(nl) || coreSkipNorms.has(nl)) continue;
@@ -764,7 +775,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       if (!nl || seen.has(nl) || coreSkipNorms.has(nl) || coreSkipNorms.has(kl)) continue;
       if (isViewEntryCoveredInText(entry, searchableText, searchableNorm)) continue;
 
-      const polishedVal = polishUserSubmittedProse(entry.answer);
+      const polishedVal = polishParticularValue(entry.question, entry.answer);
       if (!polishedVal || polishedVal.length > 70 || mergedRows.length >= 8) continue;
 
       seen.add(nl);

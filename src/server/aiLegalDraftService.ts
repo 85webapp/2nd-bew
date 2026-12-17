@@ -46,7 +46,7 @@ import {
 import { extractOrderQaDocument } from '../utils/qaPayloadUtils';
 
 const DEFAULT_GEMINI_TIMEOUT_MS = 30000;
-export const CURRENT_AI_DRAFT_VERSION = 8;
+export const CURRENT_AI_DRAFT_VERSION = 9;
 
 export type AiDraftErrorCode =
   | 'MISSING_API_KEY'
@@ -629,12 +629,13 @@ MANDATORY DATA COMPLETENESS, GRAMMAR, SPELLING, CAPITALIZATION & PLACE RULES:
    - Weave EVERY meaningful user-submitted detail naturally into the instrument (omitting ONLY proof logs, billing total price, internal IDs, and unsubmitted/empty fields). NEVER invent facts not present in the input.
 2. SPOTLESS SPELLING, GRAMMAR, CAPITALIZATION & ACRONYMS (CRITICAL — NEVER COPY RAW TYPOS VERBATIM):
    - NEVER dump unedited form inputs with typos, lowercase names/places, or broken English/Hinglish! Repair ALL spelling, grammar, sentence structure, punctuation, and casing cleanly:
-     • Capitalize personal names, father/relative names, cities, states, landmarks, and institutions in proper Title Case (e.g., "rahul sharma" -> "Rahul Sharma", "uttar pradesh" -> "Uttar Pradesh").
-     • Always capitalize Indian acronyms & terms properly: PAN / PAN Card (NEVER "pen card" or "pan"), Aadhaar / Aadhaar Card (NEVER "adhar"/"aadhar"), GST, GSTIN, IMEI, DOB, PIN Code, IFSC, UPI, UTR, RTO, RC, NOC, NDA, ITR, FIR, LLP, OPC, MSME, FSSAI, EMI, KYC.
+     • Capitalize personal names, father/relative names, cities, states, landmarks, stations, and schools/colleges in proper Title Case (e.g., "rahul sharma" -> "Rahul Sharma", "station mainpuri" -> "Station Mainpuri", "bnc college" -> "BNC College", "teacher colony" -> "Teacher Colony").
+     • Always capitalize Indian acronyms & terms properly: PAN / PAN Card (NEVER "pen card" or "pan"), Aadhaar / Aadhaar Card (NEVER "adhar"/"aadhar"), GST, GSTIN, IMEI, DOB, PIN Code, IFSC, UPI, UTR, RTO, RC, NOC, NDA, ITR, FIR, LLP, OPC, MSME, FSSAI, EMI, KYC, BNC.
      • Rewrite rough user text (e.g., "i have sale my phone" -> "Seller has agreed to sell and transfer the said device", "recieved", "spesially", "agrement") into authoritative, grammatically flawless Indian legal English.
    - ALWAYS name the exact submitted document, certificate, property, vehicle, gadget, business, bank account, or reference number directly inside numbered clauses (e.g., "my original PAN Card (bearing Document No. BIFY8AFJN8)" — NEVER vague "my original document").
    - STRICTLY BANNED: NEVER write robotic filler like "That regarding [Field], it is affirmed/confirmed that..." or raw "Field: Value." key-value dumps inside numbered clauses!
-3. ZERO DUPLICATE CITY/STATE NAMES & STRICT DD/MM/YYYY DATES (CRITICAL):
+3. INDIAN ADDRESS ORDER, ZERO DUPLICATE CITY/STATE & STRICT DD/MM/YYYY DATES (CRITICAL):
+   - ALWAYS format Indian addresses in natural order: House/Locality, City, State - PIN (e.g., "Mainpuri, Uttar Pradesh - 205001", NEVER "Uttar Pradesh, Mainpuri - 205001").
    - NEVER repeat a city or state name twice (NEVER output "Uttar Pradesh, Uttar Pradesh", "Uttar Pradesh (Uttar Pradesh)", or "New Delhi, New Delhi"!). Use the exact formatted execution location \`${formattedExecLoc}\` when city equals state.
    - Format EVERY calendar date strictly as DD/MM/YYYY (e.g., 14/12/2026) across preambleText, verificationClause, closingStatement, clauses, and particularsTable. NEVER output YYYY-MM-DD dates anywhere.
 4. SPLIT-ADDRESS ASSEMBLY (CRITICAL):

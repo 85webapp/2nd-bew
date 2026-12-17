@@ -425,8 +425,70 @@ const UPPERCASE_ACRONYMS = new Set([
   'RTO', 'RC', 'NOC', 'NDA', 'ITR', 'FIR', 'NCR', 'LLP', 'OPC',
   'MSME', 'FSSAI', 'KYC', 'OTP', 'EMI', 'TAN', 'CIN', 'DIN', 'HSN',
   'SAC', 'RAM', 'ROM', 'SSD', 'HDD', 'CPU', 'GPU', 'USB', 'LED', 'OLED',
-  'AMOLED', 'TV', 'AC', 'UIDAI', 'PVC', 'PVT', 'LTD', 'HUF', 'POA', 'POA.',
-  'UT', 'NCT', 'POA', 'ID'
+  'AMOLED', 'TV', 'AC', 'UIDAI', 'PVC', 'PVT', 'LTD', 'HUF', 'POA',
+  'UT', 'NCT', 'ID',
+  'BNC', 'SBI', 'PNB', 'HDFC', 'ICICI', 'BOB', 'BOI', 'RBI', 'SEBI',
+  'CBSE', 'ICSE', 'ISC', 'IGNOU', 'NIOS', 'NTA', 'UPSC', 'SSC', 'IBPS',
+  'IIT', 'IIM', 'NIT', 'IIIT', 'AIIMS', 'BHU', 'JNU', 'AMU', 'AKTU', 'UPTU',
+  'KVS', 'NVS', 'DPS', 'GIC', 'GGIC', 'ITI', 'NCC', 'NSS', 'UGC', 'AICTE',
+  'LIC', 'ESIC', 'EPFO', 'NHAI', 'PWD', 'BSNL', 'MTNL', 'DL', 'RML',
+  'SDM', 'BDO', 'DM', 'SSP', 'SHO', 'DSP', 'CBI', 'CID',
+  'MBA', 'BBA', 'BCA', 'MCA', 'LLB', 'LLM', 'MBBS', 'BDS', 'BTECH', 'MTECH', 'BSC', 'MSC', 'BCOM', 'MCOM', 'PHD'
+]);
+
+const LOWERCASE_CONSONANT_WORDS = new Set([
+  'by', 'my', 'fly', 'try', 'dry', 'cry', 'why', 'shy', 'sky', 'fry', 'ply', 'spy', 'sly', 'sty',
+  'gym', 'lynx', 'myth', 'sync', 'hymn', 'cyst', 'crypt', 'glyph', 'lymph', 'nymph', 'pygmy',
+  'mr', 'ms', 'mrs', 'dr', 'st', 'nd', 'rd', 'th', 'vs', 'km', 'kg', 'gm', 'mg', 'ml', 'rs',
+  'yr', 'yrs', 'no', 'nos', 'pt', 'pvt', 'ltd', 'sq', 'ft'
+]);
+
+const INDIAN_STATES_AND_UTS_NORMS = new Set([
+  'andhrapradesh', 'arunachalpradesh', 'assam', 'bihar', 'chhattisgarh', 'chattisgarh',
+  'goa', 'gujarat', 'haryana', 'himachalpradesh', 'jharkhand', 'karnataka', 'kerala',
+  'madhyapradesh', 'maharashtra', 'manipur', 'meghalaya', 'mizoram', 'nagaland',
+  'odisha', 'orissa', 'punjab', 'rajasthan', 'sikkim', 'tamilnadu', 'telangana',
+  'tripura', 'uttarpradesh', 'uttarakhand', 'uttaranchal', 'westbengal',
+  'andamanandnicobarislands', 'chandigarh', 'dadraandnagarhavelianddamananddiu',
+  'dadraandnagarhaveli', 'damananddiu', 'delhi', 'newdelhi', 'nctofdelhi', 'nctdelhi',
+  'jammuandkashmir', 'jammukashmir', 'ladakh', 'lakshadweep', 'puducherry', 'pondicherry'
+]);
+
+const PLACE_INSTITUTION_HEADWORDS = new Set([
+  'college', 'university', 'institute', 'school', 'academy', 'polytechnic',
+  'hospital', 'clinic', 'station', 'junction', 'airport', 'terminal', 'stand',
+  'bank', 'branch', 'court', 'tehsil', 'district', 'collectorate',
+  'nagar', 'colony', 'vihar', 'enclave', 'extension', 'market', 'bazar', 'bazaar',
+  'chowk', 'chauraha', 'crossing', 'marg', 'gali', 'mohalla', 'road', 'highway',
+  'sector', 'phase', 'garden', 'park', 'mandir', 'temple', 'masjid', 'gurudwara',
+  'church', 'tower', 'plaza', 'mall', 'complex', 'bhawan', 'bhavan', 'sadan',
+  'niwas', 'department', 'ministry', 'authority', 'board', 'council', 'commission'
+]);
+
+const PRE_HEADWORD_STOPWORDS = new Set([
+  'the', 'a', 'an', 'of', 'in', 'at', 'on', 'to', 'for', 'by', 'from', 'with',
+  'and', 'or', 'nor', 'but', 'as', 'per', 'via', 'this', 'that', 'these', 'those',
+  'my', 'our', 'your', 'his', 'her', 'their', 'its', 'any', 'every', 'each', 'some',
+  'such', 'said', 'nearest', 'local', 'concerned', 'issuing', 'original', 'duplicate',
+  'near', 'opposite', 'behind', 'beside', 'inside', 'outside', 'towards', 'before', 'after',
+  'into', 'onto', 'upon', 'under', 'over', 'above', 'below', 'between', 'among', 'through',
+  'during', 'since', 'until', 'without', 'within', 'about', 'around', 'against', 'regarding',
+  'including', 'submission', 'verification', 'application', 'purpose', 'reason', 'details',
+  'document', 'certificate', 'report', 'affidavit', 'is', 'was', 'are', 'were', 'has', 'have',
+  'had', 'submitted', 'issued', 'lost', 'misplaced', 'found', 'stolen', 'picked', 'taken'
+]);
+
+const POST_HEADWORD_TRIGGERS = new Set([
+  'station', 'junction', 'airport', 'stand', 'tehsil', 'district', 'sector', 'phase', 'ward', 'block', 'branch'
+]);
+
+const POST_HEADWORD_STOPWORDS = new Set([
+  'in', 'at', 'on', 'near', 'for', 'of', 'to', 'by', 'from', 'with', 'and', 'or',
+  'the', 'a', 'an', 'was', 'is', 'were', 'are', 'has', 'had', 'have', 'been',
+  'which', 'where', 'when', 'that', 'there', 'here', 'today', 'yesterday', 'earlier',
+  'while', 'during', 'outside', 'inside', 'master', 'premises', 'area', 'limit', 'limits',
+  'complaint', 'report', 'case', 'diary', 'office', 'authority', 'authorities', 'officials',
+  'verified', 'confirmed', 'recorded', 'executed', 'registered', 'dated', 'located', 'situated'
 ]);
 
 const LOWERCASE_CONNECTORS = new Set([
@@ -559,15 +621,107 @@ const COMMON_TYPO_REPLACEMENTS: Array<[RegExp, string]> = [
 function preserveAcronymsCase(text: string): string {
   return text.replace(/\b([A-Za-z]{2,8})\b/g, (word) => {
     const upper = word.toUpperCase();
+    const lower = word.toLowerCase();
     if (UPPERCASE_ACRONYMS.has(upper)) return upper;
     if (upper === 'AADHAAR') return 'Aadhaar';
+    if (upper === 'IPHONE') return 'iPhone';
+    if (upper === 'IPAD') return 'iPad';
+    if (upper === 'MACBOOK') return 'MacBook';
+    if (/^[bcdfghjklmnpqrstvwxz]{2,4}$/.test(lower) && !LOWERCASE_CONSONANT_WORDS.has(lower)) {
+      return upper;
+    }
     return word;
   });
 }
 
+function capitalizeWordPreserveAcronym(word: string): string {
+  if (!word) return word;
+  const cleanAlpha = word.replace(/[^A-Za-z]/g, '');
+  if (!cleanAlpha) return word;
+  const upper = cleanAlpha.toUpperCase();
+  const lower = cleanAlpha.toLowerCase();
+  if (UPPERCASE_ACRONYMS.has(upper)) return word.toUpperCase();
+  if (upper === 'AADHAAR') return 'Aadhaar';
+  if (upper === 'IPHONE') return 'iPhone';
+  if (upper === 'IPAD') return 'iPad';
+  if (upper === 'MACBOOK') return 'MacBook';
+  if (/^[bcdfghjklmnpqrstvwxz]{2,4}$/.test(lower) && !LOWERCASE_CONSONANT_WORDS.has(lower)) {
+    return word.toUpperCase();
+  }
+  return word.charAt(0).toUpperCase() + word.slice(1);
+}
+
+/**
+ * Capitalizes Indian places, stations, colonies, schools/colleges, and institutional proper nouns
+ * (e.g. "Station mainpuri" -> "Station Mainpuri", "Bnc college" -> "BNC College")
+ * without disturbing ordinary English sentence verbs.
+ */
+export function capitalizePlacesAndInstitutions(raw: string): string {
+  const s = String(raw || '');
+  if (!s) return '';
+  const tokens = s.split(/(\s+|[,;()]+)/);
+  const wordIndices: number[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (/[A-Za-z]/.test(tokens[i]) && !/^[\s,;()]+$/.test(tokens[i])) {
+      wordIndices.push(i);
+    }
+  }
+
+  for (let pos = 0; pos < wordIndices.length; pos++) {
+    const idx = wordIndices[pos];
+    const tok = tokens[idx];
+    const cleanAlpha = tok.replace(/[^A-Za-z]/g, '');
+    const lower = cleanAlpha.toLowerCase();
+
+    if (PLACE_INSTITUTION_HEADWORDS.has(lower)) {
+      const prevIdx = pos > 0 ? wordIndices[pos - 1] : -1;
+      const prevLower = prevIdx >= 0 ? tokens[prevIdx].replace(/[^A-Za-z]/g, '').toLowerCase() : '';
+      const hasPreName = prevIdx >= 0 && !PRE_HEADWORD_STOPWORDS.has(prevLower);
+
+      const nextIdx = pos + 1 < wordIndices.length ? wordIndices[pos + 1] : -1;
+      const nextLower = nextIdx >= 0 ? tokens[nextIdx].replace(/[^A-Za-z]/g, '').toLowerCase() : '';
+      const hasPostTriggerName =
+        POST_HEADWORD_TRIGGERS.has(lower) && nextIdx >= 0 && !POST_HEADWORD_STOPWORDS.has(nextLower);
+
+      if (hasPreName || hasPostTriggerName) {
+        tokens[idx] = capitalizeWordPreserveAcronym(tok);
+        if (hasPreName) {
+          tokens[prevIdx] = capitalizeWordPreserveAcronym(tokens[prevIdx]);
+          if (pos > 1) {
+            const prev2Idx = wordIndices[pos - 2];
+            const prev2Lower = tokens[prev2Idx].replace(/[^A-Za-z]/g, '').toLowerCase();
+            if (!PRE_HEADWORD_STOPWORDS.has(prev2Lower) && tokens[prev2Idx].length >= 2) {
+              tokens[prev2Idx] = capitalizeWordPreserveAcronym(tokens[prev2Idx]);
+            }
+          }
+        }
+        if (hasPostTriggerName) {
+          tokens[nextIdx] = capitalizeWordPreserveAcronym(tokens[nextIdx]);
+        }
+      }
+    }
+  }
+
+  return preserveAcronymsCase(tokens.join(''));
+}
+
+export function formatPlaceOrEntityName(raw: string): string {
+  const s = polishUserSubmittedProse(raw);
+  if (!s) return '';
+  const words = s.split(/\s+/).filter(Boolean);
+  const looksLikeSentenceOrPhrase =
+    words.length >= 6 ||
+    /^(?:for|to|at|in|on|by|from|before|after|regarding|purpose|used?|submitted)\b/i.test(s) ||
+    /\b(is|are|was|were|has|have|had|while|when|because|that|which|lost|stolen|picked|fell|kept|submission|verification|application|before|after)\b/i.test(s);
+  if (looksLikeSentenceOrPhrase) {
+    return capitalizePlacesAndInstitutions(s);
+  }
+  return capitalizePlacesAndInstitutions(formatPersonProperName(s) || s);
+}
+
 /**
  * Formats personal/company names and places in proper Title Case when typed in all-lowercase
- * or mixed casual casing, while preserving uppercase acronyms (PVT, LTD, LLP, PAN, etc.).
+ * or mixed casual casing, while preserving uppercase acronyms (PVT, LTD, LLP, PAN, BNC, etc.).
  */
 export function formatPersonProperName(raw: string): string {
   const s = cleanLegalProseText(raw);
@@ -577,7 +731,14 @@ export function formatPersonProperName(raw: string): string {
   const formatted = words.map((w, idx) => {
     const cleanAlpha = w.replace(/[^A-Za-z]/g, '');
     const upper = cleanAlpha.toUpperCase();
+    const lowerAlpha = cleanAlpha.toLowerCase();
     if (UPPERCASE_ACRONYMS.has(upper)) {
+      return w.toUpperCase();
+    }
+    if (upper === 'IPHONE') return 'iPhone';
+    if (upper === 'IPAD') return 'iPad';
+    if (upper === 'MACBOOK') return 'MacBook';
+    if (/^[bcdfghjklmnpqrstvwxz]{2,4}$/.test(lowerAlpha) && !LOWERCASE_CONSONANT_WORDS.has(lowerAlpha)) {
       return w.toUpperCase();
     }
     if (/^(s\/o|d\/o|w\/o|c\/o)$/i.test(w)) {
@@ -588,7 +749,6 @@ export function formatPersonProperName(raw: string): string {
     if (idx > 0 && LOWERCASE_CONNECTORS.has(lower)) {
       return lower;
     }
-    // Preserve intentional CamelCase/McDonald style if not all-lower or all-upper
     const isAllLower = w === lower;
     const isAllUpper = w === w.toUpperCase() && cleanAlpha.length > 3;
     if (isAllLower || isAllUpper) {
@@ -596,12 +756,64 @@ export function formatPersonProperName(raw: string): string {
     }
     return w.charAt(0).toUpperCase() + w.slice(1);
   });
-  return formatted.join(' ');
+  return preserveAcronymsCase(formatted.join(' '));
+}
+
+function isIndianStateSegment(seg: string): boolean {
+  const n = normStr(seg);
+  return Boolean(n && INDIAN_STATES_AND_UTS_NORMS.has(n));
 }
 
 /**
- * Formats Indian residential/commercial addresses into clean sentence/title casing
- * without duplicating consecutive city/state tokens or damaging PIN codes.
+ * Reorders inverted Indian address hierarchies so City/District always appears BEFORE State/UT
+ * and PIN code appears at the very end ("Mainpuri, Uttar Pradesh - 205001", never "Uttar Pradesh, Mainpuri - 205001").
+ */
+export function reorderIndianAddressHierarchy(rawAddr: string): string {
+  let s = String(rawAddr || '').trim();
+  if (!s) return '';
+
+  // Extract trailing PIN code ("- 205001", ", 205001", "PIN: 205001", "PIN 205001")
+  let extractedPin = '';
+  const pinMatch = s.match(/(?:[-–—,]\s*)?(?:pin\s*(?:code)?\s*[:.\-]?\s*)?(\b\d{6}\b)\s*$/i);
+  if (pinMatch) {
+    extractedPin = pinMatch[1];
+    s = s.slice(0, pinMatch.index).replace(/[,\s-]+$/g, '').trim();
+  }
+
+  const rawSegments = s
+    .split(',')
+    .map((p) => p.replace(/^[,\s-]+|[,\s]+$/g, '').trim())
+    .filter(Boolean);
+
+  const nonStateSegments: string[] = [];
+  const stateSegments: string[] = [];
+  const countrySegments: string[] = [];
+  const seenNorm = new Set<string>();
+
+  for (const seg of rawSegments) {
+    const n = normStr(seg);
+    if (!n || seenNorm.has(n)) continue;
+    seenNorm.add(n);
+    if (n === 'india') {
+      countrySegments.push('India');
+    } else if (isIndianStateSegment(seg)) {
+      stateSegments.push(seg);
+    } else {
+      nonStateSegments.push(seg);
+    }
+  }
+
+  const ordered = [...nonStateSegments, ...stateSegments, ...countrySegments];
+  let out = ordered.join(', ').replace(/,\s*,+/g, ', ').trim();
+  if (extractedPin && !normStr(out).includes(extractedPin)) {
+    out = out ? `${out} - ${extractedPin}` : extractedPin;
+  }
+  return out;
+}
+
+/**
+ * Formats Indian residential/commercial addresses into clean Title Case with canonical hierarchy
+ * (Locality/Street, City, State - PIN) without duplicating consecutive tokens or damaging PIN codes.
  */
 export function polishAddressLine(raw: string): string {
   let s = cleanLegalProseText(raw);
@@ -609,26 +821,28 @@ export function polishAddressLine(raw: string): string {
   for (const [pattern, replacement] of COMMON_TYPO_REPLACEMENTS) {
     s = s.replace(pattern, replacement);
   }
-  s = dedupeLocationRepeats(s);
-  // Title-case lowercase address words while keeping numbers/acronyms intact
-  const lettersOnly = s.replace(/[^A-Za-z]/g, '');
-  if (lettersOnly && (lettersOnly === lettersOnly.toLowerCase() || /^[a-z]/.test(s))) {
-    s = s
-      .split(/(\s+|,\s*)/)
-      .map((part, idx) => {
-        if (!part || /^\s+$|^,\s*$/.test(part)) return part;
-        const cleanAlpha = part.replace(/[^A-Za-z]/g, '');
-        if (!cleanAlpha) return part;
-        if (UPPERCASE_ACRONYMS.has(cleanAlpha.toUpperCase())) return part.toUpperCase();
-        if (idx > 0 && LOWERCASE_CONNECTORS.has(part.toLowerCase())) return part.toLowerCase();
-        if (part === part.toLowerCase()) {
-          return part.charAt(0).toUpperCase() + part.slice(1);
-        }
-        return part;
-      })
-      .join('');
-  }
-  return preserveAcronymsCase(s).replace(/\s{2,}/g, ' ').trim();
+  s = reorderIndianAddressHierarchy(dedupeLocationRepeats(s));
+  // Always normalize word casing across every segment (fixes "45, teacher colony, Kharagjeet nagar")
+  s = s
+    .split(/(\s+|,\s*)/)
+    .map((part, idx) => {
+      if (!part || /^\s+$|^,\s*$/.test(part)) return part;
+      const cleanAlpha = part.replace(/[^A-Za-z]/g, '');
+      if (!cleanAlpha) return part;
+      const upper = cleanAlpha.toUpperCase();
+      const lower = cleanAlpha.toLowerCase();
+      if (UPPERCASE_ACRONYMS.has(upper)) return part.toUpperCase();
+      if (/^[bcdfghjklmnpqrstvwxz]{2,4}$/.test(lower) && !LOWERCASE_CONSONANT_WORDS.has(lower)) {
+        return part.toUpperCase();
+      }
+      if (idx > 0 && LOWERCASE_CONNECTORS.has(part.toLowerCase())) return part.toLowerCase();
+      if (part === part.toLowerCase() || (part === part.toUpperCase() && cleanAlpha.length > 3)) {
+        return part.charAt(0).toUpperCase() + part.slice(1).toLowerCase();
+      }
+      return part.charAt(0).toUpperCase() + part.slice(1);
+    })
+    .join('');
+  return capitalizePlacesAndInstitutions(preserveAcronymsCase(s)).replace(/\s{2,}/g, ' ').trim();
 }
 
 /**
@@ -658,12 +872,35 @@ export function polishUserSubmittedProse(rawText: string): string {
     .replace(/\s+([.,;:])/g, '$1')
     .trim();
 
-  s = preserveAcronymsCase(s);
+  s = capitalizePlacesAndInstitutions(preserveAcronymsCase(s));
 
-  if (s && /^[a-z]/.test(s)) {
+  if (s && /^[a-z]/.test(s) && !/^(?:iPhone|iPad|iOS|macOS|eBay)\b/.test(s)) {
     s = s.charAt(0).toUpperCase() + s.slice(1);
   }
   return s;
+}
+
+/**
+ * Formats a Schedule of Material Particulars cell value cleanly based on its field label
+ * (addresses ordered as City, State - PIN; entity/model/person names in Title Case; prose in sentence case).
+ */
+export function polishParticularValue(label: string, rawText: string): string {
+  const s = cleanLegalProseText(rawText);
+  if (!s) return '';
+  if (/^[A-Z0-9\-\/]+$/.test(s) || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s) || /^https?:\/\//i.test(s)) {
+    return s;
+  }
+  const formattedDate = formatDateDDMMYYYY(s);
+  if (formattedDate) return formattedDate;
+
+  const lblLower = String(label || '').toLowerCase();
+  if (/\b(?:address|location|place|city|town|district|state|premises|venue|handover|site|colony|locality)\b/i.test(lblLower)) {
+    return polishAddressLine(s);
+  }
+  if (/\b(?:name|seller|buyer|purchaser|landlord|tenant|lessor|lessee|father|mother|husband|spouse|deponent|applicant|brand|model|device|gadget|product|company|firm|bank|college|school|university|office|department|accessory|accessories|color|colour|storage|ram)\b/i.test(lblLower)) {
+    return formatPlaceOrEntityName(s);
+  }
+  return polishUserSubmittedProse(s);
 }
 
 /**
@@ -698,6 +935,13 @@ export function classifyLegalDocumentCategory(
     legalData?.documentTitle,
     order?.formName,
     (order as any)?.documentTitle,
+    (order as any)?.serviceName,
+    (order as any)?.service_name,
+    (order as any)?.title,
+    (order as any)?.rawPayload?.title,
+    (order as any)?.rawPayload?.formName,
+    (order as any)?.raw_payload?.title,
+    (order as any)?.raw_payload?.formName,
     legalData?.documentType,
     order?.formType,
     nestedCtx?.documentCategory
@@ -944,7 +1188,7 @@ export function extractCleanParticularsRows(
 
   const pushRow = (label: string, value: string) => {
     const cleanLbl = cleanLegalProseText(label);
-    const cleanVal = polishUserSubmittedProse(value);
+    const cleanVal = polishParticularValue(cleanLbl || label, value);
     if (!cleanLbl || !cleanVal) return;
     if (isBannedNoiseKey(cleanLbl) || isBannedNoiseText(cleanVal)) return;
     if (isPlatformIndemnityText(cleanLbl) || isPlatformIndemnityText(cleanVal)) return;
@@ -1198,20 +1442,39 @@ export function mergeAddressSegments(
   pincode?: string | null
 ): string {
   const cleanCandidates: string[] = [];
+  let detectedPin = String(pincode || '').replace(/[^0-9A-Za-z-]/g, '').trim();
+
   for (const raw of parts) {
-    const val = cleanLegalProseText(String(raw || '').replace(/^[,\s-]+|[,\s]+$/g, ''));
+    let val = cleanLegalProseText(String(raw || '').replace(/^[,\s-]+|[,\s]+$/g, ''));
     if (!val || isMissingPlaceholderValue(val)) continue;
-    cleanCandidates.push(val);
+    const pinMatch = val.match(/(?:[-–—,]\s*)?(?:pin\s*(?:code)?\s*[:.\-]?\s*)?(\b\d{6}\b)\s*$/i);
+    if (pinMatch) {
+      if (!detectedPin) detectedPin = pinMatch[1];
+      const stripped = val.slice(0, pinMatch.index).replace(/[,\s-]+$/g, '').trim();
+      if (stripped) val = stripped;
+    }
+    if (val) cleanCandidates.push(val);
   }
 
-  // Sort multi-part / fuller addresses first so a bare single-word state never precedes or duplicates a full street address
-  const prioritized = [...cleanCandidates].sort((a, b) => {
-    const aRich = /[,0-9]/.test(a) ? 1 : 0;
-    const bRich = /[,0-9]/.test(b) ? 1 : 0;
-    if (aRich !== bRich) return bRich - aRich;
-    return b.length - a.length;
-  });
+  // Partition non-state segments before Indian State/UT segments so State never precedes City!
+  // Within non-state segments, multi-comma full addresses come first while preserving caller order for local segments.
+  const nonStateCandidates = cleanCandidates.filter((c) => !isIndianStateSegment(c));
+  const stateCandidates = cleanCandidates.filter((c) => isIndianStateSegment(c));
 
+  const prioritizedNonState = nonStateCandidates
+    .map((val, idx) => ({
+      val,
+      idx,
+      rich: (val.match(/,/g) || []).length >= 2 || (/[0-9]/.test(val) && /,/.test(val)) ? 2 : /[,0-9]/.test(val) ? 1 : 0
+    }))
+    .sort((a, b) => {
+      if (a.rich !== b.rich) return b.rich - a.rich;
+      if (a.rich > 0 && b.val.length !== a.val.length) return b.val.length - a.val.length;
+      return a.idx - b.idx;
+    })
+    .map((x) => x.val);
+
+  const prioritized = [...prioritizedNonState, ...stateCandidates];
   const cleanParts: string[] = [];
   const seenLower = new Set<string>();
 
@@ -1223,10 +1486,10 @@ export function mergeAddressSegments(
     cleanParts.push(val);
   }
 
-  let combined = cleanParts.join(', ').replace(/,\s*,+/g, ', ').trim();
-  const cleanPin = String(pincode || '').replace(/[^0-9A-Za-z-]/g, '').trim();
-  if (cleanPin && cleanPin.length >= 4 && !normStr(combined).includes(normStr(cleanPin))) {
-    combined = combined ? `${combined} - ${cleanPin}` : cleanPin;
+  const rawJoined = cleanParts.join(', ').replace(/,\s*,+/g, ', ').trim();
+  let combined = reorderIndianAddressHierarchy(rawJoined);
+  if (detectedPin && detectedPin.length >= 4 && !normStr(combined).includes(normStr(detectedPin))) {
+    combined = combined ? `${combined} - ${detectedPin}` : detectedPin;
   }
   return combined;
 }
@@ -1239,17 +1502,31 @@ export function mergeAddressSegments(
 export function assembleSplitAddresses(entries: ViewQaEntry[]): AssembledSplitAddresses {
   type Bucket = {
     full?: string;
-    line1?: string;
-    street?: string;
-    landmark?: string;
-    locality?: string;
-    city?: string;
-    state?: string;
+    line1: string[];
+    street: string[];
+    landmark: string[];
+    locality: string[];
+    city: string[];
+    state: string[];
     pincode?: string;
     sigs: string[];
     nonStateCount: number;
   };
-  const makeBucket = (): Bucket => ({ sigs: [], nonStateCount: 0 });
+  const makeBucket = (): Bucket => ({
+    line1: [],
+    street: [],
+    landmark: [],
+    locality: [],
+    city: [],
+    state: [],
+    sigs: [],
+    nonStateCount: 0
+  });
+  const pushUniquePart = (arr: string[], val: string) => {
+    const nv = normStr(val);
+    if (!nv) return;
+    if (!arr.some((x) => normStr(x) === nv)) arr.push(val);
+  };
   const buckets: Record<AddressScope, Bucket> = {
     party1: makeBucket(),
     party2: makeBucket(),
@@ -1265,10 +1542,15 @@ export function assembleSplitAddresses(entries: ViewQaEntry[]): AssembledSplitAd
     const ans = cleanLegalProseText(entry.answer);
     if (!ans || isMissingPlaceholderValue(ans)) continue;
 
-    if (cls.slot === 'landmark' && !/^(?:near|opp(?:osite)?|behind|adj(?:acent)?|beside)\b/i.test(ans)) {
-      if (!b.landmark) b.landmark = `Near ${ans}`;
-    } else if (!b[cls.slot]) {
-      b[cls.slot] = ans;
+    if (cls.slot === 'full') {
+      if (!b.full || ans.length > b.full.length) b.full = ans;
+    } else if (cls.slot === 'pincode') {
+      if (!b.pincode) b.pincode = ans;
+    } else if (cls.slot === 'landmark') {
+      const lm = /^(?:near|opp(?:osite)?|behind|adj(?:acent)?|beside)\b/i.test(ans) ? ans : `Near ${ans}`;
+      pushUniquePart(b.landmark, lm);
+    } else {
+      pushUniquePart(b[cls.slot], ans);
     }
     b.sigs.push(entrySignature(entry));
     if (cls.slot !== 'state') {
@@ -1283,8 +1565,8 @@ export function assembleSplitAddresses(entries: ViewQaEntry[]): AssembledSplitAd
       return { fullAddress: '', pincode: '' };
     }
     const orderedParts = b.full
-      ? [b.full, b.line1, b.street, b.landmark, b.locality, b.city, b.state]
-      : [b.line1, b.street, b.landmark, b.locality, b.city, b.state];
+      ? [b.full, ...b.line1, ...b.street, ...b.landmark, ...b.locality, ...b.city, ...b.state]
+      : [...b.line1, ...b.street, ...b.landmark, ...b.locality, ...b.city, ...b.state];
     const fullAddress = mergeAddressSegments(orderedParts, b.pincode);
     if (fullAddress) {
       b.sigs.forEach((sig) => consumedEntrySignatures.add(sig));
@@ -1795,13 +2077,13 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
     const lostDocDetails = subject.docDetails;
     const rawDateOfLoss = findEntryVal(entries, [/dateofloss/i, /date\s*of\s*loss/i, /lost\s*date/i]);
     const dateOfLoss = formatDateDDMMYYYY(rawDateOfLoss) || polishUserSubmittedProse(rawDateOfLoss);
-    const lostPlace = polishUserSubmittedProse(findEntryVal(entries, [/lostplace/i, /lost\s*document\s*place/i, /place\s*of\s*loss/i]));
+    const lostPlace = formatPlaceOrEntityName(findEntryVal(entries, [/lostplace/i, /lost\s*document\s*place/i, /place\s*of\s*loss/i]));
     const howLost = polishUserSubmittedProse(findEntryVal(entries, [/howlost/i, /how\s*(?:the\s*)?document\s*was\s*lost/i, /circumstances?\s*of\s*loss/i, /how\s*lost/i]));
     const policeStatus = polishUserSubmittedProse(findEntryVal(entries, [/searchandpolicestatus/i, /search\s*(?:&|and)?\s*police/i, /police\s*(?:report|complaint)\s*status/i]));
     const policeRef = findEntryVal(entries, [/policereportreference/i, /police\s*report\s*ref/i, /\bfir\b|\bncr\b/i]);
     const searchNote = polishUserSubmittedProse(findEntryVal(entries, [/searchreasonornote/i, /search\s*reason/i]));
     const purposes = polishUserSubmittedProse(findEntryVal(entries, [/^purposes?$/i, /purpose\s*of\s*affidavit/i, /affidavit\s*purpose/i]));
-    const officeDept = polishUserSubmittedProse(findEntryVal(entries, [/officebankschooldeptname/i, /office.*school.*dept/i, /office.*bank.*school/i, /submitting\s*authority/i]));
+    const officeDept = formatPlaceOrEntityName(findEntryVal(entries, [/officebankschooldeptname/i, /office.*school.*dept/i, /office.*bank.*school/i, /submitting\s*authority/i]));
     const exactPurpose = polishUserSubmittedProse(findEntryVal(entries, [/exactpurposetext/i, /^exact\s*purpose/i, /specific\s*purpose/i]));
 
     const isLossAff = Boolean(lostDocName || lostDocNo || /loss\s*of\s*document|lost\s*document/i.test(ctx.docTitle));
@@ -1912,7 +2194,54 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
       body: `That the Applicant shall carry out operations strictly in accordance with applicable municipal, GST, taxation, and local statutory laws without creating any nuisance or unauthorized structural alteration.`
     });
   } else {
-    if (ctx.particularsRows.length > 0) {
+    const isGadgetSaleDoc =
+      /\b(?:used|old)\s*(?:phone|mobile|laptop|electronics?|gadget|gajist)|(?:phone|mobile).*laptop.*(?:gadget|gajist|electronic|sales)/i.test(ctx.docTitle) ||
+      Boolean(findEntryVal(entries, [/^devicetype$/i, /^devicebrand$/i, /^devicemodel$/i, /^imei/i, /serialnumber/i]));
+
+    if (isGadgetSaleDoc && !isDecl) {
+      const deviceCategory = formatPlaceOrEntityName(findEntryVal(entries, [/devicetype|gadgettype|category|itemtype|producttype/i])) || 'Electronic Device / Gadget';
+      const brandModel = formatPlaceOrEntityName(
+        [
+          findEntryVal(entries, [/devicebrand|brandname|^brand$|manufacturer|make/i]),
+          findEntryVal(entries, [/devicemodel|modelname|^model$|variant/i])
+        ].filter(Boolean).join(' ')
+      ) || formatPlaceOrEntityName(findEntryVal(entries, [/device|productname|itemname/i])) || 'Electronic Gadget';
+      const imeiSerial = findEntryVal(entries, [/imei|serialnumber|serialno|deviceid/i]);
+      const rawPrice = findEntryVal(entries, [/saleprice|sellingprice|consideration|purchaseprice|price|amount/i]);
+      const formattedPrice = rawPrice ? (/₹|rs/i.test(rawPrice) ? polishUserSubmittedProse(rawPrice) : `₹${rawPrice}/-`) : 'the mutually agreed consideration';
+      const paymentMode = polishUserSubmittedProse(findEntryVal(entries, [/paymentmode|paymentmethod|modeofpayment|utr|transaction/i]));
+      const condition = polishUserSubmittedProse(findEntryVal(entries, [/condition|physicalcondition|workingstatus|defect/i]));
+      const accessories = polishUserSubmittedProse(findEntryVal(entries, [/accessories|includeditems|box|charger|originalbill|invoice/i]));
+      const rawHandoverDate = findEntryVal(entries, [/handoverdate|deliverydate|saledate|dateofsale/i]);
+      const handoverDate = formatDateDDMMYYYY(rawHandoverDate) || polishUserSubmittedProse(rawHandoverDate);
+
+      const idPart = imeiSerial ? ` (IMEI / Serial No.: ${imeiSerial})` : '';
+      built.push({
+        id: 'gadget-sale-transfer',
+        title: 'Sale, Delivery & Transfer of Ownership',
+        body: `The Seller (First Party) hereby agrees to sell, transfer, and deliver full ownership, title, and peaceful physical possession of the used ${deviceCategory} — ${brandModel}${idPart} — to the Buyer (Second Party)${handoverDate ? ` on ${handoverDate}` : ''}, and the Buyer agrees to purchase and accept the same free from all prior liens, hypothecations, or third-party claims.`
+      });
+      built.push({
+        id: 'gadget-consideration',
+        title: 'Sale Consideration & Payment Receipt',
+        body: `The total mutually agreed sale consideration for the said device is ${formattedPrice}${paymentMode ? `, payable / received via ${paymentMode}` : ''}. Upon realization of the full consideration amount, the Seller acknowledges receipt thereof in full and final settlement.`
+      });
+      built.push({
+        id: 'gadget-title-warranty',
+        title: 'Lawful Ownership & Non-Stolen Undertaking',
+        body: `The Seller unequivocally represents and warrants that the said ${brandModel}${idPart} is their bona fide, lawfully acquired personal property, is not stolen, lost, financed under any active EMI lock, blacklisted, or involved in any police/cyber complaint or legal dispute, and undertakes to fully indemnify the Buyer against any defect in title arising prior to handover.`
+      });
+      built.push({
+        id: 'gadget-condition-inspection',
+        title: 'Inspection, Working Condition & Accessories',
+        body: `The Buyer confirms having thoroughly inspected and tested the hardware, display, battery, ports, and functionality of the said ${brandModel}${condition ? ` (recorded condition: ${lowerFirst(condition)})` : ''} and accepts delivery on an "As-Is-Where-Is" basis${accessories ? `, together with included accessories/records: ${accessories}` : ''}. Post-delivery operational risk and responsibility shall rest solely with the Buyer.`
+      });
+      built.push({
+        id: 'gadget-data-reset',
+        title: 'Personal Data Erasure & Account Unlinking',
+        body: `Prior to physical handover, the Seller has performed a complete factory data reset and permanently unlinked all personal Apple ID / iCloud / Google accounts, SIM cards, and Find-My-Device locks. The Buyer assumes sole responsibility for lawful SIM usage, device security, and regulatory compliance from the date and time of delivery onward.`
+      });
+    } else if (ctx.particularsRows.length > 0) {
       const inlineSummary = ctx.particularsRows
         .map((r) => `${r.label}: ${r.value}`)
         .join('; ');
