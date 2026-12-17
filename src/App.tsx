@@ -8,7 +8,7 @@
  */
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Order, AuditLog, TelegramNotification } from './types';
+import { Order, AuditLog, TelegramNotification, ConsentProofRecord } from './types';
 import { INITIAL_ORDERS, INITIAL_AUDIT_LOGS, INITIAL_NOTIFICATIONS } from './utils/mockData';
 import { DEFAULT_MASTER_KEY, autoDecryptFromUrl, decryptPayload } from './utils/crypto';
 import { formatTelegramOrderMessage } from './utils/telegramFormatter';
@@ -18,6 +18,7 @@ import {
   postConsentProofToServer
 } from './utils/consentProofClient';
 import { stripEncryptedGarbageClient } from './utils/qaPayloadUtils';
+import { subscribePdfDownloadToast, PdfDownloadToastEvent } from './utils/pdfDownload';
 
 // Components
 import { Header } from './components/Header';
@@ -28,11 +29,11 @@ import { UploadView } from './components/UploadView';
 import { FormatsView } from './components/FormatsView';
 import { DocumentErrorBoundary } from './components/DocumentRenderer';
 import { ViewDocumentScreen } from './components/ViewDocumentScreen';
-import { SettingsView } from './components/SettingsView';
-import { ProfileDrawerModal } from './components/ProfileDrawerModal';
+import { SettingsView, SettingsSectionPage } from './components/SettingsView';
+import { ProfileDrawerModal, ProfileSection } from './components/ProfileDrawerModal';
 import { InboundPayloadModal } from './components/InboundPayloadModal';
 
-import { ShieldCheck, X } from 'lucide-react';
+import { ShieldCheck, X, Loader2, CheckCircle2, AlertCircle } from 'lucide-react';
 
 const STORAGE_ORDERS_KEY = 'ctc_orders_prod_v4';
 const STORAGE_LOGS_KEY = 'ctc_audit_logs_prod_v4';
@@ -100,18 +101,49 @@ export default function App() {
 
   // Modals & dedicated full-page states
   const [isSettingsPageOpen, setIsSettingsPageOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionPage>('hub');
+  const [settingsMatchedOrder, setSettingsMatchedOrder] = useState<Order | null>(null);
+  const [settingsSelectedProof, setSettingsSelectedProof] = useState<ConsentProofRecord | null>(null);
   const [settingsNavTick, setSettingsNavTick] = useState(0);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
+  const [profileSection, setProfileSection] = useState<ProfileSection>('hub');
   const [profileNavTick, setProfileNavTick] = useState(0);
+  const [formatsEsignTab, setFormatsEsignTab] = useState<'send' | 'status'>('send');
+  const [formatsStatusSubTab, setFormatsStatusSubTab] = useState<'link' | 'status'>('link');
   const [isUnlockerOpen, setIsUnlockerOpen] = useState(false);
   const [autoDecryptNotice, setAutoDecryptNotice] = useState<string | null>(null);
   const [ordersSyncWarning, setOrdersSyncWarning] = useState<string | null>(null);
   const [isSyncingOrders, setIsSyncingOrders] = useState(false);
+  const [pdfToast, setPdfToast] = useState<PdfDownloadToastEvent | null>(null);
+  const [exitToastVisible, setExitToastVisible] = useState(false);
+  const viewReturnTargetRef = useRef<'profile' | 'settings' | null>(null);
+  const lastBackHomePressRef = useRef<number>(0);
 
   const deletedTrackerRef = useRef<{ allClearedAt: number; ids: Map<string, number> }>({
     allClearedAt: 0,
     ids: new Map()
   });
+
+  // Subscribe to PDF download toast feedback events
+  useEffect(() => {
+    let hideTimer: ReturnType<typeof setTimeout> | null = null;
+    const unsub = subscribePdfDownloadToast((evt) => {
+      if (hideTimer) {
+        clearTimeout(hideTimer);
+        hideTimer = null;
+      }
+      setPdfToast(evt);
+      if (evt.phase === 'success') {
+        hideTimer = setTimeout(() => setPdfToast(null), 3200);
+      } else if (evt.phase === 'error') {
+        hideTimer = setTimeout(() => setPdfToast(null), 6000);
+      }
+    });
+    return () => {
+      if (hideTimer) clearTimeout(hideTimer);
+      unsub();
+    };
+  }, []);
 
   const filterOutRecentlyDeleted = (list: Order[], fetchStartedAt: number): Order[] => {
     const tracker = deletedTrackerRef.current;
@@ -150,8 +182,15 @@ export default function App() {
             typeof val === 'string' && val.length > 100_000 && val.startsWith('data:')
               ? undefined
               : val;
+          const cleanEsign = o.esignStatus
+            ? (() => {
+                const { signedPdfBackupBase64: _dropB64, ...restEsign } = o.esignStatus;
+                return restEsign;
+              })()
+            : o.esignStatus;
           return {
             ...o,
+            ...(cleanEsign !== undefined ? { esignStatus: cleanEsign } : {}),
             stampData: o.stampData
               ? {
                   ...o.stampData,
@@ -169,6 +208,129 @@ export default function App() {
     }, 500);
     return () => clearTimeout(timer);
   }, [orders]);
+
+  // Step-by-step Phone / Browser Back Button navigation + Double-Back on Orders Home to exit
+  const stepBackRef = useRef<() => boolean>(() => false);
+  stepBackRef.current = () => {
+    if (isUnlockerOpen) {
+      setIsUnlockerOpen(false);
+      return true;
+    }
+    if (viewingOrder) {
+      setViewingOrder(null);
+      if (viewReturnTargetRef.current === 'profile') {
+        viewReturnTargetRef.current = null;
+        setIsProfileOpen(true);
+      } else if (viewReturnTargetRef.current === 'settings') {
+        viewReturnTargetRef.current = null;
+        setIsSettingsPageOpen(true);
+      }
+      return true;
+    }
+    if (isProfileOpen) {
+      if (profileSection !== 'hub') {
+        setProfileSection('hub');
+        return true;
+      }
+      setIsProfileOpen(false);
+      return true;
+    }
+    if (isSettingsPageOpen) {
+      if (settingsSection === 'final_documents' && settingsMatchedOrder) {
+        setSettingsMatchedOrder(null);
+        return true;
+      }
+      if (settingsSection === 'proof' && settingsSelectedProof) {
+        setSettingsSelectedProof(null);
+        return true;
+      }
+      if (settingsSection !== 'hub') {
+        setSettingsSection('hub');
+        return true;
+      }
+      setIsSettingsPageOpen(false);
+      return true;
+    }
+    if (activeTab === 'formats') {
+      if (formatsEsignTab === 'status') {
+        if (formatsStatusSubTab === 'status') {
+          setFormatsStatusSubTab('link');
+          return true;
+        }
+        setFormatsEsignTab('send');
+        return true;
+      }
+      setActiveTab('orders');
+      return true;
+    }
+    if (activeTab !== 'orders') {
+      setActiveTab('orders');
+      return true;
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.history) return;
+    let exitToastTimer: ReturnType<typeof setTimeout> | null = null;
+    let allowingExit = false;
+
+    const ensureGuardHistory = () => {
+      try {
+        if (!window.history.state?.ctcGuard) {
+          const url = window.location.pathname + window.location.search + window.location.hash;
+          window.history.replaceState({ ctcGuard: 'exit' }, document.title, url);
+          window.history.pushState({ ctcGuard: 'app' }, document.title, url);
+        }
+      } catch {
+        // Ignore restricted history API environments
+      }
+    };
+
+    ensureGuardHistory();
+
+    const handlePopState = () => {
+      if (allowingExit) return;
+
+      const steppedBack = stepBackRef.current();
+      if (steppedBack) {
+        setExitToastVisible(false);
+        try {
+          const url = window.location.pathname + window.location.search + window.location.hash;
+          window.history.pushState({ ctcGuard: 'app' }, document.title, url);
+        } catch {}
+        return;
+      }
+
+      const now = Date.now();
+      if (now - lastBackHomePressRef.current < 2200) {
+        allowingExit = true;
+        setExitToastVisible(false);
+        try {
+          window.history.back();
+        } catch {}
+        return;
+      }
+
+      lastBackHomePressRef.current = now;
+      setExitToastVisible(true);
+      if (exitToastTimer) clearTimeout(exitToastTimer);
+      exitToastTimer = setTimeout(() => {
+        setExitToastVisible(false);
+      }, 2200);
+
+      try {
+        const url = window.location.pathname + window.location.search + window.location.hash;
+        window.history.pushState({ ctcGuard: 'app' }, document.title, url);
+      } catch {}
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      if (exitToastTimer) clearTimeout(exitToastTimer);
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -759,14 +921,20 @@ export default function App() {
       {/* 1. Header (Centered CTC + Left Profile Icon + Right Inbound Unlock & Settings) */}
       <Header
         onOpenSettings={() => {
+          viewReturnTargetRef.current = null;
           setViewingOrder(null);
           setIsProfileOpen(false);
+          setSettingsSection('hub');
+          setSettingsMatchedOrder(null);
+          setSettingsSelectedProof(null);
           setIsSettingsPageOpen(true);
           setSettingsNavTick((t) => t + 1);
         }}
         onOpenProfile={() => {
+          viewReturnTargetRef.current = null;
           setViewingOrder(null);
           setIsSettingsPageOpen(false);
+          setProfileSection('hub');
           setIsProfileOpen(true);
           setProfileNavTick((t) => t + 1);
         }}
@@ -793,12 +961,29 @@ export default function App() {
 
       {/* 2. Main Content Container */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5">
-        <DocumentErrorBoundary onBack={() => { setViewingOrder(null); setIsSettingsPageOpen(false); setIsProfileOpen(false); setActiveTab('orders'); }} backLabel="Return to Orders">
-          {/* DEDICATED FULL-PAGE SETTINGS SCREEN (Hub -> Final Documents / Proof / Delete) */}
+        <DocumentErrorBoundary onBack={() => { viewReturnTargetRef.current = null; setViewingOrder(null); setIsSettingsPageOpen(false); setIsProfileOpen(false); setActiveTab('orders'); }} backLabel="Return to Orders">
+          {/* DEDICATED FULL-PAGE SETTINGS SCREEN (Hub -> Final Documents / Final PDF Document / Proof / Delete) */}
           {isSettingsPageOpen ? (
             <SettingsView
               orders={orders}
               navTick={settingsNavTick}
+              activeSection={settingsSection}
+              onSectionChange={(sec) => {
+                setSettingsSection(sec);
+                if (sec !== 'final_documents') setSettingsMatchedOrder(null);
+                if (sec !== 'proof') setSettingsSelectedProof(null);
+              }}
+              matchedOrder={settingsMatchedOrder}
+              onMatchedOrderChange={setSettingsMatchedOrder}
+              selectedProof={settingsSelectedProof}
+              onSelectProof={setSettingsSelectedProof}
+              onUpdateOrder={handleSaveOrder}
+              onSelectOrderForView={(order) => {
+                viewReturnTargetRef.current = 'settings';
+                setIsSettingsPageOpen(false);
+                setSelectedOrder(order);
+                setViewingOrder(order);
+              }}
               onBack={() => setIsSettingsPageOpen(false)}
               onClearAllOrders={handleClearAllData}
               onDeletionComplete={handleSupabaseDeletionComplete}
@@ -807,11 +992,15 @@ export default function App() {
             <ProfileDrawerModal
               isOpen={isProfileOpen}
               navTick={profileNavTick}
+              activeSection={profileSection}
+              onSectionChange={setProfileSection}
               onClose={() => setIsProfileOpen(false)}
               orders={orders}
               onConfirmOrder={handleConfirmOrder}
               onCancelOrder={handleCancelOrder}
+              onUpdateOrder={handleSaveOrder}
               onSelectOrderForView={(order) => {
+                viewReturnTargetRef.current = 'profile';
                 setIsProfileOpen(false);
                 setSelectedOrder(order);
                 setViewingOrder(order);
@@ -820,7 +1009,16 @@ export default function App() {
           ) : viewingOrder ? (
             <ViewDocumentScreen
               order={orders.find(o => o.id === viewingOrder.id) || viewingOrder}
-              onBack={() => setViewingOrder(null)}
+              onBack={() => {
+                setViewingOrder(null);
+                if (viewReturnTargetRef.current === 'profile') {
+                  viewReturnTargetRef.current = null;
+                  setIsProfileOpen(true);
+                } else if (viewReturnTargetRef.current === 'settings') {
+                  viewReturnTargetRef.current = null;
+                  setIsSettingsPageOpen(true);
+                }
+              }}
               onUpdateOrder={handleSaveOrder}
               onSendNotification={sendTelegramNotification}
             />
@@ -831,6 +1029,7 @@ export default function App() {
                 <OrdersView
                   orders={orders}
                   onSelectOrderForView={(order) => {
+                    viewReturnTargetRef.current = null;
                     setSelectedOrder(order);
                     setViewingOrder(order);
                   }}
@@ -868,7 +1067,12 @@ export default function App() {
                 <FormatsView
                   orders={orders}
                   onUpdateOrder={handleSaveOrder}
+                  activeEsignTab={formatsEsignTab}
+                  onEsignTabChange={setFormatsEsignTab}
+                  activeStatusSubTab={formatsStatusSubTab}
+                  onStatusSubTabChange={setFormatsStatusSubTab}
                   onSelectOrderForView={(order) => {
+                    viewReturnTargetRef.current = null;
                     setSelectedOrder(order);
                     setViewingOrder(order);
                   }}
@@ -905,6 +1109,47 @@ export default function App() {
         onIngestOrder={handleIngestOrder}
         onSendNotification={sendTelegramNotification}
       />
+
+      {/* Global PDF Download Toast Feedback */}
+      {pdfToast && (
+        <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 w-[92vw] max-w-md pointer-events-auto">
+          <div
+            className={`rounded-xl px-4 py-3 shadow-lg border flex items-center gap-2.5 text-xs font-bold ${
+              pdfToast.phase === 'error'
+                ? 'bg-red-950 text-red-50 border-red-700'
+                : pdfToast.phase === 'success'
+                  ? 'bg-emerald-950 text-emerald-50 border-emerald-700'
+                  : 'bg-slate-900 text-white border-slate-700'
+            }`}
+          >
+            {pdfToast.phase === 'downloading' ? (
+              <Loader2 className="w-4 h-4 animate-spin text-blue-300 shrink-0" />
+            ) : pdfToast.phase === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+            )}
+            <span className="flex-1 min-w-0 break-words">{pdfToast.message}</span>
+            <button
+              type="button"
+              onClick={() => setPdfToast(null)}
+              className="p-1 rounded hover:bg-white/10 shrink-0 cursor-pointer"
+              aria-label="Close notification"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Double-Back to Exit Toast on Orders Home */}
+      {exitToastVisible && (
+        <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 pointer-events-none">
+          <div className="bg-slate-900/95 text-white text-xs font-semibold px-4 py-2.5 rounded-full shadow-lg border border-slate-700 whitespace-nowrap">
+            Press Back again to exit
+          </div>
+        </div>
+      )}
 
     </div>
   );

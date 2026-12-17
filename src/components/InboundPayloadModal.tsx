@@ -27,6 +27,7 @@ import {
   postConsentProofToServer
 } from '../utils/consentProofClient';
 import { stripEncryptedGarbageClient } from '../utils/qaPayloadUtils';
+import { classifyOrder } from '../utils/orderClassification';
 import { Order } from '../types';
 
 interface InboundPayloadModalProps {
@@ -92,7 +93,7 @@ export const InboundPayloadModal: React.FC<InboundPayloadModalProps> = ({
         });
       }
 
-      const newOrder: Order = {
+      const preliminaryOrder: Order = {
         id: orderId,
         referenceCode: orderData.referenceCode || `WA-REF-${Date.now().toString().slice(-4)}`,
         category: orderData.category || 'legal',
@@ -113,6 +114,14 @@ export const InboundPayloadModal: React.FC<InboundPayloadModalProps> = ({
           ...orderData,
           originalReceivedPayload: untouchedDecrypted
         }
+      };
+
+      const classified = classifyOrder(preliminaryOrder);
+      const newOrder: Order = {
+        ...preliminaryOrder,
+        category: classified.category,
+        subCategory: classified.subCategory || preliminaryOrder.subCategory,
+        submissionKind: classified.submissionKind
       };
 
       // Save secret key if user changed it

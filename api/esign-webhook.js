@@ -14,7 +14,8 @@ import {
   verifyApiSathiWebhookSignature,
   markAndCheckWebhookEventMemory,
   applyEsignWebhookToOrder,
-  fetchApiSathiEsignStatus
+  fetchApiSathiEsignStatus,
+  archiveSignedPdfFromUrl
 } from './_apisathiEsign.js';
 import { findOrderInStorage, persistOrderInStorage } from './_orderDbHelper.js';
 
@@ -102,29 +103,38 @@ export default async function handler(req, res) {
     }
 
     let updatedOrder = applied.order;
-    if (applied.nextStatus === 'completed' && !applied.signedPdfUrl && cfg.apiKey) {
+    if (!applied.isSandbox && cfg.apiKey) {
+      let targetSignedUrl = applied.signedPdfUrl;
       const lookupReqId =
         requestId ||
         updatedOrder.esignStatus?.requestId ||
         updatedOrder.esignStatus?.requests?.[0]?.request_id;
-      if (lookupReqId) {
+      if (applied.nextStatus === 'completed' && !targetSignedUrl && lookupReqId) {
         const statusRes = await fetchApiSathiEsignStatus(lookupReqId).catch(() => null);
-        if (statusRes?.ok && statusRes.signedPdfUrl) {
-          updatedOrder = {
-            ...updatedOrder,
-            esignStatus: {
-              ...updatedOrder.esignStatus,
-              signedPdfUrl: statusRes.signedPdfUrl,
-              requests: Array.isArray(updatedOrder.esignStatus?.requests)
-                ? updatedOrder.esignStatus.requests.map((r) =>
-                    r.request_id === lookupReqId
-                      ? { ...r, signed_document_url: statusRes.signedPdfUrl, status: statusRes.rawStatus || 'COMPLETED' }
-                      : r
-                  )
-                : updatedOrder.esignStatus?.requests
-            }
-          };
+        if (statusRes?.ok && !statusRes.isSandbox && statusRes.signedPdfUrl) {
+          targetSignedUrl = statusRes.signedPdfUrl;
         }
+      }
+      if (targetSignedUrl) {
+        const archived = await archiveSignedPdfFromUrl(targetSignedUrl, updatedOrder.id).catch(() => null);
+        const permanentUrl = archived?.archivedUrl || targetSignedUrl;
+        updatedOrder = {
+          ...updatedOrder,
+          esignStatus: {
+            ...updatedOrder.esignStatus,
+            signedPdfUrl: permanentUrl,
+            ...(archived?.archivedUrl ? { signedPdfArchivedUrl: archived.archivedUrl } : {}),
+            ...(archived?.signedPdfBackupBase64 ? { signedPdfBackupBase64: archived.signedPdfBackupBase64 } : {}),
+            ...(archived?.archivedAt ? { signedPdfArchivedAt: archived.archivedAt } : {}),
+            requests: Array.isArray(updatedOrder.esignStatus?.requests)
+              ? updatedOrder.esignStatus.requests.map((r) =>
+                  r.request_id === lookupReqId
+                    ? { ...r, signed_document_url: permanentUrl, status: 'COMPLETED' }
+                    : r
+                )
+              : updatedOrder.esignStatus?.requests
+          }
+        };
       }
     }
 

@@ -18,9 +18,11 @@
 import React, { useState } from 'react';
 import { Order } from '../types';
 import { formatDateStandard } from '../utils/dateTime';
+import { downloadPdfSafely } from '../utils/pdfDownload';
 import {
   Search,
   User,
+  Users,
   Phone,
   CheckCircle2,
   Check,
@@ -36,13 +38,19 @@ import {
   RefreshCw,
   Download,
   XCircle,
-  ShieldAlert
+  ShieldAlert,
+  SlidersHorizontal,
+  X
 } from 'lucide-react';
 
 interface FormatsViewProps {
   orders: Order[];
   onSelectOrderForView?: (order: Order) => void;
   onUpdateOrder?: (order: Order) => void;
+  activeEsignTab?: 'send' | 'status';
+  onEsignTabChange?: (tab: 'send' | 'status') => void;
+  activeStatusSubTab?: 'link' | 'status';
+  onStatusSubTabChange?: (sub: 'link' | 'status') => void;
 }
 
 const toSafeString = (val: any, fallback = ''): string => {
@@ -71,6 +79,36 @@ function isSafeHttpUrl(val?: string | null): boolean {
   } catch {
     return false;
   }
+}
+
+function isPlaceholderSandboxUrl(val?: string | null): boolean {
+  if (!val || typeof val !== 'string') return false;
+  try {
+    const host = new URL(val.trim()).hostname.toLowerCase();
+    return (
+      host === 'example.com' ||
+      host.endsWith('.example.com') ||
+      host === 'example.org' ||
+      host.endsWith('.example.org') ||
+      host === 'example.net' ||
+      host.endsWith('.example.net')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isOrderSandboxEsign(order?: Order | null): boolean {
+  if (!order?.esignStatus) return false;
+  return Boolean(
+    order.esignStatus.isSandbox ||
+      isPlaceholderSandboxUrl(order.esignStatus.signingUrl) ||
+      isPlaceholderSandboxUrl(order.esignStatus.signedPdfUrl) ||
+      (Array.isArray(order.esignStatus.requests) &&
+        order.esignStatus.requests.some(
+          (r) => isPlaceholderSandboxUrl(r?.signing_url) || isPlaceholderSandboxUrl(r?.signed_document_url)
+        ))
+  );
 }
 
 async function blobToBase64(blob: Blob): Promise<string> {
@@ -149,7 +187,72 @@ function formatClientPhoneWithCountryCode(rawPhone: string): string {
   return raw;
 }
 
-function buildSignersPayload(order: Order) {
+export interface SignerDraftItem {
+  role_label: string;
+  signer_name: string;
+  signer_email?: string;
+  signer_phone_number?: string;
+  signer_auth_type: 'AADHAAR' | 'WHATSAPP' | 'AUTO_DSC';
+  signer_city?: string;
+  signer_purpose?: string;
+  sign_coordinates: Array<{ page_num: number; x_coord: number; y_coord: number }>;
+}
+
+function getDefaultSignerCoordinates(index: number, totalCount: number): { page_num: number; x_coord: number; y_coord: number } {
+  if (totalCount <= 1) return { page_num: 1, x_coord: 70, y_coord: 100 };
+  if (totalCount === 2) {
+    return index === 0 ? { page_num: 1, x_coord: 70, y_coord: 100 } : { page_num: 1, x_coord: 340, y_coord: 100 };
+  }
+  const slots = [
+    { page_num: 1, x_coord: 70, y_coord: 170 },
+    { page_num: 1, x_coord: 340, y_coord: 170 },
+    { page_num: 1, x_coord: 70, y_coord: 75 },
+    { page_num: 1, x_coord: 340, y_coord: 75 }
+  ];
+  return slots[index] || { page_num: 1, x_coord: index % 2 === 0 ? 70 : 340, y_coord: Math.max(45, 170 - Math.floor(index / 2) * 85) };
+}
+
+function withAlignedSignerCoordinates(list: SignerDraftItem[]): SignerDraftItem[] {
+  const total = list.length;
+  return list.map((item, idx) => ({
+    ...item,
+    sign_coordinates:
+      Array.isArray(item.sign_coordinates) && item.sign_coordinates.length > 0
+        ? item.sign_coordinates
+        : [getDefaultSignerCoordinates(idx, total)]
+  }));
+}
+
+function extractWitnessCandidates(order: Order): Array<{ name: string; email: string; phone: string }> {
+  const candidates: any[] = [];
+  const rawWits =
+    order.legalData?.witnesses ||
+    order.rawPayload?.witnesses ||
+    order.rawPayload?.Blocks?.block5_witness_verification_and_meta?.witnesses;
+  if (Array.isArray(rawWits)) {
+    candidates.push(...rawWits);
+  }
+  if (order.rawPayload?.witness1) candidates.push(order.rawPayload.witness1);
+  if (order.rawPayload?.witness2) candidates.push(order.rawPayload.witness2);
+
+  const out: Array<{ name: string; email: string; phone: string }> = [];
+  for (const w of candidates) {
+    if (!w || typeof w !== 'object') continue;
+    const name = toSafeString(w.fullName || w.name).trim();
+    const email = toSafeString(w.email).trim();
+    const phone = formatClientPhoneWithCountryCode(toSafeString(w.phone || w.mobile || w.contactNumber));
+    if (
+      name &&
+      !/^(witness\s*\d*|none|n\/a|na|unknown|not provided|-+|_+)$/i.test(name) &&
+      (email || phone)
+    ) {
+      out.push({ name, email, phone });
+    }
+  }
+  return out.slice(0, 2);
+}
+
+function buildSignersPayload(order: Order, targetMode?: 'auto' | '1' | '2' | '4'): SignerDraftItem[] {
   const p1 = order.legalData?.party1;
   const reg = order.registrationData;
   const name1 = toSafeString(p1?.fullName || reg?.applicantName || order.clientName).trim();
@@ -160,46 +263,83 @@ function buildSignersPayload(order: Order) {
   const city = toSafeString(order.state || order.legalData?.state).trim().slice(0, 80);
   const purpose = toSafeString(order.formName || order.legalData?.documentTitle).trim().slice(0, 100);
 
-  const signers: Array<{
-    signer_name: string;
-    signer_email?: string;
-    signer_phone_number?: string;
-    signer_auth_type: 'AADHAAR' | 'WHATSAPP' | 'AUTO_DSC';
-    signer_city?: string;
-    signer_purpose?: string;
-  }> = [];
+  const signers: SignerDraftItem[] = [];
 
-  if (name1) {
+  if (name1 || targetMode === '1' || targetMode === '2' || targetMode === '4') {
     signers.push({
-      signer_name: name1,
+      role_label: 'First Party',
+      signer_name: name1 || 'First Party',
       ...(email1 ? { signer_email: email1 } : {}),
       ...(phone1 ? { signer_phone_number: phone1 } : {}),
       signer_auth_type: 'AADHAAR',
       ...(city ? { signer_city: city } : {}),
-      ...(purpose ? { signer_purpose: purpose } : {})
+      ...(purpose ? { signer_purpose: purpose } : {}),
+      sign_coordinates: []
     });
+  }
+
+  if (targetMode === '1') {
+    return withAlignedSignerCoordinates(signers);
   }
 
   const p2 = order.legalData?.party2;
   const name2 = toSafeString(p2?.fullName).trim();
   const email2 = toSafeString(p2?.email).trim();
   const phone2 = formatClientPhoneWithCountryCode(toSafeString(p2?.phone));
-  if (
+  const hasRealP2 = Boolean(
     name2 &&
-    !/^(second party|none|n\/a|na|unknown|not provided)$/i.test(name2) &&
-    (email2 || phone2)
-  ) {
+      !/^(second party|none|n\/a|na|unknown|not provided)$/i.test(name2) &&
+      (email2 || phone2)
+  );
+
+  if (hasRealP2 || targetMode === '2' || targetMode === '4') {
     signers.push({
-      signer_name: name2,
+      role_label: 'Second Party',
+      signer_name: name2 && !/^(second party|none|n\/a|na|unknown|not provided)$/i.test(name2) ? name2 : 'Second Party',
       ...(email2 ? { signer_email: email2 } : {}),
       ...(phone2 ? { signer_phone_number: phone2 } : {}),
       signer_auth_type: 'AADHAAR',
       ...(city ? { signer_city: city } : {}),
-      ...(purpose ? { signer_purpose: purpose } : {})
+      ...(purpose ? { signer_purpose: purpose } : {}),
+      sign_coordinates: []
     });
   }
 
-  return signers;
+  if (targetMode === '2') {
+    return withAlignedSignerCoordinates(signers);
+  }
+
+  const witnesses = extractWitnessCandidates(order);
+  if (targetMode === '4') {
+    for (let i = 0; i < 2; i += 1) {
+      const w = witnesses[i];
+      signers.push({
+        role_label: `Witness ${i + 1}`,
+        signer_name: w?.name || `Witness ${i + 1}`,
+        ...(w?.email ? { signer_email: w.email } : {}),
+        ...(w?.phone ? { signer_phone_number: w.phone } : {}),
+        signer_auth_type: 'AADHAAR',
+        ...(city ? { signer_city: city } : {}),
+        ...(purpose ? { signer_purpose: purpose } : {}),
+        sign_coordinates: []
+      });
+    }
+  } else {
+    witnesses.forEach((w, i) => {
+      signers.push({
+        role_label: `Witness ${i + 1}`,
+        signer_name: w.name,
+        ...(w.email ? { signer_email: w.email } : {}),
+        ...(w.phone ? { signer_phone_number: w.phone } : {}),
+        signer_auth_type: 'AADHAAR',
+        ...(city ? { signer_city: city } : {}),
+        ...(purpose ? { signer_purpose: purpose } : {}),
+        sign_coordinates: []
+      });
+    });
+  }
+
+  return withAlignedSignerCoordinates(signers);
 }
 
 function copyTextFallback(text: string): boolean {
@@ -221,12 +361,30 @@ function copyTextFallback(text: string): boolean {
 
 export const FormatsView: React.FC<FormatsViewProps> = ({
   orders,
-  onUpdateOrder
+  onUpdateOrder,
+  activeEsignTab: controlledEsignTab,
+  onEsignTabChange,
+  activeStatusSubTab: controlledStatusSubTab,
+  onStatusSubTabChange
 }) => {
-  const [esignTab, setEsignTab] = useState<'send' | 'status'>('send');
-  const [statusSubTab, setStatusSubTab] = useState<'link' | 'status'>('link');
+  const [internalEsignTab, setInternalEsignTab] = useState<'send' | 'status'>('send');
+  const [internalStatusSubTab, setInternalStatusSubTab] = useState<'link' | 'status'>('link');
+  const esignTab = controlledEsignTab ?? internalEsignTab;
+  const setEsignTab = (tab: 'send' | 'status') => {
+    if (onEsignTabChange) onEsignTabChange(tab);
+    else setInternalEsignTab(tab);
+  };
+  const statusSubTab = controlledStatusSubTab ?? internalStatusSubTab;
+  const setStatusSubTab = (sub: 'link' | 'status') => {
+    if (onStatusSubTabChange) onStatusSubTabChange(sub);
+    else setInternalStatusSubTab(sub);
+  };
+
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
+  const [customSignersByOrderId, setCustomSignersByOrderId] = useState<Record<string, SignerDraftItem[]>>({});
+  const [isSignersModalOpen, setIsSignersModalOpen] = useState(false);
+  const [downloadingOrderId, setDownloadingOrderId] = useState<string | null>(null);
   const [isSending, setIsSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [sendErrorDetails, setSendErrorDetails] = useState<Array<{ path?: string; message: string }>>([]);
@@ -238,6 +396,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
     orderId: string;
     formName: string;
     signingUrl: string;
+    isSandbox?: boolean;
     groupId?: string;
     requestId?: string;
     requests?: Array<{
@@ -292,6 +451,8 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
     : null;
 
   const selectedEsignState = selectedOrder?.esignStatus?.status;
+  const selectedIsSandbox = isOrderSandboxEsign(selectedOrder);
+  const selectedIsRealCompleted = selectedEsignState === 'completed' && !selectedIsSandbox;
   const selectedAlreadySent = Boolean(
     selectedOrder &&
       (selectedEsignState === 'sent' || selectedEsignState === 'completed') &&
@@ -326,6 +487,43 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
     setSelectedOrderId((prev) => (prev === orderId ? null : orderId));
   };
 
+  const activeSelectedSigners: SignerDraftItem[] = selectedOrder
+    ? customSignersByOrderId[selectedOrder.id] || buildSignersPayload(selectedOrder)
+    : [];
+
+  const updateSelectedSigners = (next: SignerDraftItem[]) => {
+    if (!selectedOrder) return;
+    setCustomSignersByOrderId((prev) => ({
+      ...prev,
+      [selectedOrder.id]: withAlignedSignerCoordinates(next)
+    }));
+  };
+
+  const handleDownloadSignedPdf = async (order: Order) => {
+    setStatusError(null);
+    setDownloadingOrderId(order.id);
+    const safeName = toSafeString(order.formName, 'Signed_Document')
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .slice(0, 50);
+    const getUrl = `/api/esign?action=download-signed&orderId=${encodeURIComponent(order.id)}&disposition=attachment`;
+
+    await downloadPdfSafely({
+      url: '/api/esign?action=download-signed',
+      method: 'POST',
+      body: {
+        action: 'download-signed',
+        orderId: order.id,
+        requestId: order.esignStatus?.requestId,
+        order
+      },
+      attachmentFallbackUrl: getUrl,
+      filename: `Signed_${safeName}_${order.id}.pdf`,
+      onError: (msg) => setStatusError(msg)
+    });
+
+    setDownloadingOrderId(null);
+  };
+
   const handleSendToEsign = async (forceResend = false) => {
     if (!selectedOrder || isSending) return;
     setIsSending(true);
@@ -333,9 +531,23 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
     setSendErrorDetails([]);
 
     try {
-      const signers = buildSignersPayload(selectedOrder);
+      const signers = activeSelectedSigners
+        .map(({ role_label: _role, ...rest }) => ({
+          ...rest,
+          signer_name: rest.signer_name.trim(),
+          signer_email: rest.signer_email?.trim() || undefined,
+          signer_phone_number: formatClientPhoneWithCountryCode(rest.signer_phone_number || '') || undefined
+        }))
+        .filter((s) => Boolean(s.signer_name));
+
       if (signers.length === 0) {
         throw new Error('Valid First Party / Signer full name is required before sending to e-Sign.');
+      }
+      const missingContactIdx = signers.findIndex((s) => !s.signer_email && !s.signer_phone_number);
+      if (missingContactIdx >= 0) {
+        throw new Error(
+          `Signer #${missingContactIdx + 1} (${signers[missingContactIdx].signer_name}) needs at least an email or phone number.`
+        );
       }
 
       const pdfBase64 = await getFinalOverlaidPdfBase64(selectedOrder);
@@ -364,6 +576,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
           orderId: selectedOrder.id,
           formName: toSafeString(selectedOrder.formName, 'Document'),
           signingUrl: String(json.signing_url),
+          isSandbox: Boolean(json.isSandbox || isPlaceholderSandboxUrl(json.signing_url)),
           groupId: json.group_id,
           requestId: json.request_id,
           requests: json.order?.esignStatus?.requests
@@ -388,6 +601,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
         orderId: selectedOrder.id,
         formName: toSafeString(selectedOrder.formName, 'Document'),
         signingUrl: String(json.signing_url || ''),
+        isSandbox: Boolean(json.isSandbox || isPlaceholderSandboxUrl(json.signing_url)),
         groupId: json.group_id,
         requestId: json.request_id,
         requests: Array.isArray(json.requests) ? json.requests : undefined
@@ -444,6 +658,33 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
 
   const renderEsignStatusPill = (order: Order) => {
     const st = order.esignStatus?.status;
+    const isSandbox = isOrderSandboxEsign(order);
+
+    if (isSandbox) {
+      if (st === 'failed') {
+        return (
+          <span className="inline-flex items-center gap-1 text-[11px] font-bold text-red-700 bg-red-50 border border-red-200 px-2.5 py-0.5 rounded-full">
+            <XCircle className="w-3.5 h-3.5 text-red-600" />
+            <span>Failed (Test Mode)</span>
+          </span>
+        );
+      }
+      if (st === 'expired') {
+        return (
+          <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded-full">
+            <ShieldAlert className="w-3.5 h-3.5 text-amber-600" />
+            <span>Expired (Test Mode)</span>
+          </span>
+        );
+      }
+      return (
+        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded-full">
+          <ShieldAlert className="w-3.5 h-3.5 text-amber-600" />
+          <span>Test Mode (Sample Link)</span>
+        </span>
+      );
+    }
+
     if (st === 'completed') {
       return (
         <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
@@ -642,12 +883,25 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
           )}
 
           {sentNotice && (
-            <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 space-y-3 text-xs text-emerald-950 shadow-xs">
+            <div
+              className={`rounded-xl p-4 space-y-3 text-xs shadow-xs border ${
+                sentNotice.isSandbox || isPlaceholderSandboxUrl(sentNotice.signingUrl)
+                  ? 'bg-amber-50 border-amber-200 text-amber-950'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-950'
+              }`}
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  {sentNotice.isSandbox || isPlaceholderSandboxUrl(sentNotice.signingUrl) ? (
+                    <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  )}
                   <div className="min-w-0">
-                    <span className="font-bold">{sentNotice.orderId}</span> — e-Sign link ready for{' '}
+                    <span className="font-bold">{sentNotice.orderId}</span> —{' '}
+                    {sentNotice.isSandbox || isPlaceholderSandboxUrl(sentNotice.signingUrl)
+                      ? 'API Sathi Test Mode response for '
+                      : 'e-Sign link ready for '}
                     <span className="font-semibold">{sentNotice.formName}</span>
                   </div>
                 </div>
@@ -662,6 +916,14 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
                   Open in Status → Link
                 </button>
               </div>
+
+              {(sentNotice.isSandbox || isPlaceholderSandboxUrl(sentNotice.signingUrl)) && (
+                <div className="text-[11px] text-amber-900 bg-white/80 border border-amber-200 rounded-lg px-3 py-2 leading-relaxed">
+                  <strong>Sandbox Notice:</strong> API Sathi <code className="font-mono">test_</code> keys return a sample{' '}
+                  <code className="font-mono">example.com</code> placeholder URL (which does not open in a browser). Switch{' '}
+                  <code className="font-mono">APISATHI_API_KEY</code> to a <code className="font-mono">live_</code> key with wallet balance to generate a real Aadhaar e-Sign URL.
+                </div>
+              )}
 
               {sentNotice.signingUrl && (
                 <div className="flex flex-wrap items-center gap-2 bg-white border border-emerald-200 rounded-lg p-2">
@@ -689,7 +951,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
                       </>
                     )}
                   </button>
-                  {isSafeHttpUrl(sentNotice.signingUrl) && (
+                  {isSafeHttpUrl(sentNotice.signingUrl) && !isPlaceholderSandboxUrl(sentNotice.signingUrl) ? (
                     <a
                       href={sentNotice.signingUrl}
                       target="_blank"
@@ -699,6 +961,10 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
                       <span>Open Link</span>
                       <ExternalLink className="w-3.5 h-3.5" />
                     </a>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-100 text-amber-900 border border-amber-200 font-bold text-[11px] shrink-0">
+                      Sample URL (Test Key)
+                    </span>
                   )}
                 </div>
               )}
@@ -961,7 +1227,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
                             </>
                           )}
                         </button>
-                        {isSafeHttpUrl(signingUrl) && (
+                        {isSafeHttpUrl(signingUrl) && !isPlaceholderSandboxUrl(signingUrl) ? (
                           <a
                             href={signingUrl}
                             target="_blank"
@@ -971,8 +1237,20 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
                             <span>Open Link</span>
                             <ExternalLink className="w-3.5 h-3.5" />
                           </a>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-50 text-amber-900 border border-amber-200 font-bold text-[11px] shrink-0">
+                            Sample URL (Test Key)
+                          </span>
                         )}
                       </div>
+
+                      {isPlaceholderSandboxUrl(signingUrl) && (
+                        <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                          API Sathi <code className="font-mono">test_</code> key returned a non-resolvable{' '}
+                          <code className="font-mono">example.com</code> sample link. Configure a{' '}
+                          <code className="font-mono">live_</code> API key for a real clickable Aadhaar e-Sign URL.
+                        </div>
+                      )}
 
                       {/* Additional signer links if multi-signer */}
                       {reqList.length > 1 && (
@@ -1030,6 +1308,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
                 filteredStatusOrders.map((order) => {
                   const es = order.esignStatus;
                   const isRefreshingThis = refreshingOrderId === order.id;
+                  const isSandboxCard = isOrderSandboxEsign(order);
                   const partyName = toSafeString(
                     es?.signerName ||
                       order.legalData?.party1?.fullName ||
@@ -1042,9 +1321,15 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
                     '—'
                   );
                   const sentAtLabel = formatDateStandard(es?.sentAt || es?.initiatedAt || order.updatedAt);
-                  const completedAtLabel = es?.completedAt ? formatDateStandard(es.completedAt) : null;
+                  const completedAtLabel =
+                    !isSandboxCard && es?.status === 'completed' && es?.completedAt
+                      ? formatDateStandard(es.completedAt)
+                      : null;
                   const hasRequestId = Boolean(es?.requestId || es?.requests?.[0]?.request_id);
-                  const signedPdfUrl = isSafeHttpUrl(es?.signedPdfUrl) ? String(es?.signedPdfUrl) : '';
+                  const signedPdfUrl =
+                    !isSandboxCard && isSafeHttpUrl(es?.signedPdfUrl) && !isPlaceholderSandboxUrl(es?.signedPdfUrl)
+                      ? String(es?.signedPdfUrl)
+                      : '';
 
                   return (
                     <div
@@ -1083,9 +1368,36 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
                             )}
                           </div>
 
+                          {isSandboxCard && (
+                            <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 mt-1">
+                              Test Mode response (<code className="font-mono">test_</code> key / <code className="font-mono">example.com</code> sample link). Not marked as live signed; switch to a <code className="font-mono">live_</code> API key for real Aadhaar signing &amp; completion tracking.
+                            </div>
+                          )}
+
                           {es?.failureReason && (
                             <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5 mt-1">
                               {es.failureReason}
+                            </div>
+                          )}
+
+                          {Array.isArray(es?.requests) && es.requests.length > 1 && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                              {es.requests.map((r, rIdx) => {
+                                const rStatus = String(r?.status || '').toLowerCase();
+                                const rDone = /completed|signed|verified|^success$/.test(rStatus) || Boolean(r?.signed_document_url);
+                                return (
+                                  <span
+                                    key={r.request_id || rIdx}
+                                    className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                                      rDone && !isSandboxCard
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                        : 'bg-slate-50 text-slate-600 border-slate-200'
+                                    }`}
+                                  >
+                                    {r.signer_name || `Signer ${rIdx + 1}`}: {rDone && !isSandboxCard ? 'Signed ✓' : 'Pending'}
+                                  </span>
+                                );
+                              })}
                             </div>
                           )}
                         </div>
@@ -1103,16 +1415,25 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
                             </button>
                           )}
 
-                          {signedPdfUrl && (
-                            <a
-                              href={signedPdfUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors"
+                          {(signedPdfUrl || (!isSandboxCard && es?.status === 'completed')) && (
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadSignedPdf(order)}
+                              disabled={downloadingOrderId === order.id}
+                              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-60"
                             >
-                              <Download className="w-3.5 h-3.5" />
-                              <span>Download Signed PDF</span>
-                            </a>
+                              {downloadingOrderId === order.id ? (
+                                <>
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  <span>Downloading...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Download className="w-3.5 h-3.5" />
+                                  <span>Download Signed PDF</span>
+                                </>
+                              )}
+                            </button>
                           )}
                         </div>
                       </div>
@@ -1129,27 +1450,41 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
       {esignTab === 'send' && selectedOrder && (
         <div className="fixed bottom-16 sm:bottom-18 left-0 right-0 z-30 bg-white/95 backdrop-blur-sm border-t border-gray-200 px-4 py-3 shadow-lg">
           <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0 flex-1">
-              <div className="text-xs font-bold text-slate-900 truncate">
-                {toSafeString(selectedOrder.formName, 'Selected Form')}
+            <div className="min-w-0 flex-1 flex flex-wrap items-center gap-2.5">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-slate-900 truncate">
+                  {toSafeString(selectedOrder.formName, 'Selected Form')}
+                </div>
+                <div className="text-[11px] font-mono text-emerald-700 font-semibold truncate">
+                  {selectedOrder.id} • {activeSelectedSigners.length}{' '}
+                  {activeSelectedSigners.length === 1 ? 'Signer' : 'Signers'}:{' '}
+                  {activeSelectedSigners.map((s) => s.signer_name).join(', ')}
+                </div>
               </div>
-              <div className="text-[11px] font-mono text-emerald-700 font-semibold truncate">
-                {selectedOrder.id} • Signer:{' '}
-                {toSafeString(
-                  selectedOrder.legalData?.party1?.fullName ||
-                    selectedOrder.registrationData?.applicantName ||
-                    selectedOrder.clientName,
-                  'First Party'
-                )}
-              </div>
+              <button
+                type="button"
+                onClick={() => setIsSignersModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-300 text-[11px] font-bold text-slate-800 transition-colors cursor-pointer shrink-0"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-blue-600" />
+                <span>Signers ({activeSelectedSigners.length})</span>
+              </button>
             </div>
 
             {selectedAlreadySent ? (
               <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
-                <span className="text-[11px] font-bold text-blue-700 bg-blue-50 border border-blue-200 px-2.5 py-1.5 rounded-lg">
-                  {selectedEsignState === 'completed'
+                <span
+                  className={`text-[11px] font-bold px-2.5 py-1.5 rounded-lg border ${
+                    selectedIsSandbox
+                      ? 'text-amber-800 bg-amber-50 border-amber-200'
+                      : 'text-blue-700 bg-blue-50 border-blue-200'
+                  }`}
+                >
+                  {selectedIsRealCompleted
                     ? 'Already Signed'
-                    : 'e-Sign Link Already Sent'}
+                    : selectedIsSandbox
+                      ? 'Test Mode Link Generated'
+                      : 'e-Sign Link Already Sent'}
                 </span>
                 <button
                   type="button"
@@ -1161,7 +1496,7 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
                 >
                   View Signing Link
                 </button>
-                {selectedEsignState !== 'completed' && (
+                {!selectedIsRealCompleted && (
                   <button
                     type="button"
                     onClick={() => handleSendToEsign(true)}
@@ -1192,6 +1527,202 @@ export const FormatsView: React.FC<FormatsViewProps> = ({
                 )}
               </button>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Multi-Signer & Sign Coordinates Setup Modal */}
+      {isSignersModalOpen && selectedOrder && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={() => setIsSignersModalOpen(false)}
+        >
+          <div
+            className="bg-white w-full sm:max-w-2xl rounded-t-2xl sm:rounded-2xl shadow-xl border border-slate-200 max-h-[88vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <Users className="w-4 h-4 text-blue-600 shrink-0" />
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-slate-900 truncate">
+                    Configure Signers &amp; Sign Coordinates
+                  </h3>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    {selectedOrder.id} • 1 Signer, 2 Parties, or 2 Parties + 2 Witnesses
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsSignersModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3 overflow-y-auto flex-1">
+              {/* Quick Mode Presets */}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => updateSelectedSigners(buildSignersPayload(selectedOrder, '1'))}
+                  className="px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-slate-800 cursor-pointer"
+                >
+                  1 Signer (Party 1)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateSelectedSigners(buildSignersPayload(selectedOrder, '2'))}
+                  className="px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-slate-800 cursor-pointer"
+                >
+                  2 Parties
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateSelectedSigners(buildSignersPayload(selectedOrder, '4'))}
+                  className="px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-slate-800 cursor-pointer"
+                >
+                  2 Parties + 2 Witnesses
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCustomSignersByOrderId((prev) => {
+                      const next = { ...prev };
+                      delete next[selectedOrder.id];
+                      return next;
+                    });
+                  }}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+                >
+                  Auto-Detect from Draft
+                </button>
+              </div>
+
+              <div className="space-y-3">
+                {activeSelectedSigners.map((signer, idx) => {
+                  const coord = signer.sign_coordinates?.[0] || getDefaultSignerCoordinates(idx, activeSelectedSigners.length);
+                  const updateItem = (patch: Partial<SignerDraftItem>) => {
+                    const next = activeSelectedSigners.map((item, i) =>
+                      i === idx ? { ...item, ...patch } : item
+                    );
+                    updateSelectedSigners(next);
+                  };
+                  return (
+                    <div key={idx} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-extrabold text-slate-800 uppercase">
+                          Signer #{idx + 1} — {signer.role_label}
+                        </span>
+                        {activeSelectedSigners.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateSelectedSigners(activeSelectedSigners.filter((_, i) => i !== idx))
+                            }
+                            className="text-[11px] font-bold text-red-600 hover:underline cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={signer.signer_name}
+                          onChange={(e) => updateItem({ signer_name: e.target.value })}
+                          placeholder="Full Name"
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900"
+                        />
+                        <input
+                          type="text"
+                          value={signer.signer_phone_number || ''}
+                          onChange={(e) => updateItem({ signer_phone_number: e.target.value })}
+                          placeholder="Phone (+9198...)"
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900 font-mono"
+                        />
+                        <input
+                          type="email"
+                          value={signer.signer_email || ''}
+                          onChange={(e) => updateItem({ signer_email: e.target.value })}
+                          placeholder="Email Address"
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900"
+                        />
+                        <select
+                          value={signer.signer_auth_type}
+                          onChange={(e) =>
+                            updateItem({ signer_auth_type: e.target.value as SignerDraftItem['signer_auth_type'] })
+                          }
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900 font-semibold"
+                        >
+                          <option value="AADHAAR">AADHAAR e-Sign</option>
+                          <option value="WHATSAPP">WHATSAPP</option>
+                          <option value="AUTO_DSC">AUTO_DSC</option>
+                        </select>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2">
+                        <label className="text-[11px] font-semibold text-slate-600">
+                          Page
+                          <input
+                            type="number"
+                            min={1}
+                            value={coord.page_num}
+                            onChange={(e) =>
+                              updateItem({
+                                sign_coordinates: [{ ...coord, page_num: Math.max(1, Number(e.target.value) || 1) }]
+                              })
+                            }
+                            className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 bg-white text-xs font-mono"
+                          />
+                        </label>
+                        <label className="text-[11px] font-semibold text-slate-600">
+                          X Coord
+                          <input
+                            type="number"
+                            min={0}
+                            value={coord.x_coord}
+                            onChange={(e) =>
+                              updateItem({
+                                sign_coordinates: [{ ...coord, x_coord: Math.max(0, Number(e.target.value) || 0) }]
+                              })
+                            }
+                            className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 bg-white text-xs font-mono"
+                          />
+                        </label>
+                        <label className="text-[11px] font-semibold text-slate-600">
+                          Y Coord
+                          <input
+                            type="number"
+                            min={0}
+                            value={coord.y_coord}
+                            onChange={(e) =>
+                              updateItem({
+                                sign_coordinates: [{ ...coord, y_coord: Math.max(0, Number(e.target.value) || 0) }]
+                              })
+                            }
+                            className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 bg-white text-xs font-mono"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="px-4 py-3 border-t border-slate-200 flex items-center justify-end gap-2 bg-slate-50 rounded-b-2xl">
+              <button
+                type="button"
+                onClick={() => setIsSignersModalOpen(false)}
+                className="px-4 py-2 rounded-lg text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white cursor-pointer"
+              >
+                Done ({activeSelectedSigners.length} Signers)
+              </button>
+            </div>
           </div>
         </div>
       )}

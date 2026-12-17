@@ -41,17 +41,46 @@ export default async function handler(req, res) {
     res.setHeader('Surrogate-Control', 'no-store');
   };
 
+  const stripBackupBase64FromOrder = (ord) => {
+    if (!ord || typeof ord !== 'object') return ord;
+    const hasBackup = Boolean(ord.esignStatus?.signedPdfBackupBase64 || ord.esignStatus?.signedPdfArchivedUrl);
+    const cleanEsign = ord.esignStatus
+      ? (() => {
+          const { signedPdfBackupBase64: _b64, ...restEs } = ord.esignStatus;
+          return hasBackup && !restEs.signedPdfArchivedAt
+            ? { ...restEs, signedPdfArchivedAt: restEs.completedAt || restEs.lastCheckedAt }
+            : restEs;
+        })()
+      : ord.esignStatus;
+    const cleanRaw =
+      ord.rawPayload && typeof ord.rawPayload === 'object' && ord.rawPayload.esignStatus?.signedPdfBackupBase64
+        ? {
+            ...ord.rawPayload,
+            esignStatus: (() => {
+              const { signedPdfBackupBase64: _b64, ...restRawEs } = ord.rawPayload.esignStatus;
+              return restRawEs;
+            })()
+          }
+        : ord.rawPayload;
+    return {
+      ...ord,
+      ...(cleanEsign !== undefined ? { esignStatus: cleanEsign } : {}),
+      ...(cleanRaw !== undefined ? { rawPayload: cleanRaw } : {})
+    };
+  };
+
   if (req.method === 'GET') {
     setNoCacheHeaders();
     if (useNeonMainDb) {
       const neonRes = await fetchMainDocumentOrdersFromNeon();
       if (neonRes.ok) {
+        const cleanOrders = neonRes.orders.map(stripBackupBase64FromOrder);
         return res.status(200).json({
           success: true,
           configured: true,
           storage: 'Neon PostgreSQL',
-          count: neonRes.orders.length,
-          orders: neonRes.orders
+          count: cleanOrders.length,
+          orders: cleanOrders
         });
       }
       console.warn('[GET /api/orders] Neon PostgreSQL read issue:', neonRes.error?.message || neonRes.error);
@@ -217,7 +246,10 @@ export default async function handler(req, res) {
           source: r.source || p.source || 'Website A',
           signatureVerified: Boolean(p.hmacVerified ?? true)
         };
-        mappedOrder.submissionKind = p.submissionKind || classifySubmissionKind(mappedOrder);
+        mappedOrder.submissionKind = classifySubmissionKind({
+          ...mappedOrder,
+          submissionKind: p.submissionKind
+        });
         return mappedOrder;
       });
 

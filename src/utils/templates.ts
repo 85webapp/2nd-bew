@@ -252,6 +252,22 @@ export const EXACT_28_LEGAL_DOCUMENTS: LegalTemplateMeta[] = [
     defaultStampDuty: 100,
     article: 'Article 5 - Movable Sale Agreement',
     description: 'Motor vehicle transfer agreement with RTO undertakings and indemnities.'
+  },
+  {
+    id: 'used_phone_laptop_gadgets_sales',
+    name: 'Used Phone, Laptop and Gadgets Sales Agreement',
+    group: 'normal_doc',
+    defaultStampDuty: 100,
+    article: 'Article 5 - Movable Sale Agreement',
+    description: 'Used mobile phone, laptop, and electronics gadgets sales and ownership transfer agreement.'
+  },
+  {
+    id: 'used_electronics_gadget_sales',
+    name: 'Used Electronics/Gadget Sales and Purchase Agreement',
+    group: 'normal_doc',
+    defaultStampDuty: 100,
+    article: 'Article 5 - Movable Sale Agreement',
+    description: 'Second-hand electronics, phone, laptop, and gadget purchase agreement with serial/IMEI verification.'
   }
 ];
 

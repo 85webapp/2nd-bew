@@ -6,6 +6,7 @@
  */
 
 import { ConsentProofRecord } from '../types';
+import { downloadPdfSafely } from './pdfDownload';
 
 const CONSENT_STRIP_KEYS = new Set([
   'consentproof',
@@ -268,24 +269,20 @@ export async function fetchConsentProofs(searchQuery = ''): Promise<{
 }
 
 export async function downloadConsentProofPdfFile(proof: ConsentProofRecord): Promise<void> {
-  const res = await fetch('/api/proofs/pdf', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ proof })
-  });
-  if (!res.ok) {
-    throw new Error(`PDF download failed (HTTP ${res.status})`);
-  }
-  const blob = await res.blob();
-  const objectUrl = URL.createObjectURL(blob);
   const safeRef = String(proof.draftReferenceId || proof.consentId || proof.id || 'record')
     .replace(/[^a-zA-Z0-9_-]/g, '_');
 
-  const link = document.createElement('a');
-  link.href = objectUrl;
-  link.download = `Consent_Proof_${safeRef}.pdf`;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+  let errMessage: string | null = null;
+  const ok = await downloadPdfSafely({
+    url: '/api/proofs/pdf',
+    method: 'POST',
+    body: { proof },
+    filename: `Consent_Proof_${safeRef}.pdf`,
+    onError: (msg) => {
+      errMessage = msg;
+    }
+  });
+  if (!ok) {
+    throw new Error(errMessage || 'PDF download failed.');
+  }
 }

@@ -17,6 +17,8 @@ import { DocumentRenderer, DocumentErrorBoundary } from './DocumentRenderer';
 import { RegistrationChecklistView } from './RegistrationChecklistView';
 import { SubmittedFormDetailsView, buildViewQaDocument } from './SubmittedFormDetailsView';
 import { extractNestedOrderContext } from '../utils/formFieldExtractor';
+import { downloadPdfSafely } from '../utils/pdfDownload';
+import { isOrderCompletedEsign } from './CompletedDocumentsView';
 import { 
   ArrowLeft, 
   Printer, 
@@ -25,7 +27,8 @@ import {
   Clock, 
   ShieldCheck,
   ChevronDown,
-  Check
+  Check,
+  Loader2
 } from 'lucide-react';
 
 interface ViewDocumentScreenProps {
@@ -111,24 +114,70 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
           }))
       ];
 
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
+
   const handlePrint = () => {
     window.print();
-  };
-
-  const handleDownloadPdf = () => {
-    if (isLegal && order.id) {
-      const overlayParam = activeOverlay || viewSection === 'stamp_paper' ? '&overlay=true' : '';
-      window.open(`/api/documents/render-pdf?orderId=${encodeURIComponent(order.id)}${overlayParam}`, '_blank');
-    } else if (order.stampData?.pdfUrl) {
-      window.open(order.stampData.pdfUrl, '_blank');
-    } else {
-      window.print();
-    }
   };
 
   const hasUploadedStamp = Boolean(order.stampData?.verified && (order.stampData?.scanUrl || order.stampData?.eStampPaperUrl));
   const [preferOverlay, setPreferOverlay] = useState<boolean>(true);
   const activeOverlay = hasUploadedStamp && preferOverlay;
+
+  const handleDownloadPdf = async () => {
+    if (isDownloadingPdf) return;
+    const safeName = String(order.formName || 'Legal_Document')
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .slice(0, 48);
+
+    if (isOrderCompletedEsign(order)) {
+      setIsDownloadingPdf(true);
+      const getSignedUrl = `/api/esign?action=download-signed&orderId=${encodeURIComponent(order.id)}&disposition=attachment`;
+      await downloadPdfSafely({
+        url: '/api/esign?action=download-signed',
+        method: 'POST',
+        body: {
+          action: 'download-signed',
+          orderId: order.id,
+          requestId: order.esignStatus?.requestId,
+          order
+        },
+        attachmentFallbackUrl: getSignedUrl,
+        filename: `Signed_${safeName}_${order.id}.pdf`
+      });
+      setIsDownloadingPdf(false);
+      return;
+    }
+
+    if (isLegal && order.id) {
+      setIsDownloadingPdf(true);
+      const useOverlay = Boolean(activeOverlay || viewSection === 'stamp_paper');
+      const getRenderUrl = `/api/esign?action=render-pdf&orderId=${encodeURIComponent(order.id)}&overlay=${useOverlay ? 'true' : 'false'}&disposition=attachment`;
+      await downloadPdfSafely({
+        url: '/api/esign?action=render-pdf',
+        method: 'POST',
+        body: {
+          action: 'render-pdf',
+          orderId: order.id,
+          overlay: useOverlay,
+          order
+        },
+        attachmentFallbackUrl: getRenderUrl,
+        filename: `${safeName}_${order.id}.pdf`
+      });
+      setIsDownloadingPdf(false);
+    } else if (order.stampData?.pdfUrl) {
+      setIsDownloadingPdf(true);
+      await downloadPdfSafely({
+        url: order.stampData.pdfUrl,
+        method: 'GET',
+        filename: `${safeName}_${order.id}.pdf`
+      });
+      setIsDownloadingPdf(false);
+    } else {
+      window.print();
+    }
+  };
   const autoFormattedIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
@@ -208,11 +257,23 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
             )}
 
             <button
+              type="button"
               onClick={handleDownloadPdf}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-gray-200 transition-colors cursor-pointer"
+              disabled={isDownloadingPdf}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-gray-200 transition-colors cursor-pointer disabled:opacity-60"
             >
-              <Download className="w-4 h-4" />
-              <span>{order.stampData?.pdfUrl ? 'Open / Download PDF' : 'Download PDF'}</span>
+              {isDownloadingPdf ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Download className="w-4 h-4" />
+              )}
+              <span>
+                {isDownloadingPdf
+                  ? 'Downloading PDF...'
+                  : isOrderCompletedEsign(order)
+                    ? 'Download Signed PDF'
+                    : 'Download PDF'}
+              </span>
             </button>
 
             <button

@@ -100,7 +100,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     if (legalDocFilter === 'requests_group') return isLegacyRequestGroup;
     if (legalDocFilter === 'normal_doc') return !isLegacyRequestGroup;
 
-    const titleText = `${order.formName || ''} ${order.formType || ''}`.toLowerCase();
+    const titleText = `${order.formName || ''} ${order.formType || ''} ${order.subCategory || ''} ${order.legalData?.documentTitle || ''}`.toLowerCase();
     if (legalDocFilter === 'affidavits') {
       return /affidavit|एफिडेविट|declaration|consent/.test(titleText);
     }
@@ -108,7 +108,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       return /noc|rent|rental|lease|sublease|deed/.test(titleText);
     }
     if (legalDocFilter === 'agreements') {
-      return /agreement|contract|nda|release|transfer|sponsor|influencer|freelanc|founder|vendor|supplier|sales/.test(
+      return /agreement|contract|nda|release|transfer|sponsor|influencer|freelanc|founder|vendor|supplier|sales|used\s*phone|old\s*phone|laptop|gadget|gajist|electronic|vehicle/.test(
         titleText
       );
     }
@@ -500,6 +500,9 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                 : '');
 
             const isQuickRequest = meta.submissionKind === 'request';
+            const is1HourCallback = /1[\s-]*hour(?:s|e)?\s*(?:call|callback|request)|callback/i.test(
+              `${order.formName || ''} ${order.rawPayload?.requestType || ''} ${order.rawPayload?.deliveryType || ''}`
+            );
             const stampDutyAmt = Number(nestedCtx.stampDutyValue || order.stampDutyValue || 0) || 0;
 
             return (
@@ -564,7 +567,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           }`}
                         >
                           <MessageSquarePlus className="w-3.5 h-3.5" />
-                          <span>Quick Request</span>
+                          <span>{is1HourCallback ? '1-Hour Callback Request' : 'Quick Request'}</span>
                         </div>
                       ) : hasStamp ? (
                         <div className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">

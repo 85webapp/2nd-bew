@@ -7,8 +7,14 @@
  */
 
 const LEGAL_TITLE_PATTERNS = [
-  /used\s*phone.*sales/i,
-  /laptop.*gadget.*sales/i,
+  /used\s*phones?.*(?:laptop|gadget|gajist|electronic|sales|agreement)/i,
+  /old\s*phones?.*(?:laptop|gadget|gajist|electronic|sales|agreement)/i,
+  /used\s*electronics?.*(?:gadget|sales|purchase|agreement)/i,
+  /(?:phone|mobile).*laptop.*(?:gadget|gajist|electronic|sales|agreement)/i,
+  /laptop.*(?:gadget|gajist).*(?:sales|agreement|purchase)/i,
+  /(?:gadget|gajist).*sales.*agreement/i,
+  /used\s*(?:laptop|mobile|phone|gadget|electronic).*(?:sales|agreement)/i,
+  /old\s*(?:laptop|mobile|phone|gadget|gajist|electronic).*(?:sales|agreement)/i,
   /old\s*bike.*sales/i,
   /bike\s*sales\s*and\s*purchase/i,
   /vehicle\s*sales?\s*(and|&)\s*purchase/i,
@@ -76,9 +82,12 @@ const REGISTRATION_SUBCATEGORY_RULES = [
   {
     subCategory: 'filing_notices',
     patterns: [
-      /gst\s*filing/i,
+      /gst\s*(return\s*)?filing/i,
       /income\s*tax\s*return\s*filing/i,
-      /\bitr\s*filing/i,
+      /\bitr\b/i,
+      /\bgstr\b/i,
+      /\btds\b/i,
+      /\btcs\b/i,
       /other\s*filing/i,
       /income\s*tax\s*notice/i,
       /gst\s*notice/i,
@@ -87,6 +96,12 @@ const REGISTRATION_SUBCATEGORY_RULES = [
       /notice\s*reply/i,
       /tax\s*filing/i,
       /return\s*filing/i,
+      /roc\s*filing/i,
+      /annual\s*return/i,
+      /tax\s*audit/i,
+      /\baudit\b/i,
+      /\baccounting\b/i,
+      /\bbookkeeping\b/i,
       /\bfiling\b/i,
       /\bnotice\b/i
     ]
@@ -115,7 +130,11 @@ const REGISTRATION_SUBCATEGORY_RULES = [
       /mudra\s*loan/i,
       /bank\s*(and|&)\s*loan/i,
       /loan\s*file/i,
-      /business\s*loan/i
+      /business\s*loan/i,
+      /\bpmegp\b/i,
+      /\bcgtmse\b/i,
+      /project\s*report/i,
+      /\bcma\s*data\b/i
     ]
   },
   {
@@ -128,7 +147,8 @@ const REGISTRATION_SUBCATEGORY_RULES = [
       /purchase\s*domain/i,
       /domain\s*(and|&)?\s*hosting/i,
       /banner\s*making/i,
-      /banner\s*design/i
+      /banner\s*design/i,
+      /digital\s*branding/i
     ]
   },
   {
@@ -140,11 +160,32 @@ const REGISTRATION_SUBCATEGORY_RULES = [
       /private\s*limited\s*(company)?\s*registration/i,
       /limited\s*liability\s*partnership\s*registration/i,
       /\bllp\s*registration/i,
+      /\bpvt\s*ltd\b/i,
+      /one\s*person\s*company/i,
+      /\bopc\s*registration/i,
+      /section\s*8\s*(company)?/i,
       /trademark\s*(certificate|registration)/i,
+      /\btrademark\b/i,
       /fssai\s*(food)?\s*(license|registration)/i,
       /food\s*license/i,
+      /shop\s*(and|&)?\s*establishment/i,
+      /\bgumasta\b/i,
+      /import\s*export\s*code/i,
+      /\biec\s*(code|registration)?\b/i,
+      /\biso\s*(cert|registration|9001)?\b/i,
+      /digital\s*signature|\bdsc\b/i,
+      /\b(epfo|pf|esic|esi)\s*(registration)?\b/i,
+      /\bstartup\s*india\b/i,
+      /\bgem\s*registration\b/i,
+      /trade\s*license/i,
+      /labour\s*license/i,
+      /drug\s*license/i,
+      /\brera\s*registration\b/i,
+      /\b(12a|80g)\s*(registration)?\b/i,
+      /(ngo|trust|society)\s*registration/i,
       /company\s*registration/i,
-      /compliance\s*lead/i
+      /compliance\s*lead/i,
+      /\bregistration\b/i
     ]
   }
 ];
@@ -159,6 +200,9 @@ const BASIC_REQUEST_KEYS = new Set(
     'referencecode',
     'reference_code',
     'category',
+    'maincategory',
+    'main_category',
+    'categorylabel',
     'subcategory',
     'sub_category',
     'legalgroup',
@@ -169,6 +213,8 @@ const BASIC_REQUEST_KEYS = new Set(
     'submission_type',
     'submissionmode',
     'submission_mode',
+    'submissionoverview',
+    'submission_overview',
     'requesttype',
     'request_type',
     'entrytype',
@@ -184,6 +230,15 @@ const BASIC_REQUEST_KEYS = new Set(
     'quickrequest',
     'quick_request',
     'callbackrequest',
+    'callback_request',
+    'callbacktype',
+    'callbacktime',
+    'preferredtime',
+    'preferredslot',
+    'timeslot',
+    'calltype',
+    'urgency',
+    'is1hourcall',
     'isfullform',
     'formtype',
     'form_type',
@@ -191,6 +246,7 @@ const BASIC_REQUEST_KEYS = new Set(
     'form_name',
     'doctype',
     'doc_type',
+    'doctitle',
     'documenttype',
     'document_type',
     'documenttitle',
@@ -203,7 +259,11 @@ const BASIC_REQUEST_KEYS = new Set(
     'service_title',
     'servicetype',
     'service_type',
+    'service',
+    'serviceneeded',
     'title',
+    'subject',
+    'topic',
     'selectedform',
     'selectedservice',
     'selectedagreement',
@@ -221,6 +281,7 @@ const BASIC_REQUEST_KEYS = new Set(
     'name',
     'firstparty',
     'first_party',
+    'firstpartyname',
     'clientphone',
     'client_phone',
     'phone',
@@ -243,7 +304,9 @@ const BASIC_REQUEST_KEYS = new Set(
     'full_address',
     'residentialaddress',
     'city',
+    'district',
     'state',
+    'customstate',
     'pincode',
     'pin',
     'notes',
@@ -253,6 +316,20 @@ const BASIC_REQUEST_KEYS = new Set(
     'comment',
     'comments',
     'description',
+    'relatedquestion',
+    'relatedanswer',
+    'totalprice',
+    'deliverytype',
+    'delivery_type',
+    'sections',
+    'availablesubcategories',
+    'availablecategories',
+    'requestsource',
+    'pageurl',
+    'submittedat',
+    'submitteddate',
+    'submittedtime',
+    'submittedtimestampiso',
     'source',
     'status',
     'createdat',
@@ -311,16 +388,16 @@ export function normalizeRegistrationSubCategory(rawSub, textHint = '') {
     if (clean === 'all_states' || clean === 'registrations' || clean === 'registration' || clean === 'licenses') {
       return 'all_states';
     }
-    if (clean === 'filing_notices' || clean === 'filing' || clean === 'notices' || clean === 'filings_notices') {
+    if (clean === 'filing_notices' || clean === 'filing' || clean === 'notices' || clean === 'filings_notices' || clean === 'filings & notices' || clean === 'filings') {
       return 'filing_notices';
     }
-    if (clean === 'insurance_registration' || clean === 'insurance' || clean === 'vehicle_insurance') {
+    if (clean === 'insurance_registration' || clean === 'insurance' || clean === 'vehicle_insurance' || clean === 'vehicle insurance') {
       return 'insurance_registration';
     }
-    if (clean === 'bank_loans' || clean === 'bank' || clean === 'loans' || clean === 'banking') {
+    if (clean === 'bank_loans' || clean === 'bank' || clean === 'loans' || clean === 'banking' || clean === 'bank & loans') {
       return 'bank_loans';
     }
-    if (clean === 'website' || clean === 'web' || clean === 'design' || clean === 'branding') {
+    if (clean === 'website' || clean === 'web' || clean === 'design' || clean === 'branding' || clean === 'website & design') {
       return 'website';
     }
   }
@@ -336,18 +413,34 @@ export function normalizeRegistrationSubCategory(rawSub, textHint = '') {
   return undefined;
 }
 
+const EXPLICIT_REG_CATEGORY_RE =
+  /^(registrations?|compliance|filings?(?:\s*(?:&|and)\s*notices?)?|notices?|vehicle\s*insurance|insurance|bank\s*(?:&|and)\s*loans?|website(?:\s*(?:&|and)\s*(?:design|branding))?|tax(?:\s*filings?)?|licenses?)$/i;
+const EXPLICIT_LEGAL_CATEGORY_RE =
+  /^(legal|agreements?(?:\s*(?:&|and)\s*affidavits?)?|affidavits?(?:\s*(?:&|and)\s*legal\s*formats?)?|rent\s*(?:&|and)\s*property|personal\s*(?:&|and)\s*student|student\s*affidavits?|business\s*agreements?|creator\s*(?:&|and)\s*digital|noc)$/i;
+
 export function classifyOrderCategoryAndSubCategory(source = {}) {
   const raw = source?.rawPayload || {};
   const orig = raw?.originalReceivedPayload || {};
+  const rawFormData = raw?.formData || orig?.formData || {};
+  const overview = source?.submissionOverview || raw?.submissionOverview || orig?.submissionOverview || {};
 
-  const combinedTitleText = [
+  const titleCandidates = [
     source.formName,
     source.docType,
     source.documentTitle,
+    source.docTitle,
     source.serviceName,
     source.serviceTitle,
+    source.service,
     source.formType,
     source.documentType,
+    source.selectedForm,
+    source.selectedService,
+    source.selectedAgreement,
+    source.agreementName,
+    source.subCategory,
+    source.subject,
+    source.topic,
     source.legalData?.documentTitle,
     source.legalData?.documentType,
     source.registrationData?.serviceTitle,
@@ -355,24 +448,89 @@ export function classifyOrderCategoryAndSubCategory(source = {}) {
     raw.formName,
     raw.docType,
     raw.documentTitle,
+    raw.docTitle,
     raw.serviceName,
     raw.serviceTitle,
+    raw.service,
+    raw.selectedForm,
+    raw.selectedService,
+    raw.selectedAgreement,
+    raw.agreementName,
+    raw.subCategory,
+    raw.subject,
+    raw.topic,
+    rawFormData.formName,
+    rawFormData.docType,
+    rawFormData.documentTitle,
+    rawFormData.serviceName,
+    rawFormData.serviceTitle,
+    rawFormData.service,
+    rawFormData.selectedForm,
+    rawFormData.selectedService,
+    rawFormData.selectedAgreement,
+    overview.documentTitle,
+    overview.subCategory,
     orig.formName,
-    orig.serviceName
+    orig.docType,
+    orig.documentTitle,
+    orig.serviceName,
+    orig.serviceTitle,
+    orig.service,
+    orig.selectedForm,
+    orig.selectedService,
+    orig.subCategory
+  ]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .map((v) =>
+      v
+        .replace(/\(\s*1[\s-]*hour(?:s|e)?\s*(?:call|callback|call\s*back|request)\s*\)/gi, '')
+        .replace(/\(\s*quick\s*request\s*\)/gi, '')
+        .trim()
+    )
+    .filter(Boolean);
+
+  const combinedTitleText = titleCandidates.join(' | ');
+
+  const requestTypeText = [
+    source.requestType,
+    raw.requestType,
+    orig.requestType,
+    overview.requestType
   ]
     .filter((v) => typeof v === 'string' && v.trim())
     .join(' | ');
 
-  const explicitCategory = String(
-    source.category || raw.category || orig.category || ''
-  )
-    .trim()
-    .toLowerCase();
+  const payloadCategoryCandidates = [
+    raw.mainCategory,
+    raw.category,
+    raw.categoryLabel,
+    overview.mainCategory,
+    orig.mainCategory,
+    orig.category,
+    source.mainCategory,
+    source.categoryLabel,
+    source.category
+  ]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .map((v) => v.trim());
+
+  const hasExplicitRegCategory = payloadCategoryCandidates.some((c) => EXPLICIT_REG_CATEGORY_RE.test(c));
+  const hasExplicitLegalCategory = payloadCategoryCandidates.some((c) => EXPLICIT_LEGAL_CATEGORY_RE.test(c));
+
+  const requestTypeIsReg =
+    /\(\s*registration\s*\)/i.test(requestTypeText) ||
+    /\b(registration|insurance|tax\s*\/\s*compliance|notice\s*handling|bank\s*loan|website\s*&\s*digital)\s*request\b/i.test(
+      requestTypeText
+    );
+  const requestTypeIsLegal =
+    /\(\s*agreement\s*\/?\s*affidavit\s*\)/i.test(requestTypeText) ||
+    /\(\s*legal\s*\)/i.test(requestTypeText) ||
+    /\b(affidavit|legal\s*agreement|rent\s*\/\s*lease|commercial\s*noc|noc)\s*request\b/i.test(requestTypeText);
 
   const matchesLegalTitle = LEGAL_TITLE_PATTERNS.some((re) => re.test(combinedTitleText));
   const matchedRegSub = normalizeRegistrationSubCategory(
     source.subCategory || raw.subCategory || orig.subCategory,
-    combinedTitleText
+    `${combinedTitleText} | ${payloadCategoryCandidates.join(' | ')}`
   );
 
   const hasExplicitRegKeyword = REGISTRATION_SUBCATEGORY_RULES.some((rule) =>
@@ -380,20 +538,26 @@ export function classifyOrderCategoryAndSubCategory(source = {}) {
   );
 
   let category = 'legal';
-  if (explicitCategory === 'registration' || explicitCategory === 'compliance') {
-    category = 'registration';
-  } else if (matchesLegalTitle) {
+  if (matchesLegalTitle && !requestTypeIsReg) {
     category = 'legal';
-  } else if (hasExplicitRegKeyword || (source.registrationData && !source.legalData)) {
+  } else if (
+    requestTypeIsReg ||
+    hasExplicitRegCategory ||
+    hasExplicitRegKeyword ||
+    (source.registrationData && !source.legalData)
+  ) {
     category = 'registration';
-  } else if (explicitCategory === 'legal') {
+  } else if (requestTypeIsLegal || hasExplicitLegalCategory || source.legalData) {
     category = 'legal';
   }
 
   let subCategory =
     source.subCategory || raw.subCategory || orig.subCategory || undefined;
   if (category === 'registration') {
-    subCategory = matchedRegSub || normalizeRegistrationSubCategory(subCategory, combinedTitleText) || 'all_states';
+    subCategory =
+      matchedRegSub ||
+      normalizeRegistrationSubCategory(subCategory, `${combinedTitleText} | ${payloadCategoryCandidates.join(' | ')}`) ||
+      'all_states';
   }
 
   return {
@@ -413,47 +577,17 @@ function collectExtraFieldEntries(obj, outMap) {
   }
 }
 
-export function classifySubmissionKind(order = {}) {
-  const raw = order?.rawPayload || {};
-  const orig = raw?.originalReceivedPayload || {};
+const CALLBACK_TEXT_RE =
+  /1[\s-]*hour(?:s|e)?\s*(?:call|callback|call\s*back|request)|\b(?:1[\s-]*hr|one[\s-]*hour)\s*(?:call|callback|request)|\bquick[\s-]*callback\b|\bcallback[\s-]*request\b/i;
 
-  // 1. Check explicit flags sent from Website 1 or stored on order
-  const explicitStrings = [
-    order.submissionKind,
-    order.submissionType,
-    order.submissionMode,
-    order.requestType,
-    order.entryType,
-    order.leadMode,
-    order.formMode,
-    raw.submissionKind,
-    raw.submissionType,
-    raw.submissionMode,
-    raw.requestType,
-    raw.entryType,
-    raw.leadMode,
-    raw.formMode,
-    orig.submissionKind,
-    orig.submissionType,
-    orig.submissionMode,
-    orig.requestType,
-    orig.entryType
-  ]
-    .filter((v) => typeof v === 'string' && v.trim())
-    .map((v) => v.trim().toLowerCase());
+const EXACT_REQUEST_FLAG_RE =
+  /^(request|quick[_\s-]*request|request[_\s-]*only|lead[_\s-]*request|callback|call[_\s-]*back|short[_\s-]*request|simple[_\s-]*request)$/i;
 
-  for (const flag of explicitStrings) {
-    if (
-      /^(request|quick[_\s-]*request|request[_\s-]*only|lead[_\s-]*request|callback|call[_\s-]*back|short[_\s-]*request|simple[_\s-]*request)$/i.test(
-        flag
-      )
-    ) {
-      return 'request';
-    }
-    if (/^(form|full[_\s-]*form|complete[_\s-]*form|normal[_\s-]*form|detailed[_\s-]*form|wizard)$/i.test(flag)) {
-      return 'form';
-    }
-  }
+const EXACT_FORM_FLAG_RE =
+  /^(form|full[_\s-]*form|complete[_\s-]*form|normal[_\s-]*form|detailed[_\s-]*form|wizard)$/i;
+
+function isCallbackRequestLike(order, raw, orig) {
+  const overview = order.submissionOverview || raw.submissionOverview || orig.submissionOverview || {};
 
   const boolRequestFlags = [
     order.isRequest,
@@ -469,62 +603,128 @@ export function classifySubmissionKind(order = {}) {
     orig.quickRequest,
     orig.callbackRequest
   ];
-  if (boolRequestFlags.some((b) => b === true)) return 'request';
-  if (order.isFullForm === true || raw.isFullForm === true || orig.isFullForm === true) {
-    return 'form';
+  if (boolRequestFlags.some((b) => b === true)) return true;
+
+  const flagStrings = [
+    order.submissionType,
+    order.submissionMode,
+    order.requestType,
+    order.entryType,
+    order.leadMode,
+    order.formMode,
+    order.deliveryType,
+    raw.submissionType,
+    raw.submissionMode,
+    raw.requestType,
+    raw.entryType,
+    raw.leadMode,
+    raw.formMode,
+    raw.deliveryType,
+    raw.totalPrice,
+    orig.submissionType,
+    orig.submissionMode,
+    orig.requestType,
+    orig.entryType,
+    orig.deliveryType,
+    orig.totalPrice,
+    overview.requestType,
+    order.formName,
+    raw.formName,
+    orig.formName
+  ].filter((v) => typeof v === 'string' && v.trim());
+
+  for (const s of flagStrings) {
+    if (CALLBACK_TEXT_RE.test(s) || EXACT_REQUEST_FLAG_RE.test(s.trim())) {
+      return true;
+    }
   }
 
-  // 2. Structural evidence of a Full Form submission
+  const rawSections = raw.sections || orig.sections;
+  if (Array.isArray(rawSections) && rawSections.length === 1) {
+    const secTitle = String(rawSections[0]?.sectionTitle || rawSections[0]?.title || '');
+    if (CALLBACK_TEXT_RE.test(secTitle)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function classifySubmissionKind(order = {}) {
+  const raw = order?.rawPayload || {};
+  const orig = raw?.originalReceivedPayload || {};
+
   const legalData = order.legalData || {};
   const regData = order.registrationData || {};
 
-  if (order.stampData?.verified) return 'form';
-  if (Array.isArray(order.uploadedFiles) && order.uploadedFiles.length > 0) return 'form';
-  if (Array.isArray(order.mediaUrls) && order.mediaUrls.length > 0) return 'form';
-  if (isFilledVal(order.photoUrl)) return 'form';
-
-  // Full legal clauses, second party, property, affidavit, or witness data
-  if (Array.isArray(legalData.clauses) && legalData.clauses.length > 0) return 'form';
-  if (legalData.party2 && typeof legalData.party2 === 'object' && isFilledVal(legalData.party2)) return 'form';
-  if (legalData.propertyDetails && typeof legalData.propertyDetails === 'object' && isFilledVal(legalData.propertyDetails)) {
-    return 'form';
-  }
-  if (legalData.affidavitDetails && typeof legalData.affidavitDetails === 'object' && isFilledVal(legalData.affidavitDetails)) {
-    return 'form';
-  }
-  if (Array.isArray(legalData.witnesses) && legalData.witnesses.length > 0) return 'form';
+  // Structural evidence of a Full Form submission
+  const hasFullFormExplicitFlag =
+    order.isFullForm === true ||
+    raw.isFullForm === true ||
+    orig.isFullForm === true ||
+    [
+      order.submissionType,
+      order.submissionMode,
+      order.entryType,
+      order.leadMode,
+      order.formMode,
+      raw.submissionType,
+      raw.submissionMode,
+      raw.entryType,
+      raw.leadMode,
+      raw.formMode,
+      orig.submissionType,
+      orig.submissionMode,
+      orig.entryType
+    ].some((v) => typeof v === 'string' && EXACT_FORM_FLAG_RE.test(v.trim()));
 
   const p1 = legalData.party1 || raw.party1 || {};
-  if (
-    isFilledVal(p1.relativeName) ||
-    isFilledVal(p1.fatherName) ||
-    isFilledVal(p1.age) ||
-    isFilledVal(p1.pan) ||
-    isFilledVal(p1.aadhaarLast4) ||
-    isFilledVal(p1.entityType) ||
-    isFilledVal(p1.poaHolderName)
-  ) {
-    return 'form';
-  }
-  if (isFilledVal(order.stampDutyPaidBy)) return 'form';
+  const hasRichLegalFormData = Boolean(
+    order.stampData?.verified ||
+      (Array.isArray(order.uploadedFiles) && order.uploadedFiles.length > 0) ||
+      (Array.isArray(order.mediaUrls) && order.mediaUrls.length > 0) ||
+      isFilledVal(order.photoUrl) ||
+      (Array.isArray(legalData.clauses) && legalData.clauses.length > 0) ||
+      (legalData.party2 && typeof legalData.party2 === 'object' && isFilledVal(legalData.party2)) ||
+      (legalData.propertyDetails && typeof legalData.propertyDetails === 'object' && isFilledVal(legalData.propertyDetails)) ||
+      (legalData.affidavitDetails && typeof legalData.affidavitDetails === 'object' && isFilledVal(legalData.affidavitDetails)) ||
+      (Array.isArray(legalData.witnesses) && legalData.witnesses.length > 0) ||
+      isFilledVal(p1.relativeName) ||
+      isFilledVal(p1.fatherName) ||
+      isFilledVal(p1.age) ||
+      isFilledVal(p1.pan) ||
+      isFilledVal(p1.aadhaarLast4) ||
+      isFilledVal(p1.entityType) ||
+      isFilledVal(p1.poaHolderName) ||
+      isFilledVal(order.stampDutyPaidBy)
+  );
 
-  // Full Registration form fields
-  if (
+  const hasRichRegFormData = Boolean(
     isFilledVal(regData.panNumber) ||
-    isFilledVal(regData.aadhaarNumber) ||
-    isFilledVal(regData.businessName) ||
-    isFilledVal(regData.businessAddress) ||
-    isFilledVal(regData.annualTurnover) ||
-    isFilledVal(regData.taxYearOrAssessmentYear) ||
-    isFilledVal(regData.filingAckNumber) ||
-    isFilledVal(regData.bankDetails) ||
-    isFilledVal(regData.vehicleDetails) ||
-    (Array.isArray(regData.documentChecklist) && regData.documentChecklist.length > 0)
-  ) {
+      isFilledVal(regData.aadhaarNumber) ||
+      isFilledVal(regData.businessName) ||
+      isFilledVal(regData.businessAddress) ||
+      isFilledVal(regData.annualTurnover) ||
+      isFilledVal(regData.taxYearOrAssessmentYear) ||
+      isFilledVal(regData.filingAckNumber) ||
+      isFilledVal(regData.bankDetails) ||
+      isFilledVal(regData.vehicleDetails) ||
+      (Array.isArray(regData.documentChecklist) && regData.documentChecklist.length > 0)
+  );
+
+  const hasStrongFullFormEvidence = hasFullFormExplicitFlag || hasRichLegalFormData || hasRichRegFormData;
+
+  // 1. 1-Hour Callback / Quick Request takes precedence unless undeniable full-form data exists
+  if (isCallbackRequestLike(order, raw, orig) && !hasStrongFullFormEvidence) {
+    return 'request';
+  }
+
+  // 2. Undeniable Full Form evidence
+  if (hasStrongFullFormEvidence) {
     return 'form';
   }
 
-  // Blocks / structuredBlocks / qaDocument rich inspection
+  // 3. Blocks / structuredBlocks / qaDocument / sections rich inspection
   const extraNonBasic = new Map();
   const blocksObj =
     (raw.Blocks && typeof raw.Blocks === 'object' && !Array.isArray(raw.Blocks) ? raw.Blocks : null) ||
@@ -564,10 +764,12 @@ export function classifySubmissionKind(order = {}) {
     }
   }
 
-  const qaSections = raw.qaDocument?.sections || orig.qaDocument?.sections;
-  if (Array.isArray(qaSections)) {
-    for (const sec of qaSections) {
+  const inspectSectionList = (secList) => {
+    if (!Array.isArray(secList)) return;
+    for (const sec of secList) {
       if (!sec || typeof sec !== 'object') continue;
+      const secTitle = String(sec.sectionTitle || sec.title || '');
+      if (CALLBACK_TEXT_RE.test(secTitle)) continue;
       const items = sec.fields || sec.items || sec.questions || [];
       if (Array.isArray(items)) {
         for (const item of items) {
@@ -580,7 +782,10 @@ export function classifySubmissionKind(order = {}) {
         }
       }
     }
-  }
+  };
+
+  inspectSectionList(raw.qaDocument?.sections || orig.qaDocument?.sections);
+  inspectSectionList(raw.sections || orig.sections);
 
   for (const container of [
     raw,
@@ -596,9 +801,18 @@ export function classifySubmissionKind(order = {}) {
     collectExtraFieldEntries(container, extraNonBasic);
   }
 
-  // If 2 or more custom form-specific fields exist beyond identity/contact/address/formName -> Form
+  // If 2 or more custom form-specific fields exist beyond identity/contact/address/callback metadata -> Form
   if (extraNonBasic.size >= 2) {
     return 'form';
+  }
+
+  // 4. Fallback to explicit submissionKind stored on the order
+  const fallbackKinds = [order.submissionKind, raw.submissionKind, orig.submissionKind];
+  for (const fk of fallbackKinds) {
+    if (typeof fk === 'string') {
+      const clean = fk.trim().toLowerCase();
+      if (clean === 'request' || clean === 'form') return clean;
+    }
   }
 
   return 'request';

@@ -232,10 +232,14 @@ export interface Order {
     provider: string;
     status?: 'prepared' | 'sent' | 'pending' | 'completed' | 'signed' | 'failed' | 'expired';
     rawStatus?: string;
+    isSandbox?: boolean;
     groupId?: string;
     requestId?: string;
     signingUrl?: string;
     signedPdfUrl?: string;
+    signedPdfArchivedUrl?: string;
+    signedPdfArchivedAt?: string;
+    signedPdfBackupBase64?: string;
     idempotencyKey?: string;
     signerName?: string;
     signerEmail?: string;

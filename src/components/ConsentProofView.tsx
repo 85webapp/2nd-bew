@@ -37,13 +37,30 @@ import {
   AlertCircle
 } from 'lucide-react';
 
-export const ConsentProofView: React.FC = () => {
+interface ConsentProofViewProps {
+  selectedProof?: ConsentProofRecord | null;
+  onSelectProof?: (proof: ConsentProofRecord | null) => void;
+}
+
+export const ConsentProofView: React.FC<ConsentProofViewProps> = ({
+  selectedProof: controlledSelectedProof,
+  onSelectProof
+}) => {
   const [proofs, setProofs] = useState<ConsentProofRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [configured, setConfigured] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [selectedProof, setSelectedProof] = useState<ConsentProofRecord | null>(null);
+  const [internalSelectedProof, setInternalSelectedProof] = useState<ConsentProofRecord | null>(null);
+  const selectedProof =
+    controlledSelectedProof !== undefined ? controlledSelectedProof : internalSelectedProof;
+  const setSelectedProof = (proof: ConsentProofRecord | null) => {
+    if (onSelectProof) {
+      onSelectProof(proof);
+    } else {
+      setInternalSelectedProof(proof);
+    }
+  };
   const [isDownloadingPdf, setIsDownloadingPdf] = useState<boolean>(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
   const [showRawJson, setShowRawJson] = useState<boolean>(false);

@@ -25,6 +25,10 @@
       "destination": "/api/esign?action=render-pdf"
     },
     {
+      "source": "/api/documents/download-signed",
+      "destination": "/api/esign?action=download-signed"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/$1"
     },

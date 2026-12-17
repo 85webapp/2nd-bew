@@ -1030,7 +1030,10 @@ export function mapNeonOrderRowToOrder(r) {
     signatureVerified: Boolean(p.hmacVerified ?? true)
   };
 
-  preliminaryOrder.submissionKind = p.submissionKind || classifySubmissionKind(preliminaryOrder);
+  preliminaryOrder.submissionKind = classifySubmissionKind({
+    ...preliminaryOrder,
+    submissionKind: p.submissionKind
+  });
   return preliminaryOrder;
 }
 

@@ -51,6 +51,7 @@ import {
 import {
   getApiSathiConfig,
   isValidHttpUrl,
+  isPlaceholderExampleUrl,
   sanitizeBase64Pdf,
   countPdfPagesFromBase64,
   normalizeSignersInput,
@@ -59,7 +60,10 @@ import {
   fetchApiSathiEsignStatus,
   verifyApiSathiWebhookSignature,
   markAndCheckWebhookEventMemory,
-  applyEsignWebhookToOrder
+  applyEsignWebhookToOrder,
+  archiveSignedPdfFromUrl,
+  resolveSignedPdfBufferForOrder,
+  computeMultiSignerProgress
 } from './api/_apisathiEsign.js';
 import { doesOrderMatchEsignKeys } from './api/_orderDbHelper.js';
 
@@ -761,8 +765,18 @@ async function handleRenderPdf(req: Request, res: Response) {
         stampImageBase64: useOverlay ? (effectiveOrder.stampData?.scanUrl || effectiveOrder.stampData?.eStampPaperUrl) : undefined
       }
     );
+    const dispositionParam = String(req.query?.disposition || req.body?.disposition || '').trim().toLowerCase();
+    const dispositionType = dispositionParam === 'attachment' ? 'attachment' : 'inline';
+    const safeBaseName = String(effectiveOrder.formName || 'Legal_Document')
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 60) || 'Legal_Document';
+    const safeId = String(orderId || 'CTC').replace(/[^a-zA-Z0-9_-]+/g, '_');
+
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="Legal_Document_${orderId || 'CTC'}.pdf"`);
+    res.setHeader('Content-Disposition', `${dispositionType}; filename="${safeBaseName}_${safeId}.pdf"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
     res.send(pdfBuffer);
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -2139,7 +2153,25 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
       warning = neonRes.error.message;
       console.warn('[GET /api/orders] Neon PostgreSQL read issue:', warning);
     }
-    const allOrders = sortOrdersDesc(Array.from(orderMap.values()));
+    const allOrders = sortOrdersDesc(Array.from(orderMap.values())).map((ord) => {
+      if (!ord?.esignStatus?.signedPdfBackupBase64 && !ord?.rawPayload?.esignStatus?.signedPdfBackupBase64) return ord;
+      const cleanEs = ord.esignStatus
+        ? (() => {
+            const { signedPdfBackupBase64: _drop, ...rest } = ord.esignStatus;
+            return rest;
+          })()
+        : ord.esignStatus;
+      const cleanRaw = ord.rawPayload?.esignStatus?.signedPdfBackupBase64
+        ? {
+            ...ord.rawPayload,
+            esignStatus: (() => {
+              const { signedPdfBackupBase64: _drop, ...rest } = ord.rawPayload.esignStatus;
+              return rest;
+            })()
+          }
+        : ord.rawPayload;
+      return { ...ord, esignStatus: cleanEs, rawPayload: cleanRaw };
+    });
     return res.json({
       success: true,
       configured: true,
@@ -2242,7 +2274,10 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
         source: r.source || p.source || existing?.source || 'Website A',
         signatureVerified: existing?.signatureVerified ?? Boolean(p.hmacVerified ?? true)
       };
-      mappedOrder.submissionKind = p.submissionKind || existing?.submissionKind || classifySubmissionKind(mappedOrder);
+      mappedOrder.submissionKind = classifySubmissionKind({
+        ...mappedOrder,
+        submissionKind: p.submissionKind || existing?.submissionKind
+      });
       orderMap.set(resolvedId, mappedOrder);
     });
     warning = null;
@@ -2269,13 +2304,31 @@ const handlePutOrder = async (req: Request, res: Response) => {
   }
 
   const cleanIncoming = stripEncryptedGarbageServer(incomingOrder);
+  const existingIdx = activeOrdersStore.findIndex((o) => o.id === orderId);
+  const prevStored = existingIdx >= 0 ? activeOrdersStore[existingIdx] : null;
+  const mergedEsignStatus = cleanIncoming.esignStatus || prevStored?.esignStatus
+    ? {
+        ...(prevStored?.esignStatus || {}),
+        ...(cleanIncoming.esignStatus || {}),
+        ...(prevStored?.esignStatus?.signedPdfBackupBase64 && !cleanIncoming.esignStatus?.signedPdfBackupBase64
+          ? { signedPdfBackupBase64: prevStored.esignStatus.signedPdfBackupBase64 }
+          : {}),
+        ...(prevStored?.esignStatus?.signedPdfArchivedUrl && !cleanIncoming.esignStatus?.signedPdfArchivedUrl
+          ? { signedPdfArchivedUrl: prevStored.esignStatus.signedPdfArchivedUrl }
+          : {}),
+        ...(prevStored?.esignStatus?.signedPdfArchivedAt && !cleanIncoming.esignStatus?.signedPdfArchivedAt
+          ? { signedPdfArchivedAt: prevStored.esignStatus.signedPdfArchivedAt }
+          : {})
+      }
+    : undefined;
+
   const updatedOrder = {
     ...cleanIncoming,
+    ...(mergedEsignStatus ? { esignStatus: mergedEsignStatus } : {}),
     id: orderId,
     updatedAt: new Date().toISOString()
   };
 
-  const existingIdx = activeOrdersStore.findIndex((o) => o.id === orderId);
   if (existingIdx >= 0) {
     activeOrdersStore[existingIdx] = updatedOrder;
   } else {
@@ -2283,9 +2336,18 @@ const handlePutOrder = async (req: Request, res: Response) => {
   }
 
   const supaRes = await saveOrderToSupabase(updatedOrder);
+  const responseOrder = updatedOrder?.esignStatus?.signedPdfBackupBase64
+    ? {
+        ...updatedOrder,
+        esignStatus: (() => {
+          const { signedPdfBackupBase64: _drop, ...rest } = updatedOrder.esignStatus;
+          return rest;
+        })()
+      }
+    : updatedOrder;
   return res.json({
     success: true,
-    order: updatedOrder,
+    order: responseOrder,
     supabaseSaved: supaRes.saved,
     supabaseError: supaRes.error || null
   });
@@ -3117,22 +3179,27 @@ async function handleSendToEsign(req: Request, res: Response) {
     }
 
     const existingStatus = existingOrder?.esignStatus?.status;
+    const existingIsSandbox = Boolean(
+      existingOrder?.esignStatus?.isSandbox || isPlaceholderExampleUrl(existingOrder?.esignStatus?.signingUrl)
+    );
     if (
       !forceResend &&
       (existingStatus === 'sent' || existingStatus === 'completed') &&
       existingOrder?.esignStatus?.signingUrl
     ) {
+      const effectiveExistingStatus = existingIsSandbox && existingStatus === 'completed' ? 'sent' : existingStatus;
       return res.status(409).json({
         success: false,
         alreadySent: true,
+        isSandbox: existingIsSandbox,
         error:
-          existingStatus === 'completed'
+          effectiveExistingStatus === 'completed'
             ? 'Document has already been e-Signed.'
             : 'e-Sign link has already been generated for this form.',
         signing_url: existingOrder.esignStatus.signingUrl,
         group_id: existingOrder.esignStatus.groupId,
         request_id: existingOrder.esignStatus.requestId,
-        status: existingStatus,
+        status: effectiveExistingStatus,
         order: existingOrder
       });
     }
@@ -3215,7 +3282,8 @@ async function handleSendToEsign(req: Request, res: Response) {
     }
 
     const nowIso = new Date().toISOString();
-    const mappedStatus = gatewayRes.normalizedStatus === 'completed' ? 'completed' : 'sent';
+    const isSandbox = Boolean(gatewayRes.isSandbox || isPlaceholderExampleUrl(gatewayRes.signing_url));
+    const mappedStatus = 'sent';
     const nextEsignStatus = {
       provider: 'API Sathi Aadhaar e-Sign',
       transactionId: gatewayRes.group_id || gatewayRes.request_id || gatewayRes.idempotencyKey,
@@ -3225,6 +3293,7 @@ async function handleSendToEsign(req: Request, res: Response) {
       idempotencyKey: gatewayRes.idempotencyKey,
       status: mappedStatus,
       rawStatus: gatewayRes.rawStatus || 'SENT',
+      isSandbox,
       signerName: normalizedSigners[0]?.signer_name,
       signerEmail: normalizedSigners[0]?.signer_email,
       signerPhone: normalizedSigners[0]?.signer_phone_number,
@@ -3232,8 +3301,8 @@ async function handleSendToEsign(req: Request, res: Response) {
       sentAt: nowIso,
       initiatedAt: nowIso,
       lastCheckedAt: nowIso,
-      party1Signed: mappedStatus === 'completed' ? true : Boolean(existingOrder?.esignStatus?.party1Signed),
-      party2Signed: Boolean(existingOrder?.esignStatus?.party2Signed),
+      party1Signed: false,
+      party2Signed: false,
       processedEventIds: Array.isArray(existingOrder?.esignStatus?.processedEventIds)
         ? existingOrder.esignStatus.processedEventIds
         : []
@@ -3243,7 +3312,7 @@ async function handleSendToEsign(req: Request, res: Response) {
       ? {
           ...existingOrder,
           id: existingOrder.id || orderId,
-          status: mappedStatus === 'completed' ? 'completed' : 'esign_ready',
+          status: 'esign_ready',
           esignStatus: nextEsignStatus,
           updatedAt: nowIso
         }
@@ -3258,13 +3327,15 @@ async function handleSendToEsign(req: Request, res: Response) {
         timestamp: nowIso,
         orderId: updatedOrder.id,
         type: 'esign_sent',
-        message: `e-Sign request created via API Sathi (Group: ${gatewayRes.group_id || 'N/A'}).`,
+        message: `e-Sign request created via API Sathi (${isSandbox ? 'Sandbox' : 'Live'}, Group: ${gatewayRes.group_id || 'N/A'}).`,
         status: 'success'
       });
     }
 
     return res.json({
       success: true,
+      isSandbox,
+      environment: isSandbox ? 'sandbox' : 'live',
       signing_url: gatewayRes.signing_url,
       group_id: gatewayRes.group_id,
       request_id: gatewayRes.request_id,
@@ -3346,29 +3417,38 @@ app.post('/api/esign-webhook', async (req: Request, res: Response) => {
     }
 
     let updatedOrder = applied.order;
-    if (applied.nextStatus === 'completed' && !applied.signedPdfUrl && cfg.apiKey) {
+    if (!applied.isSandbox && cfg.apiKey) {
+      let targetSignedUrl = applied.signedPdfUrl;
       const lookupReqId =
         requestId ||
         updatedOrder.esignStatus?.requestId ||
         updatedOrder.esignStatus?.requests?.[0]?.request_id;
-      if (lookupReqId) {
+      if (applied.nextStatus === 'completed' && !targetSignedUrl && lookupReqId) {
         const statusRes = await fetchApiSathiEsignStatus(lookupReqId).catch(() => null);
-        if (statusRes?.ok && statusRes.signedPdfUrl) {
-          updatedOrder = {
-            ...updatedOrder,
-            esignStatus: {
-              ...updatedOrder.esignStatus,
-              signedPdfUrl: statusRes.signedPdfUrl,
-              requests: Array.isArray(updatedOrder.esignStatus?.requests)
-                ? updatedOrder.esignStatus.requests.map((r: any) =>
-                    r.request_id === lookupReqId
-                      ? { ...r, signed_document_url: statusRes.signedPdfUrl, status: statusRes.rawStatus || 'COMPLETED' }
-                      : r
-                  )
-                : updatedOrder.esignStatus?.requests
-            }
-          };
+        if (statusRes?.ok && !statusRes.isSandbox && statusRes.signedPdfUrl) {
+          targetSignedUrl = statusRes.signedPdfUrl;
         }
+      }
+      if (targetSignedUrl) {
+        const archived = await archiveSignedPdfFromUrl(targetSignedUrl, updatedOrder.id).catch(() => null);
+        const permanentUrl = archived?.archivedUrl || targetSignedUrl;
+        updatedOrder = {
+          ...updatedOrder,
+          esignStatus: {
+            ...updatedOrder.esignStatus,
+            signedPdfUrl: permanentUrl,
+            ...(archived?.archivedUrl ? { signedPdfArchivedUrl: archived.archivedUrl } : {}),
+            ...(archived?.signedPdfBackupBase64 ? { signedPdfBackupBase64: archived.signedPdfBackupBase64 } : {}),
+            ...(archived?.archivedAt ? { signedPdfArchivedAt: archived.archivedAt } : {}),
+            requests: Array.isArray(updatedOrder.esignStatus?.requests)
+              ? updatedOrder.esignStatus.requests.map((r: any) =>
+                  r.request_id === lookupReqId
+                    ? { ...r, signed_document_url: permanentUrl, status: 'COMPLETED' }
+                    : r
+                )
+              : updatedOrder.esignStatus?.requests
+          }
+        };
       }
     }
 
@@ -3437,43 +3517,97 @@ async function handleEsignStatus(req: Request, res: Response) {
     }
 
     const nowIso = new Date().toISOString();
+    const isSandbox = Boolean(
+      statusRes.isSandbox ||
+        order?.esignStatus?.isSandbox ||
+        isPlaceholderExampleUrl(order?.esignStatus?.signingUrl) ||
+        isPlaceholderExampleUrl(statusRes.signingUrl) ||
+        isPlaceholderExampleUrl(statusRes.signedPdfUrl)
+    );
+    const rawNextStatus =
+      isSandbox && statusRes.normalizedStatus === 'completed'
+        ? 'sent'
+        : statusRes.normalizedStatus;
+    let safeSignedPdfUrl =
+      !isSandbox && statusRes.signedPdfUrl && !isPlaceholderExampleUrl(statusRes.signedPdfUrl)
+        ? statusRes.signedPdfUrl
+        : undefined;
+
+    let archivedInfo: any = null;
+    if (!isSandbox && safeSignedPdfUrl) {
+      archivedInfo = await archiveSignedPdfFromUrl(safeSignedPdfUrl, order?.id || orderId).catch(() => null);
+      if (archivedInfo?.ok && archivedInfo.archivedUrl) {
+        safeSignedPdfUrl = archivedInfo.archivedUrl;
+      }
+    }
+
+    let nextStatus = rawNextStatus;
     let updatedOrder = order;
     if (order && order.id) {
-      const nextStatus = statusRes.normalizedStatus;
-      const isCompleted = nextStatus === 'completed';
-      const isFailed = nextStatus === 'failed' || nextStatus === 'expired';
+      const isFailed = rawNextStatus === 'failed' || rawNextStatus === 'expired';
       const prevRequests = Array.isArray(order.esignStatus?.requests) ? order.esignStatus.requests : [];
       const updatedRequests = prevRequests.map((r: any) =>
         r.request_id === targetReqId
           ? {
               ...r,
               status: statusRes.rawStatus || r.status,
-              ...(statusRes.signedPdfUrl ? { signed_document_url: statusRes.signedPdfUrl } : {})
+              ...(safeSignedPdfUrl ? { signed_document_url: safeSignedPdfUrl } : {})
             }
           : r
       );
 
+      const progress = computeMultiSignerProgress(updatedRequests);
+      const allSignersCompleted =
+        updatedRequests.length > 1 ? progress.allSigned : rawNextStatus === 'completed';
+      const isCompleted = !isSandbox && allSignersCompleted;
+      if (!isSandbox && rawNextStatus === 'completed' && updatedRequests.length > 1 && !allSignersCompleted) {
+        nextStatus = 'pending';
+      }
+
+      const prevEsignStatus = order.esignStatus || {
+        provider: 'API Sathi Aadhaar e-Sign',
+        party1Signed: false,
+        party2Signed: false
+      };
+      const nextEsignObj: any = {
+        ...prevEsignStatus,
+        requestId: targetReqId,
+        status: nextStatus,
+        rawStatus: statusRes.rawStatus,
+        isSandbox,
+        ...(safeSignedPdfUrl ? { signedPdfUrl: safeSignedPdfUrl } : {}),
+        ...(archivedInfo?.archivedUrl ? { signedPdfArchivedUrl: archivedInfo.archivedUrl } : {}),
+        ...(archivedInfo?.signedPdfBackupBase64 ? { signedPdfBackupBase64: archivedInfo.signedPdfBackupBase64 } : {}),
+        ...(archivedInfo?.archivedAt ? { signedPdfArchivedAt: archivedInfo.archivedAt } : {}),
+        ...(isValidHttpUrl(statusRes.signingUrl) && !order.esignStatus?.signingUrl
+          ? { signingUrl: statusRes.signingUrl }
+          : {}),
+        ...(updatedRequests.length > 0 ? { requests: updatedRequests } : {}),
+        party1Signed:
+          !isSandbox &&
+          (progress.totalSigners > 0
+            ? progress.party1Signed
+            : isCompleted || Boolean(order.esignStatus?.party1Signed)),
+        party2Signed:
+          !isSandbox &&
+          (progress.totalSigners > 1
+            ? progress.party2Signed
+            : Boolean(order.esignStatus?.party2Signed)),
+        ...(isCompleted ? { completedAt: order.esignStatus?.completedAt || nowIso } : {}),
+        ...(isFailed ? { failedAt: order.esignStatus?.failedAt || nowIso } : {}),
+        lastCheckedAt: nowIso
+      };
+      if (isSandbox) {
+        delete nextEsignObj.completedAt;
+        delete nextEsignObj.signedPdfUrl;
+        delete nextEsignObj.signedPdfArchivedUrl;
+        delete nextEsignObj.signedPdfBackupBase64;
+      }
+
       updatedOrder = {
         ...order,
-        status: isCompleted ? 'completed' : order.status,
-        esignStatus: {
-          ...(order.esignStatus || {
-            provider: 'API Sathi Aadhaar e-Sign',
-            party1Signed: false,
-            party2Signed: false
-          }),
-          requestId: targetReqId,
-          status: nextStatus,
-          rawStatus: statusRes.rawStatus,
-          ...(isValidHttpUrl(statusRes.signedPdfUrl) ? { signedPdfUrl: statusRes.signedPdfUrl } : {}),
-          ...(isValidHttpUrl(statusRes.signingUrl) && !order.esignStatus?.signingUrl
-            ? { signingUrl: statusRes.signingUrl }
-            : {}),
-          ...(updatedRequests.length > 0 ? { requests: updatedRequests } : {}),
-          ...(isCompleted ? { completedAt: order.esignStatus?.completedAt || nowIso, party1Signed: true } : {}),
-          ...(isFailed ? { failedAt: order.esignStatus?.failedAt || nowIso } : {}),
-          lastCheckedAt: nowIso
-        },
+        status: isCompleted ? 'completed' : isSandbox && order.status === 'completed' ? 'esign_ready' : order.status,
+        esignStatus: nextEsignObj,
         updatedAt: nowIso
       };
 
@@ -3484,10 +3618,12 @@ async function handleEsignStatus(req: Request, res: Response) {
 
     return res.json({
       success: true,
+      isSandbox,
+      environment: isSandbox ? 'sandbox' : 'live',
       request_id: statusRes.request_id,
-      status: statusRes.normalizedStatus,
+      status: nextStatus,
       rawStatus: statusRes.rawStatus,
-      signedPdfUrl: statusRes.signedPdfUrl,
+      signedPdfUrl: safeSignedPdfUrl,
       signingUrl: statusRes.signingUrl,
       order: updatedOrder || undefined
     });
@@ -3501,6 +3637,56 @@ async function handleEsignStatus(req: Request, res: Response) {
 }
 
 app.post('/api/esign-status', handleEsignStatus);
+
+async function handleDownloadSignedPdf(req: Request, res: Response) {
+  try {
+    const orderId = String(req.query?.orderId || req.body?.orderId || req.body?.order?.id || '').trim();
+    const requestId = String(req.query?.requestId || req.body?.requestId || '').trim();
+    const dispositionParam = String(req.query?.disposition || req.body?.disposition || 'attachment').trim().toLowerCase();
+    const dispositionType = dispositionParam === 'inline' ? 'inline' : 'attachment';
+
+    let order = orderId || requestId ? await findOrderForEsignServer({ orderId, requestId }) : null;
+    if (!order && req.body?.order && typeof req.body.order === 'object') {
+      order = req.body.order;
+    }
+    if (!order) {
+      return res.status(404).json({ success: false, error: 'Completed order not found for signed PDF download.' });
+    }
+
+    const resolved = await resolveSignedPdfBufferForOrder(order, async (updated: any) => {
+      if (updated?.id) {
+        upsertOrderInMemoryStore(updated);
+        await saveOrderToSupabase(updated).catch(() => {});
+        broadcastOrderUpdatedSSE(updated);
+      }
+    });
+    if (!resolved.ok || !resolved.buffer) {
+      return res.status(resolved.statusCode || 404).json({
+        success: false,
+        error: resolved.error || 'Signed PDF is not available yet.'
+      });
+    }
+
+    const safeBaseName = String(order.formName || 'Signed_Document')
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 60) || 'Signed_Document';
+    const safeId = String(order.id || orderId || 'CTC').replace(/[^a-zA-Z0-9_-]+/g, '_');
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `${dispositionType}; filename="Signed_${safeBaseName}_${safeId}.pdf"`);
+    res.setHeader('Content-Length', String(resolved.buffer.length));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).send(resolved.buffer);
+  } catch (err: any) {
+    console.error('[download-signed] Unexpected error:', err?.message || 'Error');
+    return res.status(500).json({ success: false, error: 'Unable to download signed PDF.' });
+  }
+}
+
+app.get('/api/documents/download-signed', handleDownloadSignedPdf);
+app.post('/api/documents/download-signed', handleDownloadSignedPdf);
 
 // Unified /api/esign action dispatcher (mirrors Vercel /api/esign.js consolidated endpoint)
 app.all('/api/esign', async (req: Request, res: Response) => {
@@ -3519,9 +3705,15 @@ app.all('/api/esign', async (req: Request, res: Response) => {
     }
     return handleRenderPdf(req, res);
   }
+  if (action === 'download-signed') {
+    if (req.method !== 'GET' && req.method !== 'POST') {
+      return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+    }
+    return handleDownloadSignedPdf(req, res);
+  }
   return res.status(400).json({
     success: false,
-    error: 'Valid e-Sign action ("send", "status", or "render-pdf") is required.'
+    error: 'Valid e-Sign action ("send", "status", "render-pdf", or "download-signed") is required.'
   });
 });
 

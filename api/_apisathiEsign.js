@@ -58,6 +58,27 @@ export function isValidHttpUrl(val) {
   }
 }
 
+export function isPlaceholderExampleUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  try {
+    const host = new URL(rawUrl.trim()).hostname.toLowerCase();
+    return (
+      host === 'example.com' ||
+      host.endsWith('.example.com') ||
+      host === 'example.org' ||
+      host.endsWith('.example.org') ||
+      host === 'example.net' ||
+      host.endsWith('.example.net')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isApiSathiTestModeKey(apiKey) {
+  return String(apiKey || '').trim().toLowerCase().startsWith('test_');
+}
+
 export function sanitizeBase64Pdf(rawInput) {
   if (typeof rawInput !== 'string') return '';
   let trimmed = rawInput.trim();
@@ -184,7 +205,7 @@ export function extractApiSathiErrorInfo(parsedBody, httpStatus, secrets = []) {
   };
 }
 
-function normalizeSingleSignCoordinates(rawCoords, signerIndex, defaultPageNum) {
+function normalizeSingleSignCoordinates(rawCoords, signerIndex, defaultPageNum, totalSigners = 1) {
   if (Array.isArray(rawCoords) && rawCoords.length > 0) {
     const valid = rawCoords
       .filter((c) => c && typeof c === 'object')
@@ -193,7 +214,7 @@ function normalizeSingleSignCoordinates(rawCoords, signerIndex, defaultPageNum) 
         const y = Number(c.y_coord ?? c.y);
         const page = Math.max(1, Math.round(Number(c.page_num ?? c.page ?? defaultPageNum) || 1));
         return {
-          x_coord: Number.isFinite(x) ? x : (signerIndex % 2 === 0 ? 80 : 340),
+          x_coord: Number.isFinite(x) ? x : (signerIndex % 2 === 0 ? 70 : 340),
           y_coord: Number.isFinite(y) ? y : 100,
           page_num: page
         };
@@ -201,13 +222,23 @@ function normalizeSingleSignCoordinates(rawCoords, signerIndex, defaultPageNum) 
     if (valid.length > 0) return valid;
   }
 
-  // Default non-overlapping bottom signature block coordinates on target PDF page
+  // Non-overlapping A4 signature block coordinates:
+  // - 1 signer: bottom-left (70, 100)
+  // - 2 parties: left (70, 100) + right (340, 100)
+  // - 3-4 signers (e.g. 2 Parties + 2 Witnesses): row 0 at y=170 (parties), row 1 at y=75 (witnesses)
   const col = signerIndex % 2;
   const row = Math.floor(signerIndex / 2);
+  const yCoord =
+    totalSigners <= 2
+      ? 100
+      : row === 0
+        ? 170
+        : Math.max(60, 170 - row * 95);
+
   return [
     {
-      x_coord: col === 0 ? 80 : 340,
-      y_coord: Math.max(60, 100 + row * 90),
+      x_coord: col === 0 ? 70 : 340,
+      y_coord: yCoord,
       page_num: Math.max(1, Math.round(Number(defaultPageNum) || 1))
     }
   ];
@@ -245,7 +276,8 @@ export function normalizeSignersInput(signersInput, fallbackSigner, options = {}
     const signCoordinates = normalizeSingleSignCoordinates(
       item.sign_coordinates || item.signCoordinates,
       normalized.length,
-      defaultPageNum
+      defaultPageNum,
+      rawList.length
     );
 
     const entry = {
@@ -328,6 +360,7 @@ export function buildApiSathiCreatePayload({ documentName, pdfBase64, signers, d
   const finalName = /\.pdf$/i.test(cleanNameBase) ? cleanNameBase : `${cleanNameBase}.pdf`;
   const cleanData = sanitizeBase64Pdf(pdfBase64);
 
+  const totalSigners = Array.isArray(signers) ? signers.length : 1;
   const sanitizedSigners = (Array.isArray(signers) ? signers : []).map((s, idx) => ({
     signer_name: String(s.signer_name || '').trim(),
     signer_email: String(s.signer_email || '').trim(),
@@ -335,7 +368,7 @@ export function buildApiSathiCreatePayload({ documentName, pdfBase64, signers, d
     signer_auth_type: ['AADHAAR', 'WHATSAPP', 'AUTO_DSC'].includes(String(s.signer_auth_type || '').toUpperCase())
       ? String(s.signer_auth_type).toUpperCase()
       : 'AADHAAR',
-    sign_coordinates: normalizeSingleSignCoordinates(s.sign_coordinates, idx, defaultPageNum),
+    sign_coordinates: normalizeSingleSignCoordinates(s.sign_coordinates, idx, defaultPageNum, totalSigners),
     ...(s.signer_city ? { signer_city: String(s.signer_city).trim().slice(0, 80) } : {}),
     ...(s.signer_purpose ? { signer_purpose: String(s.signer_purpose).trim().slice(0, 100) } : {})
   }));
@@ -419,22 +452,29 @@ export function parseApiSathiCreateResponse(rawJson) {
     resultObj.status || dataObj.status || root.status || requests[0]?.status || 'SENT'
   ).trim();
 
+  const normalizedFromRaw = normalizeEsignStatusString(rawStatus);
+  const safeCreateStatus = normalizedFromRaw === 'completed' ? 'sent' : normalizedFromRaw;
+  const hasPlaceholderSigningUrl =
+    isPlaceholderExampleUrl(signingUrl) || requests.some((r) => isPlaceholderExampleUrl(r.signing_url));
+
   return {
     group_id: groupId || undefined,
     request_id: requestId || undefined,
     signing_url: signingUrl || undefined,
     requests,
     rawStatus,
-    normalizedStatus: normalizeEsignStatusString(rawStatus)
+    normalizedStatus: safeCreateStatus,
+    hasPlaceholderSigningUrl
   };
 }
 
 export function normalizeEsignStatusString(statusVal) {
   const s = String(statusVal || '').trim().toLowerCase();
   if (!s) return 'sent';
-  if (/completed|signed|success|verified/.test(s)) return 'completed';
+  if (/invitation_success|invitation_sent|invite_sent|invited/.test(s)) return 'sent';
   if (/expired/.test(s)) return 'expired';
   if (/fail|reject|cancel|declin|error/.test(s)) return 'failed';
+  if (/completed|signed|verified|^success$/.test(s)) return 'completed';
   if (/pending|progress|initiated|waiting|gateway_opened|paused/.test(s)) return 'pending';
   return 'sent';
 }
@@ -534,10 +574,14 @@ export async function createApiSathiEsignRequest({
       };
     }
 
+    const isSandbox = isApiSathiTestModeKey(cfg.apiKey) || Boolean(parsed.hasPlaceholderSigningUrl);
+
     return {
       ok: true,
       statusCode: 200,
       idempotencyKey: reqIdempotencyKey,
+      isSandbox,
+      environment: isSandbox ? 'sandbox' : 'live',
       ...parsed
     };
   } catch (err) {
@@ -630,18 +674,30 @@ export async function fetchApiSathiEsignStatus(requestId) {
       root.signed_pdf_url,
       root.document_url
     ];
-    const signedPdfUrl = signedPdfCandidates.find((u) => isValidHttpUrl(u)) || undefined;
+    const rawSignedPdfUrl = signedPdfCandidates.find((u) => isValidHttpUrl(u)) || undefined;
+    const rawSigningUrl = isValidHttpUrl(dataObj.signing_url || root.signing_url)
+      ? String(dataObj.signing_url || root.signing_url).trim()
+      : undefined;
+
+    const isSandbox =
+      isApiSathiTestModeKey(cfg.apiKey) ||
+      isPlaceholderExampleUrl(rawSignedPdfUrl) ||
+      isPlaceholderExampleUrl(rawSigningUrl);
+
+    const rawNormalizedStatus = isSignedBool ? 'completed' : normalizeEsignStatusString(rawStatus);
+    const normalizedStatus = isSandbox && rawNormalizedStatus === 'completed' ? 'sent' : rawNormalizedStatus;
+    const signedPdfUrl = rawSignedPdfUrl && !isPlaceholderExampleUrl(rawSignedPdfUrl) ? rawSignedPdfUrl : undefined;
 
     return {
       ok: true,
       statusCode: 200,
+      isSandbox,
+      environment: isSandbox ? 'sandbox' : 'live',
       request_id: String(dataObj.request_id || root.request_id || cleanReqId).trim(),
       rawStatus: rawStatus || 'PENDING',
-      normalizedStatus: isSignedBool ? 'completed' : normalizeEsignStatusString(rawStatus),
+      normalizedStatus,
       signedPdfUrl,
-      signingUrl: isValidHttpUrl(dataObj.signing_url || root.signing_url)
-        ? String(dataObj.signing_url || root.signing_url).trim()
-        : undefined
+      signingUrl: rawSigningUrl
     };
   } catch (err) {
     const isAbort = err?.name === 'AbortError';
@@ -716,6 +772,204 @@ export function markAndCheckWebhookEventMemory(eventId) {
   return { duplicate: false };
 }
 
+function getCloudinaryCredsForSignedPdf() {
+  const cloudName = String(process.env.CLOUDINARY_CLOUD_NAME || '').trim();
+  const apiKey = String(process.env.CLOUDINARY_API_KEY || '').trim();
+  const apiSecret = String(process.env.CLOUDINARY_API_SECRET || '').trim();
+  if (cloudName && apiKey && apiSecret) {
+    return { cloudName, apiKey, apiSecret };
+  }
+  const cloudinaryUrl = String(process.env.CLOUDINARY_URL || '').trim();
+  if (cloudinaryUrl) {
+    const m = cloudinaryUrl.match(/^cloudinary:\/\/([^:]+):([^@]+)@([^/?#]+)/i);
+    if (m) {
+      return { apiKey: decodeURIComponent(m[1]), apiSecret: decodeURIComponent(m[2]), cloudName: m[3] };
+    }
+  }
+  return null;
+}
+
+function isPdfBuffer(buf) {
+  return Buffer.isBuffer(buf) && buf.length >= 32 && buf.subarray(0, 5).toString('ascii') === '%PDF-';
+}
+
+export async function fetchPdfBufferFromHttpUrl(rawUrl, timeoutMs = 20000) {
+  if (!isValidHttpUrl(rawUrl) || isPlaceholderExampleUrl(rawUrl)) {
+    return { ok: false, error: 'Invalid or placeholder PDF URL' };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(String(rawUrl).trim(), {
+      method: 'GET',
+      headers: { Accept: 'application/pdf,application/octet-stream,*/*' },
+      signal: controller.signal
+    });
+    if (!resp.ok) {
+      return { ok: false, statusCode: resp.status, error: `Remote PDF returned HTTP ${resp.status}` };
+    }
+    const arr = await resp.arrayBuffer();
+    const buf = Buffer.from(arr);
+    if (!isPdfBuffer(buf)) {
+      return { ok: false, error: 'Upstream file is not a valid PDF document' };
+    }
+    return { ok: true, buffer: buf };
+  } catch (err) {
+    return { ok: false, error: err?.name === 'AbortError' ? 'Signed PDF fetch timed out' : err?.message || 'Fetch error' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function archiveSignedPdfFromUrl(signedUrl, orderId) {
+  if (!isValidHttpUrl(signedUrl) || isPlaceholderExampleUrl(signedUrl)) {
+    return { ok: false };
+  }
+  const fetched = await fetchPdfBufferFromHttpUrl(signedUrl);
+  if (!fetched.ok || !fetched.buffer) {
+    return { ok: false, error: fetched.error };
+  }
+
+  const buf = fetched.buffer;
+  const safeId = String(orderId || 'CTC').replace(/[^a-zA-Z0-9_-]/g, '_');
+  let archivedUrl = '';
+
+  const creds = getCloudinaryCredsForSignedPdf();
+  if (creds) {
+    try {
+      const { cloudName, apiKey, apiSecret } = creds;
+      const timestamp = Math.round(Date.now() / 1000);
+      const publicId = `ctc_signed_${safeId}_${timestamp}.pdf`;
+      const paramsToSign = `public_id=${publicId}&timestamp=${timestamp}${apiSecret}`;
+      const signature = crypto.createHash('sha1').update(paramsToSign).digest('hex');
+
+      const formData = new FormData();
+      formData.append('file', `data:application/pdf;base64,${buf.toString('base64')}`);
+      formData.append('api_key', apiKey);
+      formData.append('timestamp', String(timestamp));
+      formData.append('public_id', publicId);
+      formData.append('signature', signature);
+
+      const upRes = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/raw/upload`, {
+        method: 'POST',
+        body: formData
+      });
+      const upJson = await upRes.json().catch(() => null);
+      if (upRes.ok && (upJson?.secure_url || upJson?.url)) {
+        archivedUrl = String(upJson.secure_url || upJson.url).trim();
+      }
+    } catch {
+      // Fallback to compact DB base64 backup below
+    }
+  }
+
+  // Keep a compact server-side DB base64 backup (<= 1.5 MB) when Cloudinary is not configured
+  const signedPdfBackupBase64 = !archivedUrl && buf.length <= 1_500_000 ? buf.toString('base64') : undefined;
+
+  return {
+    ok: true,
+    buffer: buf,
+    archivedUrl: archivedUrl || undefined,
+    signedPdfBackupBase64,
+    archivedAt: new Date().toISOString()
+  };
+}
+
+export async function resolveSignedPdfBufferForOrder(order, onPersistOrder) {
+  if (!order || typeof order !== 'object') {
+    return { ok: false, statusCode: 404, error: 'Order not found' };
+  }
+  const es = order.esignStatus;
+  if (!es || es.isSandbox || isPlaceholderExampleUrl(es.signingUrl) || isPlaceholderExampleUrl(es.signedPdfUrl)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'Signed PDF is only available for real completed live e-Sign documents (not Test Mode).'
+    };
+  }
+
+  // 1. Direct server-archived base64 backup (immune to 24h link expiry)
+  if (typeof es.signedPdfBackupBase64 === 'string' && es.signedPdfBackupBase64.length > 32) {
+    try {
+      const buf = Buffer.from(es.signedPdfBackupBase64, 'base64');
+      if (isPdfBuffer(buf)) {
+        return { ok: true, buffer: buf, source: 'db_backup' };
+      }
+    } catch {
+      // continue to URL / refresh fallbacks
+    }
+  }
+
+  // 2. Archived permanent URL or existing signedPdfUrl
+  const urlCandidates = [
+    es.signedPdfArchivedUrl,
+    es.signedPdfUrl,
+    ...(Array.isArray(es.requests) ? es.requests.map((r) => r?.signed_document_url) : [])
+  ].filter((u) => isValidHttpUrl(u) && !isPlaceholderExampleUrl(u));
+
+  for (const candidateUrl of urlCandidates) {
+    const fetched = await fetchPdfBufferFromHttpUrl(candidateUrl);
+    if (fetched.ok && fetched.buffer) {
+      return { ok: true, buffer: fetched.buffer, source: 'stored_url' };
+    }
+  }
+
+  // 3. Re-query API Sathi esign-status-v1 if the 24h signed_url expired or wasn't stored yet
+  const targetReqId =
+    es.requestId ||
+    (Array.isArray(es.requests) && es.requests.find((r) => r?.request_id)?.request_id) ||
+    '';
+
+  if (targetReqId) {
+    const statusRes = await fetchApiSathiEsignStatus(targetReqId).catch(() => null);
+    if (statusRes?.ok && !statusRes.isSandbox && statusRes.signedPdfUrl && !isPlaceholderExampleUrl(statusRes.signedPdfUrl)) {
+      const archived = await archiveSignedPdfFromUrl(statusRes.signedPdfUrl, order.id);
+      if (archived.ok && archived.buffer) {
+        if (typeof onPersistOrder === 'function') {
+          const updatedOrder = {
+            ...order,
+            esignStatus: {
+              ...es,
+              signedPdfUrl: archived.archivedUrl || statusRes.signedPdfUrl,
+              ...(archived.archivedUrl ? { signedPdfArchivedUrl: archived.archivedUrl } : {}),
+              ...(archived.signedPdfBackupBase64 ? { signedPdfBackupBase64: archived.signedPdfBackupBase64 } : {}),
+              signedPdfArchivedAt: archived.archivedAt,
+              lastCheckedAt: archived.archivedAt
+            },
+            updatedAt: archived.archivedAt
+          };
+          await onPersistOrder(updatedOrder).catch(() => {});
+        }
+        return { ok: true, buffer: archived.buffer, source: 'refreshed_gateway' };
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    statusCode: 404,
+    error: 'Signed PDF could not be retrieved or its upstream 24-hour link has expired. Try clicking Refresh Status first.'
+  };
+}
+
+export function computeMultiSignerProgress(requests = []) {
+  if (!Array.isArray(requests) || requests.length === 0) {
+    return { totalSigners: 0, signedCount: 0, allSigned: false, party1Signed: false, party2Signed: false };
+  }
+  const signedFlags = requests.map((r) => {
+    const st = normalizeEsignStatusString(r?.status);
+    return st === 'completed' || (isValidHttpUrl(r?.signed_document_url) && !isPlaceholderExampleUrl(r?.signed_document_url));
+  });
+  const signedCount = signedFlags.filter(Boolean).length;
+  return {
+    totalSigners: requests.length,
+    signedCount,
+    allSigned: signedCount === requests.length,
+    party1Signed: Boolean(signedFlags[0]),
+    party2Signed: Boolean(signedFlags[1])
+  };
+}
+
 export function applyEsignWebhookToOrder({ order, eventPayload }) {
   const payload = eventPayload && typeof eventPayload === 'object' ? eventPayload : {};
   const dataObj = payload.data && typeof payload.data === 'object' ? payload.data : payload;
@@ -732,30 +986,45 @@ export function applyEsignWebhookToOrder({ order, eventPayload }) {
   }
 
   const nowIso = new Date().toISOString();
-  const isCompleted =
+  const isCompletedEvent =
     eventType === 'esign.completed' ||
+    eventType === 'esign.group_completed' ||
+    dataObj.signed === true ||
+    payload.signed === true ||
     normalizeEsignStatusString(rawStatus) === 'completed';
   const isExpired =
     eventType === 'esign.expired' ||
     /expired/i.test(rawStatus);
   const isFailed =
-    !isCompleted &&
+    !isCompletedEvent &&
     (eventType === 'esign.failed' ||
       eventType === 'esign.rejected' ||
       normalizeEsignStatusString(rawStatus) === 'failed' ||
       isExpired);
 
   const signedPdfCandidates = [
+    dataObj.signed_url,
     dataObj.signed_document_url,
     dataObj.signed_pdf_url,
     dataObj.signedDocumentUrl,
     dataObj.document_url,
+    payload.signed_url,
     payload.signed_document_url,
     payload.signed_pdf_url
   ];
-  const signedPdfUrl =
-    signedPdfCandidates.find((u) => isValidHttpUrl(u)) ||
-    order?.esignStatus?.signedPdfUrl;
+  const candidateSignedPdf = signedPdfCandidates.find((u) => isValidHttpUrl(u) && !isPlaceholderExampleUrl(u));
+  const existingRealSignedPdf =
+    order?.esignStatus?.signedPdfUrl && !isPlaceholderExampleUrl(order.esignStatus.signedPdfUrl)
+      ? order.esignStatus.signedPdfUrl
+      : undefined;
+  const signedPdfUrl = candidateSignedPdf || existingRealSignedPdf;
+
+  const isSandbox = Boolean(
+    order?.esignStatus?.isSandbox ||
+      isPlaceholderExampleUrl(order?.esignStatus?.signingUrl) ||
+      signedPdfCandidates.some((u) => isPlaceholderExampleUrl(u))
+  );
+  const safeSignerCompleted = !isSandbox && isCompletedEvent;
 
   const prevRequests = Array.isArray(order?.esignStatus?.requests) ? order.esignStatus.requests : [];
   const updatedRequests = reqId
@@ -763,20 +1032,32 @@ export function applyEsignWebhookToOrder({ order, eventPayload }) {
         r.request_id === reqId
           ? {
               ...r,
-              status: rawStatus || (isCompleted ? 'COMPLETED' : isExpired ? 'EXPIRED' : 'FAILED'),
+              status: rawStatus || (safeSignerCompleted ? 'COMPLETED' : isExpired ? 'EXPIRED' : isFailed ? 'FAILED' : 'SENT'),
               ...(signedPdfUrl ? { signed_document_url: signedPdfUrl } : {})
             }
           : r
       )
     : prevRequests;
 
-  const nextStatus = isCompleted
+  const progress = computeMultiSignerProgress(updatedRequests);
+  const allSignersDone =
+    updatedRequests.length > 1
+      ? progress.allSigned || eventType === 'esign.group_completed'
+      : safeSignerCompleted;
+
+  const safeEnvelopeCompleted = !isSandbox && allSignersDone;
+
+  const nextStatus = safeEnvelopeCompleted
     ? 'completed'
     : isExpired
       ? 'expired'
       : isFailed
         ? 'failed'
-        : order?.esignStatus?.status || 'sent';
+        : safeSignerCompleted && updatedRequests.length > 1
+          ? 'pending'
+          : isSandbox && order?.esignStatus?.status === 'completed'
+            ? 'sent'
+            : order?.esignStatus?.status || 'sent';
 
   const nextProcessedEventIds = eventId
     ? [...existingIds.slice(-49), eventId]
@@ -790,15 +1071,18 @@ export function applyEsignWebhookToOrder({ order, eventPayload }) {
 
   const updatedOrder = {
     ...order,
-    status: isCompleted ? 'completed' : order.status,
+    status: safeEnvelopeCompleted ? 'completed' : order.status,
     esignStatus: {
       ...(order.esignStatus || { provider: 'API Sathi Aadhaar e-Sign', party1Signed: false, party2Signed: false }),
       provider: order?.esignStatus?.provider || 'API Sathi Aadhaar e-Sign',
       status: nextStatus,
       rawStatus: rawStatus || nextStatus.toUpperCase(),
+      ...(isSandbox ? { isSandbox: true } : {}),
       ...(signedPdfUrl ? { signedPdfUrl } : {}),
       ...(updatedRequests.length > 0 ? { requests: updatedRequests } : {}),
-      ...(isCompleted ? { completedAt: nowIso, party1Signed: true } : {}),
+      party1Signed: !isSandbox && (progress.totalSigners > 0 ? progress.party1Signed : safeEnvelopeCompleted || Boolean(order?.esignStatus?.party1Signed)),
+      party2Signed: !isSandbox && (progress.totalSigners > 1 ? progress.party2Signed : Boolean(order?.esignStatus?.party2Signed)),
+      ...(safeEnvelopeCompleted ? { completedAt: order?.esignStatus?.completedAt || nowIso } : {}),
       ...(isFailed ? { failedAt: nowIso, failureReason: reason } : {}),
       lastCheckedAt: nowIso,
       processedEventIds: nextProcessedEventIds
@@ -806,5 +1090,5 @@ export function applyEsignWebhookToOrder({ order, eventPayload }) {
     updatedAt: nowIso
   };
 
-  return { duplicate: false, order: updatedOrder, nextStatus, signedPdfUrl };
+  return { duplicate: false, order: updatedOrder, nextStatus, signedPdfUrl, isSandbox };
 }

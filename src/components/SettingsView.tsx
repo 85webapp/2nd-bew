@@ -10,11 +10,13 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import { Order } from '../types';
+import { Order, ConsentProofRecord } from '../types';
 import { formatDateStandard } from '../utils/dateTime';
 import { DocumentRenderer } from './DocumentRenderer';
 import { ConsentProofView } from './ConsentProofView';
 import { DeleteDataView } from './DeleteDataView';
+import { CompletedDocumentsView, isOrderCompletedEsign } from './CompletedDocumentsView';
+import { downloadPdfSafely } from '../utils/pdfDownload';
 import {
   ArrowLeft,
   Layers,
@@ -27,17 +29,31 @@ import {
   Sparkles,
   Printer,
   Download,
-  Inbox
+  Inbox,
+  FileText
 } from 'lucide-react';
 
-type SettingsSectionPage = 'hub' | 'final_documents' | 'proof' | 'delete';
+export type SettingsSectionPage =
+  | 'hub'
+  | 'final_documents'
+  | 'final_pdf_document'
+  | 'proof'
+  | 'delete';
 
 interface SettingsViewProps {
   orders: Order[];
   onBack: () => void;
   onClearAllOrders?: () => void;
   onDeletionComplete: (mode: 'all' | 'selected', deletedIds: string[]) => void;
+  onUpdateOrder?: (order: Order) => void;
+  onSelectOrderForView?: (order: Order) => void;
   initialSection?: SettingsSectionPage;
+  activeSection?: SettingsSectionPage;
+  onSectionChange?: (section: SettingsSectionPage) => void;
+  matchedOrder?: Order | null;
+  onMatchedOrderChange?: (order: Order | null) => void;
+  selectedProof?: ConsentProofRecord | null;
+  onSelectProof?: (proof: ConsentProofRecord | null) => void;
   navTick?: number;
 }
 
@@ -46,32 +62,91 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onBack,
   onClearAllOrders,
   onDeletionComplete,
+  onUpdateOrder,
+  onSelectOrderForView,
   initialSection = 'hub',
+  activeSection: controlledSection,
+  onSectionChange,
+  matchedOrder: controlledMatchedOrder,
+  onMatchedOrderChange,
+  selectedProof,
+  onSelectProof,
   navTick = 0
 }) => {
-  const [activeSection, setActiveSection] = useState<SettingsSectionPage>(initialSection);
-  const [matchedOrder, setMatchedOrder] = useState<Order | null>(null);
+  const [internalSection, setInternalSection] = useState<SettingsSectionPage>(initialSection);
+  const [internalMatchedOrder, setInternalMatchedOrder] = useState<Order | null>(null);
   const [confirmClearCache, setConfirmClearCache] = useState(false);
 
+  const activeSection = controlledSection ?? internalSection;
+  const setActiveSection = (section: SettingsSectionPage) => {
+    if (onSectionChange) {
+      onSectionChange(section);
+    } else {
+      setInternalSection(section);
+    }
+  };
+
+  const matchedOrder =
+    controlledMatchedOrder !== undefined ? controlledMatchedOrder : internalMatchedOrder;
+  const setMatchedOrder = (order: Order | null) => {
+    if (onMatchedOrderChange) {
+      onMatchedOrderChange(order);
+    } else {
+      setInternalMatchedOrder(order);
+    }
+  };
+
   useEffect(() => {
-    setActiveSection(initialSection);
-    setMatchedOrder(null);
+    if (controlledSection === undefined) {
+      setInternalSection(initialSection);
+    }
+    if (controlledMatchedOrder === undefined) {
+      setInternalMatchedOrder(null);
+    }
     setConfirmClearCache(false);
-  }, [navTick, initialSection]);
+  }, [navTick, initialSection, controlledSection, controlledMatchedOrder]);
 
   const finalDocumentOrders = orders.filter((o) => Boolean(o.stampData?.verified));
+  const completedPdfOrders = orders.filter(isOrderCompletedEsign);
 
   const handlePrint = () => {
     window.print();
   };
 
-  const handleDownloadPdf = () => {
+  const handleDownloadPdf = async () => {
     if (matchedOrder) {
-      window.open(`/api/documents/render-pdf?orderId=${encodeURIComponent(matchedOrder.id)}&overlay=true`, '_blank');
+      const getUrl = `/api/esign?action=render-pdf&orderId=${encodeURIComponent(matchedOrder.id)}&overlay=true&disposition=attachment`;
+      await downloadPdfSafely({
+        url: '/api/esign?action=render-pdf',
+        method: 'POST',
+        body: {
+          action: 'render-pdf',
+          orderId: matchedOrder.id,
+          overlay: true,
+          order: matchedOrder
+        },
+        attachmentFallbackUrl: getUrl,
+        filename: `Final_Overlaid_${matchedOrder.id}.pdf`
+      });
     } else {
       window.print();
     }
   };
+
+  // ================= 4. DEDICATED FINAL PDF DOCUMENT PAGE =================
+  if (activeSection === 'final_pdf_document') {
+    return (
+      <CompletedDocumentsView
+        orders={orders}
+        title="Final PDF Document"
+        subtitle="e-Signed & completed legal PDFs ready for permanent download"
+        backLabel="Back to Settings"
+        onBack={() => setActiveSection('hub')}
+        onUpdateOrder={onUpdateOrder}
+        onSelectOrderForView={onSelectOrderForView}
+      />
+    );
+  }
 
   // ================= 3. DEDICATED DELETE PAGE =================
   if (activeSection === 'delete') {
@@ -92,7 +167,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              onClick={() => setActiveSection('hub')}
+              onClick={() => {
+                onSelectProof?.(null);
+                setActiveSection('hub');
+              }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 transition-colors cursor-pointer whitespace-nowrap"
             >
               <ArrowLeft className="w-4 h-4" />
@@ -109,7 +187,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
 
-        <ConsentProofView />
+        <ConsentProofView selectedProof={selectedProof} onSelectProof={onSelectProof} />
       </div>
     );
   }
@@ -413,6 +491,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
           <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-blue-600 group-hover:translate-x-0.5 transition-all shrink-0" />
+        </button>
+
+        {/* 4. Final PDF Document (Completed e-Signed Documents) */}
+        <button
+          type="button"
+          onClick={() => setActiveSection('final_pdf_document')}
+          className="w-full text-left bg-white hover:bg-emerald-50/40 border border-slate-200 hover:border-emerald-400 rounded-2xl p-5 shadow-xs transition-all flex items-center justify-between gap-4 cursor-pointer group"
+        >
+          <div className="flex items-start gap-4 min-w-0">
+            <div className="w-11 h-11 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center shrink-0">
+              <FileText className="w-5 h-5" />
+            </div>
+            <div className="min-w-0 space-y-1">
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <h2 className="text-sm sm:text-base font-bold text-slate-900">
+                  Final PDF Document
+                </h2>
+                <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                  {completedPdfOrders.length}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Access completed Aadhaar e-Signed PDFs and download permanently archived signed copies on any device.
+              </p>
+            </div>
+          </div>
+          <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-emerald-600 group-hover:translate-x-0.5 transition-all shrink-0" />
         </button>
       </div>
     </div>

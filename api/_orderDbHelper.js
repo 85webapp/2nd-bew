@@ -140,7 +140,10 @@ function mapSupabaseRowToOrder(r) {
     source: r.source || p.source || 'Website A',
     signatureVerified: Boolean(p.hmacVerified ?? true)
   };
-  mappedOrder.submissionKind = p.submissionKind || classifySubmissionKind(mappedOrder);
+  mappedOrder.submissionKind = classifySubmissionKind({
+    ...mappedOrder,
+    submissionKind: p.submissionKind
+  });
   return mappedOrder;
 }
 

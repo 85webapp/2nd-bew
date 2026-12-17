@@ -17,6 +17,7 @@ import {
   upsertMainDocumentOrderToNeon
 } from '../../../api/_neonMainDoc.js';
 import { structureLegalDraftWithGemini } from '../../../api/_aiLegalDraft.js';
+import { classifyOrderCategoryAndSubCategory, classifySubmissionKind } from '../../../api/_orderClassification.js';
 
 function deriveCandidate32ByteKeys(passphrase) {
   const trimmed = String(passphrase).trim();
@@ -501,6 +502,26 @@ export async function POST(request) {
             ...(Array.isArray(structuredBlocks) ? { structuredBlocks } : {})
           };
 
+      const { category: classifiedCategory, subCategory: classifiedSubCategory } = classifyOrderCategoryAndSubCategory({
+        ...sourceData,
+        formName,
+        formType: sourceData.formType || sourceData.documentType || 'custom_document'
+      });
+      const resolvedSubCategory = classifiedSubCategory || sourceData.subCategory;
+      const computedSubmissionKind = classifySubmissionKind({
+        ...sourceData,
+        category: classifiedCategory,
+        subCategory: resolvedSubCategory,
+        formName,
+        legalData: normalizedLegalData,
+        registrationData: sourceData.registrationData || null,
+        rawPayload: completePayloadObject
+      });
+      completePayloadObject.submissionKind = computedSubmissionKind;
+      if (resolvedSubCategory && !completePayloadObject.subCategory) {
+        completePayloadObject.subCategory = resolvedSubCategory;
+      }
+
       const fullFieldMap = {
         id: orderId,
         docket_id: docketId,
@@ -511,7 +532,7 @@ export async function POST(request) {
         client_email: clientEmail,
         form_type: sourceData.formType || sourceData.documentType || 'custom_document',
         form_name: formName,
-        category: sourceData.category === 'registration' || (sourceData.registrationData && !sourceData.legalData) ? 'registration' : 'legal',
+        category: classifiedCategory,
         state,
         stamp_duty_value: duty,
         status: 'received',

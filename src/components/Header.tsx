@@ -35,7 +35,7 @@ export const Header: React.FC<HeaderProps> = ({
             <button
               onClick={onOpenProfile}
               className="w-10 h-10 rounded-full bg-slate-100 hover:bg-blue-50 border border-slate-200 hover:border-blue-300 flex items-center justify-center text-slate-700 hover:text-blue-600 shadow-xs transition-all active:scale-95 cursor-pointer"
-              title="Admin Profile & Order Status (Confirmed, Cancelled, Pending, Submit Request)"
+              title="Admin Profile & Order Status (Confirmed, Cancelled, Pending, Complete Document)"
               aria-label="Profile and Request Management"
             >
               <User className="w-5 h-5 text-current" />
