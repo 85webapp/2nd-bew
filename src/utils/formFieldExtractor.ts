@@ -75,6 +75,10 @@ export interface ResolvedPartyDetails {
   poaHolderName: string;
   propertyOwnershipProofType: string;
   occupantDetails: string;
+  authorizedSignatory?: string;
+  designation?: string;
+  gstin?: string;
+  cin?: string;
 }
 
 export interface ResolvedWitnessItem {
@@ -1148,11 +1152,17 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
   const p1Scopes = [p1Raw, ...block2FirstPartyScopes, ...scopes];
   const p2Scopes = [p2Raw, ...block3SecondPartyScopes, ...scopes];
 
-  const p1NameRaw = pickFrom(p1Scopes, ['fullName', 'name', 'deponentName', 'applicantName', 'firstPartyName', 'firstParty', 'sellerName', 'sellerFullName', 'seller', 'landlordName', 'lessorName', 'clientName', 'customerName'], '');
+  const p1NameRaw = pickFrom(p1Scopes, [
+    'fullName', 'name', 'deponentName', 'applicantName', 'firstPartyName', 'firstParty',
+    'sellerName', 'sellerFullName', 'seller', 'landlordName', 'lessorName',
+    'disclosingPartyName', 'employerName', 'firstPartnerName', 'founderName',
+    'companyName', 'firmName', 'businessName', 'clientName', 'customerName'
+  ], '');
   const orderFallbackName = order?.clientName || (order as any)?.customerName || '';
-  const p1CleanName = p1NameRaw && !/^(client|customer|first party|seller)$/i.test(p1NameRaw)
+  const GENERIC_ROLE_NAME_RE = /^(?:client|customer|first\s*party|second\s*party|seller|buyer|purchaser|landlord|lessor|tenant|lessee|deponent|authorized\s*signatory)$/i;
+  const p1CleanName = p1NameRaw && !GENERIC_ROLE_NAME_RE.test(p1NameRaw.trim())
     ? p1NameRaw
-    : (orderFallbackName && !/^(client|customer)$/i.test(orderFallbackName) ? orderFallbackName : '');
+    : (orderFallbackName && !GENERIC_ROLE_NAME_RE.test(orderFallbackName.trim()) ? orderFallbackName : '');
 
   const p1Phone = pickFrom(p1Scopes, ['phone', 'mobile', 'mobileNumber', 'contactNumber', 'registeredPhone', 'whatsapp', 'sellerPhone', 'sellerMobile', 'sellerContact', 'landlordPhone', 'landlordMobile', 'clientPhone', 'customerPhone'], '');
   const p1Email = pickFrom(p1Scopes, ['email', 'emailAddress', 'sellerEmail', 'landlordEmail', 'lessorEmail', 'clientEmail', 'customerEmail'], '');
@@ -1265,12 +1275,16 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
     signedByPoa: Boolean(p1Raw.signedByPoa ?? rawObj.signedByPoa),
     poaHolderName: pickFrom(p1Scopes, ['poaHolderName', 'poaDetails', 'poaHolder'], ''),
     propertyOwnershipProofType: pickFrom(p1Scopes, ['propertyOwnershipProofType', 'proofOfPropertyOwnerType', 'proofOfPropertyOwnership', 'ownershipProofType', 'propertyProofType', 'landlordProofType'], ''),
-    occupantDetails: ''
+    occupantDetails: '',
+    authorizedSignatory: pickFrom(p1Scopes, ['authorizedSignatory', 'signatoryName', 'partnerName', 'directorName', 'proprietorName', 'representedBy', 'firstPartySignatory'], ''),
+    designation: pickFrom(p1Scopes, ['designation', 'signatoryDesignation', 'capacity', 'firstPartyDesignation'], ''),
+    gstin: pickFrom(p1Scopes, ['gstin', 'gstNumber', 'gstNo', 'sellerGstin', 'firstPartyGstin'], ''),
+    cin: pickFrom(p1Scopes, ['cin', 'llpin', 'registrationNumber', 'regNumber', 'firstPartyCin'], '')
   };
 
   // Second party if block3 / party2 / tenant / buyer / purchaser / service provider genuinely has details
   const p2StrictScopes = [p2Raw, ...block3SecondPartyScopes];
-  const p2FullName = pickFrom(
+  const p2FullNameCandidate = pickFrom(
     p2StrictScopes,
     [
       'fullName', 'name', 'secondPartyName', 'secondPartyFullName', 'secondParty',
@@ -1278,10 +1292,14 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
       'purchaserName', 'purchaserFullName', 'purchaser', 'vendeeName',
       'transfereeName', 'receivingPartyName', 'receivingParty',
       'serviceProviderName', 'freelancerName', 'contractorName',
-      'vendorName', 'counterpartyName', 'sponsorName', 'borrowerName', 'party2Name'
+      'vendorName', 'supplierName', 'counterpartyName', 'sponsorName', 'borrowerName',
+      'coFounderName', 'partner2Name', 'secondPartnerName', 'employeeName',
+      'licenseeName', 'franchiseeName', 'influencerName', 'creatorName', 'party2Name',
+      'companyName', 'firmName'
     ],
     ''
-  ) ||
+  );
+  const p2FullName = (p2FullNameCandidate && !GENERIC_ROLE_NAME_RE.test(p2FullNameCandidate.trim()) ? p2FullNameCandidate : '') ||
     pickFrom(
       scopes,
       [
@@ -1290,7 +1308,9 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
         'purchaserName', 'purchaserFullName', 'purchaser', 'vendeeName',
         'transfereeName', 'receivingPartyName', 'receivingParty',
         'serviceProviderName', 'freelancerName', 'contractorName',
-        'counterpartyName', 'borrowerName'
+        'supplierName', 'counterpartyName', 'borrowerName',
+        'coFounderName', 'partner2Name', 'secondPartnerName', 'employeeName',
+        'licenseeName', 'franchiseeName', 'influencerName', 'creatorName'
       ],
       ''
     );
@@ -1364,7 +1384,13 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
         signedByPoa: false,
         poaHolderName: '',
         propertyOwnershipProofType: '',
-        occupantDetails: pickFrom([...p2StrictScopes, ...scopes], ['occupantDetails', 'familyMemberDetails', 'occupants'], '')
+        occupantDetails: pickFrom([...p2StrictScopes, ...scopes], ['occupantDetails', 'familyMemberDetails', 'occupants'], ''),
+        authorizedSignatory: pickFrom(p2StrictScopes, ['authorizedSignatory', 'signatoryName', 'partnerName', 'directorName', 'representedBy'], '') ||
+          pickFrom(scopes, ['secondPartySignatory', 'buyerSignatory', 'tenantSignatory'], ''),
+        designation: pickFrom(p2StrictScopes, ['designation', 'signatoryDesignation', 'capacity'], '') ||
+          pickFrom(scopes, ['secondPartyDesignation', 'buyerDesignation'], ''),
+        gstin: pickFrom(p2StrictScopes, ['gstin', 'gstNumber', 'gstNo'], '') || pickFrom(scopes, ['secondPartyGstin', 'buyerGstin', 'vendorGstin'], ''),
+        cin: pickFrom(p2StrictScopes, ['cin', 'llpin', 'registrationNumber'], '') || pickFrom(scopes, ['secondPartyCin', 'vendorCin'], '')
       }
     : undefined;
 

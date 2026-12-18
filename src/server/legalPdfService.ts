@@ -34,6 +34,7 @@ import {
   isBannedNoiseKey,
   isBannedNoiseText,
   isGenericBoilerplateClauses,
+  isGenericRolePlaceholderName,
   isMissingPlaceholderValue,
   isPlatformIndemnityText,
   isViewEntryCoveredInText,
@@ -45,6 +46,7 @@ import {
   polishParticularValue,
   polishUserSubmittedProse,
   refineClausesWithDocumentSpecifics,
+  resolveWitnessSelection,
   shouldDiscardPrebuiltPreamble,
   syncVerificationClauseCount,
   synthesizeNaturalClauseFromEntry,
@@ -338,6 +340,16 @@ export async function generateLegalAgreementPdf(
         return '';
       };
 
+      const pickNameVal = (...candidates: any[]): string => {
+        for (const c of candidates) {
+          if (c !== undefined && c !== null) {
+            const s = safePdfStr(c).trim();
+            if (s !== '' && !isMissingPlaceholderValue(s) && !isGenericRolePlaceholderName(s)) return s;
+          }
+        }
+        return '';
+      };
+
       const raw =
         (order.rawPayload && typeof order.rawPayload === 'object')
           ? order.rawPayload
@@ -387,8 +399,17 @@ export async function generateLegalAgreementPdf(
         : safeFormTitle.toUpperCase();
       const roleLabels = getPartyRoleLabels(docCategory, docTitle);
 
+      const viewP1Name = findAuthoritativeViewField(viewQaEntries, [
+        /^(?:seller|landlord|lessor|first\s*party|employer|disclosing\s*party|owner|deponent|declarant)(?:\s*full)?\s*name$/i,
+        /\b(?:first\s*party|seller|landlord|lessor)\b.*\bname\b/i
+      ]);
+      const viewP2Name = findAuthoritativeViewField(viewQaEntries, [
+        /^(?:buyer|purchaser|tenant|lessee|second\s*party|vendor|service\s*provider|employee|receiving\s*party|partner\s*2|co[\s-]*founder)(?:\s*full)?\s*name$/i,
+        /\b(?:second\s*party|buyer|purchaser|tenant|lessee)\b.*\bname\b/i
+      ]);
+
       const p1Raw: any = order.legalData?.party1 || order.party1 || raw.party1 || {};
-      const p1RawName = pickVal(p1Raw.fullName, p1Raw.name, nestedCtx.party1.fullName, order.clientName) || 'Deponent / Executant';
+      const p1RawName = pickNameVal(p1Raw.fullName, p1Raw.name, nestedCtx.party1.fullName, viewP1Name, order.clientName) || 'Deponent / Executant';
       const p1RawPan = pickVal(p1Raw.pan, p1Raw.panNumber, nestedCtx.party1.pan);
       const p1 = {
         ...p1Raw,
@@ -409,6 +430,10 @@ export async function generateLegalAgreementPdf(
           ])
         ),
         entityType: formatPersonProperName(pickVal(p1Raw.entityType, nestedCtx.party1.entityType, raw.landlordEntityType, raw.firstPartyEntityType)),
+        authorizedSignatory: formatPersonProperName(pickVal(p1Raw.authorizedSignatory, nestedCtx.party1.authorizedSignatory)),
+        designation: polishUserSubmittedProse(pickVal(p1Raw.designation, nestedCtx.party1.designation)),
+        gstin: pickVal(p1Raw.gstin, nestedCtx.party1.gstin).toUpperCase(),
+        cin: pickVal(p1Raw.cin, nestedCtx.party1.cin).toUpperCase(),
         aadhaar: pickVal(p1Raw.aadhaar, p1Raw.aadhaarNumber, p1Raw.aadhaarLast4, nestedCtx.party1.aadhaar),
         pincode: pickVal(p1Raw.pincode, nestedCtx.party1.pincode, raw.landlordPincode, rawFormData.pincode, assembledAddresses.party1Pincode),
         signedByPoa: Boolean(p1Raw.signedByPoa ?? nestedCtx.party1.signedByPoa ?? raw.signedByPoa),
@@ -418,13 +443,16 @@ export async function generateLegalAgreementPdf(
 
       const isStrictUnilateral = docCategory === 'affidavit' || docCategory === 'noc';
       const isBilateralAgreementDoc = docCategory === 'agreement' && order.legalData?.includeSecondParty !== false;
-      const shouldIncludeSecondParty = !isStrictUnilateral && nestedCtx.hasRealParty2 && order.legalData?.includeSecondParty !== false;
+      const shouldIncludeSecondParty =
+        !isStrictUnilateral &&
+        (nestedCtx.hasRealParty2 || Boolean(viewP2Name)) &&
+        order.legalData?.includeSecondParty !== false;
       const p2Raw: any = shouldIncludeSecondParty ? (order.legalData?.party2 || order.party2 || raw.party2 || {}) : null;
       const p2RawPan = p2Raw ? pickVal(p2Raw.pan, p2Raw.panNumber, nestedCtx.party2?.pan) : '';
       const p2 = p2Raw
         ? {
             ...p2Raw,
-            fullName: formatPersonProperName(pickVal(p2Raw.fullName, p2Raw.name, nestedCtx.party2?.fullName)),
+            fullName: formatPersonProperName(pickNameVal(p2Raw.fullName, p2Raw.name, nestedCtx.party2?.fullName, viewP2Name)),
             relationshipType: pickVal(p2Raw.relationshipType, nestedCtx.party2?.relationshipType) || 'S/o',
             relativeName: formatPersonProperName(pickVal(p2Raw.relativeName, p2Raw.fatherName, p2Raw.fatherHusbandName, nestedCtx.party2?.relativeName)),
             age: pickVal(p2Raw.age, nestedCtx.party2?.ageOrDob, nestedCtx.party2?.age),
@@ -440,6 +468,10 @@ export async function generateLegalAgreementPdf(
               ])
             ),
             entityType: formatPersonProperName(pickVal(p2Raw.entityType, nestedCtx.party2?.entityType, raw.lesseeEntityType)),
+            authorizedSignatory: formatPersonProperName(pickVal(p2Raw.authorizedSignatory, nestedCtx.party2?.authorizedSignatory)),
+            designation: polishUserSubmittedProse(pickVal(p2Raw.designation, nestedCtx.party2?.designation)),
+            gstin: pickVal(p2Raw.gstin, nestedCtx.party2?.gstin).toUpperCase(),
+            cin: pickVal(p2Raw.cin, nestedCtx.party2?.cin).toUpperCase(),
             aadhaar: pickVal(p2Raw.aadhaar, p2Raw.aadhaarNumber, p2Raw.aadhaarLast4, nestedCtx.party2?.aadhaar),
             pincode: pickVal(p2Raw.pincode, nestedCtx.party2?.pincode, raw.tenantPincode, assembledAddresses.party2Pincode)
           }
@@ -546,17 +578,26 @@ export async function generateLegalAgreementPdf(
       const isDeclarationDoc = docCategory === 'declaration';
       const isUnilateralDoc = !hasValidP2 && !isBilateralAgreementDoc && (isAffidavitDoc || isNocDoc || isDeclarationDoc || order.legalData?.includeSecondParty === false);
 
-      const submittedWitnesses = order.legalData?.includeWitnesses === false
+      const submittedWitnesses = (nestedCtx.witnesses || [])
+        .map((w) => ({
+          name: formatPersonProperName(w.name) || w.name,
+          address: polishAddressLine(w.address || ''),
+          phone: w.phone || '',
+          isBlankSlot: false
+        }))
+        .filter((w) => !isMissingPlaceholderValue(w.name) && !isGenericRolePlaceholderName(w.name));
+
+      const witnessSel = resolveWitnessSelection(normalizedOrder, submittedWitnesses);
+      const effectiveWitnesses = !witnessSel.includeWitnesses
         ? []
-        : (nestedCtx.witnesses || []).map((w) => ({
-            name: formatPersonProperName(w.name) || w.name,
-            address: polishAddressLine(w.address || ''),
-            phone: w.phone || '',
-            isBlankSlot: false
-          }));
-      const effectiveWitnesses = submittedWitnesses.length > 0
-        ? submittedWitnesses
-        : (isBilateralAgreementDoc && order.legalData?.includeWitnesses !== false
+        : submittedWitnesses.length > 0
+        ? (submittedWitnesses.length === 1 && isBilateralAgreementDoc && witnessSel.explicitlyOptedIn
+            ? [
+                submittedWitnesses[0],
+                { name: 'Witness 2 (Name & Address)', address: '', phone: '', isBlankSlot: true }
+              ]
+            : submittedWitnesses)
+        : (isBilateralAgreementDoc && witnessSel.explicitlyOptedIn
             ? [
                 { name: 'Witness 1 (Name & Address)', address: '', phone: '', isBlankSlot: true },
                 { name: 'Witness 2 (Name & Address)', address: '', phone: '', isBlankSlot: true }
@@ -650,7 +691,7 @@ export async function generateLegalAgreementPdf(
       // Extract clean, concise particulars rows (short key-value facts only; narratives go into Clauses)
       const particularsRows: ParticularsRow[] = [];
       const seenPartNorm = new Set<string>();
-      const isFreshAi = Boolean(order.legalData?.aiFormatted && Number(order.legalData?.aiDraftVersion || 0) >= 9 && !hasBoilerplateClauses);
+      const isFreshAi = Boolean(order.legalData?.aiFormatted && Number(order.legalData?.aiDraftVersion || 0) >= 10 && !hasBoilerplateClauses);
 
       if (Array.isArray(order.legalData?.particularsTable) && order.legalData.particularsTable.length > 0) {
         for (const r of order.legalData.particularsTable) {
@@ -833,13 +874,18 @@ export async function generateLegalAgreementPdf(
         ensurePageSpace(65);
         const p1Parts: string[] = [p1.fullName];
         if (p1.entityType) p1Parts.push(`(${p1.entityType})`);
+        if (p1.gstin) p1Parts.push(`GSTIN: ${p1.gstin}`);
+        if (p1.cin) p1Parts.push(`CIN: ${p1.cin}`);
+        if (p1.authorizedSignatory) {
+          p1Parts.push(`represented by its Authorized Signatory ${p1.authorizedSignatory}${p1.designation ? ` (${p1.designation})` : ''}`);
+        }
         if (p1.relativeName) p1Parts.push(`${p1.relationshipType} ${p1.relativeName}`);
         if (p1.age) p1Parts.push(formatAgeOrDobSegment(p1.age));
         if (p1.pan) p1Parts.push(`PAN: ${p1.pan}`);
         if (p1.aadhaar) p1Parts.push(`Aadhaar No.: ${p1.aadhaar.length <= 4 ? `XXXX-XXXX-${p1.aadhaar}` : p1.aadhaar}`);
         if (p1.phone) p1Parts.push(`Mobile: ${p1.phone}`);
         if (p1.email) p1Parts.push(`Email: ${p1.email}`);
-        if (p1.address) p1Parts.push(`residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - PIN: ${p1.pincode}` : ''}`);
+        if (p1.address) p1Parts.push(`residing / having address at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - PIN: ${p1.pincode}` : ''}`);
         if (p1.signedByPoa || p1.poaHolderName) p1Parts.push(`acting through Power of Attorney Holder: ${p1.poaHolderName || 'Authorized POA Holder'}`);
         if (p1.propertyOwnershipProofType) p1Parts.push(`Ownership Proof: ${p1.propertyOwnershipProofType}`);
 
@@ -859,13 +905,18 @@ export async function generateLegalAgreementPdf(
 
           const p2Parts: string[] = [p2.fullName || roleLabels.party2Short];
           if (p2.entityType) p2Parts.push(`(${p2.entityType})`);
+          if (p2.gstin) p2Parts.push(`GSTIN: ${p2.gstin}`);
+          if (p2.cin) p2Parts.push(`CIN: ${p2.cin}`);
+          if (p2.authorizedSignatory) {
+            p2Parts.push(`represented by its Authorized Signatory ${p2.authorizedSignatory}${p2.designation ? ` (${p2.designation})` : ''}`);
+          }
           if (p2.relativeName) p2Parts.push(`${p2.relationshipType} ${p2.relativeName}`);
           if (p2.age) p2Parts.push(formatAgeOrDobSegment(p2.age));
           if (p2.pan) p2Parts.push(`PAN: ${p2.pan}`);
           if (p2.aadhaar) p2Parts.push(`Aadhaar No.: ${p2.aadhaar.length <= 4 ? `XXXX-XXXX-${p2.aadhaar}` : p2.aadhaar}`);
           if (p2.phone) p2Parts.push(`Mobile: ${p2.phone}`);
           if (p2.email) p2Parts.push(`Email: ${p2.email}`);
-          if (p2.address) p2Parts.push(`residing at ${p2.address}${p2.pincode && !String(p2.address).includes(p2.pincode) ? ` - PIN: ${p2.pincode}` : ''}`);
+          if (p2.address) p2Parts.push(`residing / having address at ${p2.address}${p2.pincode && !String(p2.address).includes(p2.pincode) ? ` - PIN: ${p2.pincode}` : ''}`);
           if (formattedOccupants) p2Parts.push(`Permitted Occupants: ${formattedOccupants}`);
 
           doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(`${roleLabels.party2Full}:`, activeLeft(), doc.y, { width: activeWidth() });
@@ -1108,10 +1159,17 @@ export async function generateLegalAgreementPdf(
         : `IN WITNESS WHEREOF, the Declarant has signed and executed this instrument at ${execLocComma} on this ${execDate}.`;
 
       const rawClosingPdf = cleanLegalProseText(pickVal(order.legalData?.closingStatement));
+      const strippedClosingPdf =
+        effectiveWitnesses.length === 0 && rawClosingPdf
+          ? rawClosingPdf
+              .replace(/,?\s*in the presence of the (?:following )?witnesses(?:\s*named\s*below)?\s*:?/gi, '')
+              .replace(/\s+\./g, '.')
+              .trim()
+          : rawClosingPdf;
       const effectiveClosingPdf =
-        isAffidavitDoc && (!rawClosingPdf || /\bon\s+(?:this\s+)?\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}\b/i.test(rawClosingPdf) || /\bat\s+/i.test(rawClosingPdf))
+        isAffidavitDoc && (!strippedClosingPdf || /\bon\s+(?:this\s+)?\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}\b/i.test(strippedClosingPdf) || /\bat\s+/i.test(strippedClosingPdf))
           ? 'Solemnly affirmed and signed by the Deponent.'
-          : rawClosingPdf || defaultClosing;
+          : strippedClosingPdf || defaultClosing;
       const closingStatement = normalizeDatesInProse(effectiveClosingPdf);
       doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(closingStatement, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
       doc.moveDown(1.8);
@@ -1120,26 +1178,61 @@ export async function generateLegalAgreementPdf(
       const curLeft = activeLeft();
       const curRightEdge = 595.28 - activeRight();
       const curWidth = activeWidth();
+      let afterSigY = sigY + 48;
 
       if (hasBilateralSig) {
         const colW = Math.min(185, Math.round(curWidth * 0.44));
         doc.moveTo(curLeft, sigY + 15).lineTo(curLeft + colW, sigY + 15).lineWidth(0.8).stroke('#334155');
         doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(p1.fullName, curLeft, sigY + 21, { width: colW });
-        doc.font('Helvetica').fontSize(7.5).fillColor('#475569').text(roleLabels.party1Full, curLeft, sigY + 34, { width: colW });
+        let p1SigEndY = doc.y + 1;
+        if (p1.authorizedSignatory) {
+          doc.font('Helvetica').fontSize(7.5).fillColor('#334155').text(
+            `Auth. Signatory: ${p1.authorizedSignatory}${p1.designation ? ` (${p1.designation})` : ''}`,
+            curLeft,
+            p1SigEndY,
+            { width: colW }
+          );
+          p1SigEndY = doc.y + 1;
+        }
+        doc.font('Helvetica').fontSize(7.5).fillColor('#475569').text(roleLabels.party1Full, curLeft, p1SigEndY, { width: colW });
+        p1SigEndY = doc.y;
 
         doc.moveTo(curRightEdge - colW, sigY + 15).lineTo(curRightEdge, sigY + 15).lineWidth(0.8).stroke('#334155');
         doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(p2?.fullName || roleLabels.party2Short, curRightEdge - colW, sigY + 21, { align: 'right', width: colW });
-        doc.font('Helvetica').fontSize(7.5).fillColor('#475569').text(roleLabels.party2Full, curRightEdge - colW, sigY + 34, { align: 'right', width: colW });
+        let p2SigEndY = doc.y + 1;
+        if (p2?.authorizedSignatory) {
+          doc.font('Helvetica').fontSize(7.5).fillColor('#334155').text(
+            `Auth. Signatory: ${p2.authorizedSignatory}${p2.designation ? ` (${p2.designation})` : ''}`,
+            curRightEdge - colW,
+            p2SigEndY,
+            { align: 'right', width: colW }
+          );
+          p2SigEndY = doc.y + 1;
+        }
+        doc.font('Helvetica').fontSize(7.5).fillColor('#475569').text(roleLabels.party2Full, curRightEdge - colW, p2SigEndY, { align: 'right', width: colW });
+        p2SigEndY = doc.y;
+        afterSigY = Math.max(afterSigY, p1SigEndY, p2SigEndY);
       } else {
         const sigW = Math.min(200, curWidth);
         doc.moveTo(curRightEdge - sigW, sigY + 15).lineTo(curRightEdge, sigY + 15).lineWidth(0.8).stroke('#334155');
         doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(p1.fullName, curRightEdge - sigW, sigY + 21, { align: 'center', width: sigW });
-        doc.font('Helvetica').fontSize(7.5).fillColor('#475569').text(roleLabels.party1Full, curRightEdge - sigW, sigY + 34, { align: 'center', width: sigW });
+        let p1SigEndY = doc.y + 1;
+        if (p1.authorizedSignatory) {
+          doc.font('Helvetica').fontSize(7.5).fillColor('#334155').text(
+            `Auth. Signatory: ${p1.authorizedSignatory}${p1.designation ? ` (${p1.designation})` : ''}`,
+            curRightEdge - sigW,
+            p1SigEndY,
+            { align: 'center', width: sigW }
+          );
+          p1SigEndY = doc.y + 1;
+        }
+        doc.font('Helvetica').fontSize(7.5).fillColor('#475569').text(roleLabels.party1Full, curRightEdge - sigW, p1SigEndY, { align: 'center', width: sigW });
+        afterSigY = Math.max(afterSigY, doc.y);
       }
 
-      // Witnesses — rendered for submitted witnesses OR bilateral Agreements
+      // Witnesses — rendered ONLY when witnesses are submitted or explicitly opted-in
       if (effectiveWitnesses.length > 0) {
-        doc.y = sigY + 55;
+        doc.y = Math.max(sigY + 55, afterSigY + 12);
         ensurePageSpace(65);
         const witnessRows = effectiveWitnesses.map((w, idx) => ({
           label: `${idx + 1}. ${w.name}`,

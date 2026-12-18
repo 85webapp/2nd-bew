@@ -40,8 +40,9 @@ export function isPlatformIndemnityText(text: string): boolean {
     /cotrix\s+tax\s*&?\s*compliance/i.test(s) ||
     /important\s+legal\s+notice\s*&?\s*user\s+indemnity/i.test(s) ||
     /group\s+immunity/i.test(s) ||
-    /platform\s+neutrality\s*(?:&|and)?\s*intermediary/i.test(s) ||
-    /intermediary\s+safe\s+harbor/i.test(s) ||
+    /platform\s+neutrality/i.test(s) ||
+    /agreed\s*(?:&|and)\s*confirmed\s*:\s*platform\s*(?:neutrality|disclaimer|immunity|intermediary)/i.test(s) ||
+    /intermediary\s*(?:safe\s+harbor|disclaimer|immunity|clause)/i.test(s) ||
     /clickwrap/i.test(s) ||
     /\bip\s*address\s*:/i.test(s) ||
     /\buser[\s-]*agent\s*:/i.test(s) ||
@@ -410,8 +411,12 @@ export function cleanLegalProseText(rawText: string): string {
   s = dedupeLocationRepeats(s);
 
   s = s
+    .replace(/\(\s+/g, '(')
+    .replace(/\[\s+/g, '[')
+    .replace(/\s+([.,;:)\]])/g, '$1')
+    .replace(/,(?=[A-Za-z(])/g, ', ')
+    .replace(/;(?=\S)/g, '; ')
     .replace(/\s{2,}/g, ' ')
-    .replace(/\s+([.,;:])/g, '$1')
     .replace(/([.,;])\s*\1+/g, '$1')
     .replace(/^[.,;:\s-]+/, '')
     .trim();
@@ -551,12 +556,12 @@ const COMMON_TYPO_REPLACEMENTS: Array<[RegExp, string]> = [
   [/\b(?:decration|declartion|decleration)\b/gi, 'declaration'],
   [/\b(?:scholarsip|scholership)\b/gi, 'scholarship'],
   [/\b(?:recived|recieved|receved)\b/gi, 'received'],
-  [/\bsubmision|submisson\b/gi, 'submission'],
+  [/\b(?:submision|submisson|submisston|submisson)\b/gi, 'submission'],
   [/\bsubmited\b/gi, 'submitted'],
   [/\bsubmiting\b/gi, 'submitting'],
-  [/\bspesially|specally\b/gi, 'specially'],
+  [/\b(?:spesially|specally)\b/gi, 'specially'],
   [/\bespeically\b/gi, 'especially'],
-  [/\bspecificaly\b/gi, 'specifically'],
+  [/\b(?:specificaly|specilically|specificly)\b/gi, 'specifically'],
   [/\bwitneses\b/gi, 'witnesses'],
   [/\bwitneseth\b/gi, 'witnesseth'],
   [/\bwitnes\b/gi, 'witness'],
@@ -731,16 +736,13 @@ export function formatPersonProperName(raw: string): string {
   const formatted = words.map((w, idx) => {
     const cleanAlpha = w.replace(/[^A-Za-z]/g, '');
     const upper = cleanAlpha.toUpperCase();
-    const lowerAlpha = cleanAlpha.toLowerCase();
-    if (UPPERCASE_ACRONYMS.has(upper)) {
+    // Preserve brand / legal entity acronyms cleanly without mutating user-entered personal name spellings
+    if (new Set(['PVT', 'LTD', 'LLP', 'OPC', 'HUF', 'POA', 'BNC', 'SBI', 'PNB', 'HDFC', 'ICICI', 'RBI', 'GST', 'PAN', 'UIDAI']).has(upper)) {
       return w.toUpperCase();
     }
     if (upper === 'IPHONE') return 'iPhone';
     if (upper === 'IPAD') return 'iPad';
     if (upper === 'MACBOOK') return 'MacBook';
-    if (/^[bcdfghjklmnpqrstvwxz]{2,4}$/.test(lowerAlpha) && !LOWERCASE_CONSONANT_WORDS.has(lowerAlpha)) {
-      return w.toUpperCase();
-    }
     if (/^(s\/o|d\/o|w\/o|c\/o)$/i.test(w)) {
       return w.charAt(0).toUpperCase() + '/' + w.charAt(2).toLowerCase();
     }
@@ -754,9 +756,10 @@ export function formatPersonProperName(raw: string): string {
     if (isAllLower || isAllUpper) {
       return lower.replace(/(^|[-'/])([a-z])/g, (_m, sep, ch) => `${sep}${ch.toUpperCase()}`);
     }
-    return w.charAt(0).toUpperCase() + w.slice(1);
+    // User already entered intentional mixed case: preserve exact characters as typed
+    return w;
   });
-  return preserveAcronymsCase(formatted.join(' '));
+  return formatted.join(' ');
 }
 
 function isIndianStateSegment(seg: string): boolean {
@@ -812,17 +815,14 @@ export function reorderIndianAddressHierarchy(rawAddr: string): string {
 }
 
 /**
- * Formats Indian residential/commercial addresses into clean Title Case with canonical hierarchy
- * (Locality/Street, City, State - PIN) without duplicating consecutive tokens or damaging PIN codes.
+ * Formats Indian residential/commercial addresses cleanly with canonical hierarchy
+ * (House/Locality, City, State - PIN) without duplicating consecutive state tokens
+ * and WITHOUT auto-correcting or altering user-entered address spelling.
  */
 export function polishAddressLine(raw: string): string {
   let s = cleanLegalProseText(raw);
   if (!s) return '';
-  for (const [pattern, replacement] of COMMON_TYPO_REPLACEMENTS) {
-    s = s.replace(pattern, replacement);
-  }
   s = reorderIndianAddressHierarchy(dedupeLocationRepeats(s));
-  // Always normalize word casing across every segment (fixes "45, teacher colony, Kharagjeet nagar")
   s = s
     .split(/(\s+|,\s*)/)
     .map((part, idx) => {
@@ -831,23 +831,22 @@ export function polishAddressLine(raw: string): string {
       if (!cleanAlpha) return part;
       const upper = cleanAlpha.toUpperCase();
       const lower = cleanAlpha.toLowerCase();
-      if (UPPERCASE_ACRONYMS.has(upper)) return part.toUpperCase();
-      if (/^[bcdfghjklmnpqrstvwxz]{2,4}$/.test(lower) && !LOWERCASE_CONSONANT_WORDS.has(lower)) {
+      if (new Set(['NCR', 'DL', 'UP', 'MP', 'HP', 'UK', 'UT', 'PIN', 'BNC', 'PWD', 'NHAI']).has(upper)) {
         return part.toUpperCase();
       }
       if (idx > 0 && LOWERCASE_CONNECTORS.has(part.toLowerCase())) return part.toLowerCase();
       if (part === part.toLowerCase() || (part === part.toUpperCase() && cleanAlpha.length > 3)) {
         return part.charAt(0).toUpperCase() + part.slice(1).toLowerCase();
       }
-      return part.charAt(0).toUpperCase() + part.slice(1);
+      return part;
     })
     .join('');
-  return capitalizePlacesAndInstitutions(preserveAcronymsCase(s)).replace(/\s{2,}/g, ' ').trim();
+  return s.replace(/\s{2,}/g, ' ').replace(/\s+([,])/g, '$1').trim();
 }
 
 /**
- * Polishes raw user-typed inputs into clean sentence-case prose for fallback rendering,
- * normalizing dates to DD/MM/YYYY and fixing common typos/Hinglish shortcuts without altering IDs.
+ * Polishes raw non-identity prose into clean sentence-case legal prose,
+ * normalizing dates to DD/MM/YYYY, fixing typos/grammar, and enforcing clean punctuation spacing.
  */
 export function polishUserSubmittedProse(rawText: string): string {
   let s = cleanLegalProseText(rawText);
@@ -867,9 +866,15 @@ export function polishUserSubmittedProse(rawText: string): string {
 
   s = dedupeLocationRepeats(normalizeDatesInProse(s))
     .replace(/\bi\b/g, 'I')
+    .replace(/\(\s+/g, '(')
+    .replace(/\[\s+/g, '[')
+    .replace(/\s+([.,;:)\]])/g, '$1')
+    .replace(/,(?=[A-Za-z(])/g, ', ')
+    .replace(/;(?=\S)/g, '; ')
+    .replace(/(:)(?!\/\/|\d{2}\b)(?=[A-Za-z(₹])/g, '$1 ')
+    .replace(/\.([A-Z][a-z]{2,})/g, '. $1')
     .replace(/([.?!]\s+)([a-z])/g, (_m, sep, ch) => `${sep}${ch.toUpperCase()}`)
     .replace(/\s{2,}/g, ' ')
-    .replace(/\s+([.,;:])/g, '$1')
     .trim();
 
   s = capitalizePlacesAndInstitutions(preserveAcronymsCase(s));
@@ -882,7 +887,7 @@ export function polishUserSubmittedProse(rawText: string): string {
 
 /**
  * Formats a Schedule of Material Particulars cell value cleanly based on its field label
- * (addresses ordered as City, State - PIN; entity/model/person names in Title Case; prose in sentence case).
+ * without ever altering user-entered person names, residential addresses, or ID/serial/IMEI/phone/email numbers.
  */
 export function polishParticularValue(label: string, rawText: string): string {
   const s = cleanLegalProseText(rawText);
@@ -894,10 +899,19 @@ export function polishParticularValue(label: string, rawText: string): string {
   if (formattedDate) return formattedDate;
 
   const lblLower = String(label || '').toLowerCase();
-  if (/\b(?:address|location|place|city|town|district|state|premises|venue|handover|site|colony|locality)\b/i.test(lblLower)) {
+  if (/\b(?:pan|aadhaar|aadhar|gstin|cin|llpin|tan|imei|serial|chassis|engine|registration|folio|passport|voter|dl|licence|license|account|ifsc|utr|phone|mobile|tel|email|pin\s*code|pincode)\b/i.test(lblLower)) {
+    return s;
+  }
+  if (/\b(?:address|residential|permanent|premises|property\s*location|site\s*address)\b/i.test(lblLower)) {
     return polishAddressLine(s);
   }
-  if (/\b(?:name|seller|buyer|purchaser|landlord|tenant|lessor|lessee|father|mother|husband|spouse|deponent|applicant|brand|model|device|gadget|product|company|firm|bank|college|school|university|office|department|accessory|accessories|color|colour|storage|ram)\b/i.test(lblLower)) {
+  if (/\b(?:location|place|city|town|district|state|venue|handover|colony|locality)\b/i.test(lblLower)) {
+    return polishAddressLine(s);
+  }
+  if (/\b(?:father|mother|husband|spouse|witness|signatory|deponent|applicant|seller|buyer|purchaser|landlord|tenant|lessor|lessee)\b/i.test(lblLower) || /\bname\b/i.test(lblLower)) {
+    return formatPersonProperName(s);
+  }
+  if (/\b(?:brand|model|device|gadget|product|company|firm|bank|college|school|university|office|department|accessory|accessories|color|colour|storage|ram)\b/i.test(lblLower)) {
     return formatPlaceOrEntityName(s);
   }
   return polishUserSubmittedProse(s);
@@ -918,8 +932,16 @@ export function isGenericBoilerplateClauses(
     /\ba\s+certain\s+original\s+document\b/i.test(joined) ||
     /\ba\s+certain\s+(?:document|instrument|property)\b/i.test(joined) ||
     /\boriginal\s+official\s+document\b/i.test(joined) ||
+    /\bused\s+legal\s+document\b/i.test(joined) ||
+    /platform\s+neutrality|agreed\s*(?:&|and)\s*confirmed\s*:\s*platform/i.test(joined) ||
     /\[(?:insert|specify|enter|your)[^\]]*\]/i.test(joined)
   );
+}
+
+export function isGenericRolePlaceholderName(val: any): boolean {
+  const s = String(val ?? '').trim();
+  if (!s) return true;
+  return /^(?:first\s*party|second\s*party|seller|buyer|purchaser|tenant|lessee|landlord|lessor|deponent|declarant|executant|acceptor|vendor|client|service\s*provider|disclosing\s*party|receiving\s*party|partner|witness(?:\s*\d+)?|authorized\s*signatory|not\s*provided|n\/?a)$/i.test(s);
 }
 
 /**
@@ -1059,6 +1081,22 @@ export function getPartyRoleLabels(
       party1Full: 'FIRST PARTY (CLIENT / PRINCIPAL)',
       party2Short: 'SERVICE PROVIDER / VENDOR',
       party2Full: 'SECOND PARTY (SERVICE PROVIDER)'
+    };
+  }
+  if (/\b(co[\s-]*founder|founder|partnership|llp|joint\s*venture)\b/i.test(lower)) {
+    return {
+      party1Short: 'FIRST PARTNER / FOUNDER',
+      party1Full: 'FIRST PARTY (PARTNER / CO-FOUNDER)',
+      party2Short: 'SECOND PARTNER / FOUNDER',
+      party2Full: 'SECOND PARTY (PARTNER / CO-FOUNDER)'
+    };
+  }
+  if (/\b(employment|offer|appointment|retainership)\b/i.test(lower)) {
+    return {
+      party1Short: 'EMPLOYER',
+      party1Full: 'FIRST PARTY (EMPLOYER)',
+      party2Short: 'EMPLOYEE',
+      party2Full: 'SECOND PARTY (EMPLOYEE)'
     };
   }
   return {
@@ -1858,16 +1896,93 @@ export interface FallbackClauseContext {
   actReference?: string;
 }
 
-function findEntryVal(entries: ViewQaEntry[], keyPatterns: RegExp[]): string {
+function findEntryVal(entries: ViewQaEntry[], keyPatterns: RegExp[], excludeAnswerPattern?: RegExp): string {
   for (const pat of keyPatterns) {
-    const found = entries.find(
-      (e) => e.kind === 'field' && (pat.test(e.key) || pat.test(e.question))
-    );
-    if (found && found.answer && !isMissingPlaceholderValue(found.answer)) {
+    const found = entries.find((e) => {
+      if (e.kind !== 'field') return false;
+      if (!pat.test(e.key) && !pat.test(e.question)) return false;
+      if (!e.answer || isMissingPlaceholderValue(e.answer)) return false;
+      if (isPlatformIndemnityText(e.question) || isPlatformIndemnityText(e.answer) || isBannedNoiseText(e.answer)) return false;
+      if (/^\s*agreed\s*(?:&|and)\s*confirmed\s*:/i.test(e.answer)) return false;
+      if (excludeAnswerPattern && excludeAnswerPattern.test(e.answer.trim())) return false;
+      return true;
+    });
+    if (found) {
       return found.answer.trim();
     }
   }
   return '';
+}
+
+/**
+ * Resolves explicit witness opt-in / opt-out across payload & legalData so Witness blocks and
+ * "in the presence of the witnesses named below" appear ONLY when selected/submitted.
+ */
+export function resolveWitnessSelection(
+  orderLike: Record<string, any> | null | undefined,
+  submittedWitnesses: Array<{ name?: string; address?: string; phone?: string }> = []
+): { includeWitnesses: boolean; explicitlyOptedOut: boolean; explicitlyOptedIn: boolean } {
+  const o = (orderLike && typeof orderLike === 'object') ? orderLike : {};
+  const raw = (o.rawPayload && typeof o.rawPayload === 'object')
+    ? o.rawPayload
+    : (o.raw_payload && typeof o.raw_payload === 'object')
+      ? o.raw_payload
+      : o;
+  const orig = (raw.originalReceivedPayload && typeof raw.originalReceivedPayload === 'object') ? raw.originalReceivedPayload : {};
+  const ld = (o.legalData && typeof o.legalData === 'object') ? o.legalData : {};
+  const blocks = (raw.Blocks || raw.blocks || orig.Blocks || orig.blocks || o.Blocks || o.blocks || {}) as Record<string, any>;
+  const b5 = (blocks.block5_witness_verification_and_meta || {}) as Record<string, any>;
+  const formData = (raw.formData || raw.fields || raw.answers || {}) as Record<string, any>;
+
+  const optOutFlags = [
+    ld.noWitness, ld.noWitnesses, ld.skipWitnesses, ld.withoutWitnesses,
+    raw.noWitness, raw.noWitnesses, raw.skipWitnesses, raw.withoutWitnesses,
+    b5.noWitness, b5.noWitnesses, formData.noWitness, formData.noWitnesses
+  ];
+  if (optOutFlags.some((v) => v === true || /^(?:true|yes)$/i.test(String(v || '').trim()))) {
+    return { includeWitnesses: false, explicitlyOptedOut: true, explicitlyOptedIn: false };
+  }
+
+  const boolOrStrCandidates = [
+    ld.includeWitnesses,
+    raw.includeWitnesses, raw.addWitnesses, raw.withWitnesses, raw.wantWitnesses,
+    raw.needWitnesses, raw.requireWitnesses, raw.witnessRequired, raw.witnessOption, raw.witnessSelection,
+    b5.includeWitnesses, b5.addWitnesses, b5.withWitnesses, b5.witnessRequired, b5.witnessOption,
+    formData.includeWitnesses, formData.addWitnesses, formData.withWitnesses, formData.witnessRequired, formData.witnessOption,
+    orig.includeWitnesses, orig.addWitnesses, orig.withWitnesses, orig.witnessRequired
+  ];
+
+  let explicitlyOptedOut = false;
+  let explicitlyOptedIn = false;
+  for (const val of boolOrStrCandidates) {
+    if (val === undefined || val === null || val === '') continue;
+    if (val === false) {
+      explicitlyOptedOut = true;
+      break;
+    }
+    if (val === true) {
+      explicitlyOptedIn = true;
+      continue;
+    }
+    const s = String(val).trim().toLowerCase();
+    if (/^(?:no|false|none|without\s*witness(?:es)?|no\s*witness(?:es)?|skip|not\s*required|opt\s*out)$/i.test(s)) {
+      explicitlyOptedOut = true;
+      break;
+    }
+    if (/^(?:yes|true|with\s*witness(?:es)?|include|required|opt\s*in)$/i.test(s)) {
+      explicitlyOptedIn = true;
+    }
+  }
+
+  if (explicitlyOptedOut) {
+    return { includeWitnesses: false, explicitlyOptedOut: true, explicitlyOptedIn: false };
+  }
+  const hasSubmitted = Array.isArray(submittedWitnesses) && submittedWitnesses.length > 0;
+  return {
+    includeWitnesses: hasSubmitted || explicitlyOptedIn,
+    explicitlyOptedOut: false,
+    explicitlyOptedIn
+  };
 }
 
 function deriveClauseTopicTitle(text: string, category: LegalDocumentCategory): string {
@@ -2055,7 +2170,23 @@ export function refineClausesWithDocumentSpecifics(
  */
 export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): CleanClause[] {
   const built: Array<{ id: string; title: string; body: string }> = [];
-  const entries = ctx.viewQaEntries || [];
+  const baseEntries = ctx.viewQaEntries || [];
+  const extraPartEntries: ViewQaEntry[] = (ctx.particularsRows || []).map((r) => ({
+    kind: 'field' as const,
+    pageTitle: 'Particulars',
+    key: r.label,
+    question: r.label,
+    answer: r.value
+  }));
+  const seenMerged = new Set<string>(baseEntries.map((e) => `${normStr(e.key || e.question)}::${normStr(e.answer)}`));
+  const entries: ViewQaEntry[] = [...baseEntries];
+  for (const pe of extraPartEntries) {
+    const sig = `${normStr(pe.key || pe.question)}::${normStr(pe.answer)}`;
+    if (!seenMerged.has(sig)) {
+      seenMerged.add(sig);
+      entries.push(pe);
+    }
+  }
   const assembledAddrs = assembleSplitAddresses(entries);
   const effectiveParty1Addr = mergeAddressSegments([ctx.party1Address, assembledAddrs.party1FullAddress], assembledAddrs.party1Pincode);
   const effectivePropAddr = mergeAddressSegments([ctx.propAddress, assembledAddrs.premisesFullAddress]);
@@ -2196,30 +2327,59 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
   } else {
     const isGadgetSaleDoc =
       /\b(?:used|old)\s*(?:phone|mobile|laptop|electronics?|gadget|gajist)|(?:phone|mobile).*laptop.*(?:gadget|gajist|electronic|sales)/i.test(ctx.docTitle) ||
-      Boolean(findEntryVal(entries, [/^devicetype$/i, /^devicebrand$/i, /^devicemodel$/i, /^imei/i, /serialnumber/i]));
+      Boolean(findEntryVal(entries, [/^devicetype$/i, /^devicebrand$/i, /^devicemodel$/i, /^imei(?:number|no)?$/i, /^serialnumber$/i]));
 
     if (isGadgetSaleDoc && !isDecl) {
-      const deviceCategory = formatPlaceOrEntityName(findEntryVal(entries, [/devicetype|gadgettype|category|itemtype|producttype/i])) || 'Electronic Device / Gadget';
-      const brandModel = formatPlaceOrEntityName(
-        [
-          findEntryVal(entries, [/devicebrand|brandname|^brand$|manufacturer|make/i]),
-          findEntryVal(entries, [/devicemodel|modelname|^model$|variant/i])
-        ].filter(Boolean).join(' ')
-      ) || formatPlaceOrEntityName(findEntryVal(entries, [/device|productname|itemname/i])) || 'Electronic Gadget';
-      const imeiSerial = findEntryVal(entries, [/imei|serialnumber|serialno|deviceid/i]);
-      const rawPrice = findEntryVal(entries, [/saleprice|sellingprice|consideration|purchaseprice|price|amount/i]);
+      const NON_DEVICE_TYPE_RE = /^(?:legal\s*document|legal|agreement|affidavit|declaration|noc|custom_document|form|sales\s*agreement)$/i;
+      const rawDeviceCategory = findEntryVal(
+        entries,
+        [/^(?:device|gadget|electronics?|product|item)[_\s-]*(?:type|category|kind)$/i, /\b(?:device|gadget|product|item)\s+(?:type|category)\b/i],
+        NON_DEVICE_TYPE_RE
+      );
+      const rawBrand = findEntryVal(entries, [/^(?:device)?brand(?:name)?$/i, /\b(?:device|gadget)\s*brand\b/i, /^manufacturer$/i, /^make$/i]);
+      const rawModel = findEntryVal(entries, [/^(?:device)?model(?:name|number)?$/i, /\b(?:device|gadget)\s*model\b/i, /^variant$/i]);
+      const brandModelRaw = [rawBrand, rawModel].filter(Boolean).join(' ') || findEntryVal(entries, [/^(?:device|productname|itemname)$/i]);
+      const brandModel = formatPlaceOrEntityName(brandModelRaw);
+      const imeiSerial = findEntryVal(entries, [/\b(?:imei|serial\s*(?:no\.?|number)|device\s*id)\b/i]);
+
+      const inferredDeviceCategory = (() => {
+        if (rawDeviceCategory) return formatPlaceOrEntityName(rawDeviceCategory);
+        const deviceHint = `${brandModel} ${rawBrand} ${rawModel}`.toLowerCase();
+        if (/\b(?:laptop|macbook|notebook|chromebook|thinkpad|ideapad|pavilion|inspiron|vivobook|zenbook|legion|rog|victus)\b/i.test(deviceHint)) {
+          return 'Laptop';
+        }
+        if (/\b(?:tablet|ipad|tab)\b/i.test(deviceHint)) {
+          return 'Tablet';
+        }
+        if (
+          /\b(?:phone|mobile|smartphone|iphone|samsung|redmi|oneplus|vivo|oppo|realme|pixel|poco|galaxy|motorola|moto|nokia|xiaomi|iqoo|nothing|a0\d|m\d{2}|s2\d)\b/i.test(deviceHint) ||
+          /\bimei\b/i.test(entries.map((e) => `${e.key} ${e.question}`).join(' '))
+        ) {
+          return 'Mobile Phone / Gadget';
+        }
+        return 'Electronic Gadget';
+      })();
+
+      const deviceLabelWithModel = brandModel ? `${inferredDeviceCategory} — ${brandModel}` : inferredDeviceCategory;
+      const shortAssetRef = brandModel || inferredDeviceCategory;
+      const rawPrice = findEntryVal(entries, [/\b(?:sale|selling|purchase)\s*price\b/i, /\bconsideration(?:\s*amount)?\b/i, /^(?:saleprice|sellingprice|purchaseprice|price|amount)$/i]);
       const formattedPrice = rawPrice ? (/₹|rs/i.test(rawPrice) ? polishUserSubmittedProse(rawPrice) : `₹${rawPrice}/-`) : 'the mutually agreed consideration';
-      const paymentMode = polishUserSubmittedProse(findEntryVal(entries, [/paymentmode|paymentmethod|modeofpayment|utr|transaction/i]));
-      const condition = polishUserSubmittedProse(findEntryVal(entries, [/condition|physicalcondition|workingstatus|defect/i]));
-      const accessories = polishUserSubmittedProse(findEntryVal(entries, [/accessories|includeditems|box|charger|originalbill|invoice/i]));
-      const rawHandoverDate = findEntryVal(entries, [/handoverdate|deliverydate|saledate|dateofsale/i]);
+      const rawPaymentMode = findEntryVal(
+        entries,
+        [/^(?:paymentmode|paymentmethod|modeofpayment|paymenttype|paidvia|transactionmode)$/i, /\b(?:payment\s*(?:mode|method|type)|mode\s*of\s*payment|paid\s*via|transaction\s*(?:mode|method|ref|id)|utr\s*(?:no|number|ref)?)\b/i],
+        /platform\s*neutrality|agreed\s*(?:&|and)\s*confirmed/i
+      );
+      const paymentMode = rawPaymentMode && !isPlatformIndemnityText(rawPaymentMode) ? polishUserSubmittedProse(rawPaymentMode) : '';
+      const condition = polishUserSubmittedProse(findEntryVal(entries, [/^(?:condition|physicalcondition|workingstatus|defect)$/i, /\b(?:device|physical|working)\s*(?:condition|status)\b/i]));
+      const accessories = polishUserSubmittedProse(findEntryVal(entries, [/^(?:accessories|includeditems|originalbill|invoice)$/i, /\b(?:included\s*accessories|box|charger|original\s*bill)\b/i]));
+      const rawHandoverDate = findEntryVal(entries, [/\b(?:handover|delivery|sale)\s*date\b/i, /^dateofsale$/i]);
       const handoverDate = formatDateDDMMYYYY(rawHandoverDate) || polishUserSubmittedProse(rawHandoverDate);
 
       const idPart = imeiSerial ? ` (IMEI / Serial No.: ${imeiSerial})` : '';
       built.push({
         id: 'gadget-sale-transfer',
         title: 'Sale, Delivery & Transfer of Ownership',
-        body: `The Seller (First Party) hereby agrees to sell, transfer, and deliver full ownership, title, and peaceful physical possession of the used ${deviceCategory} — ${brandModel}${idPart} — to the Buyer (Second Party)${handoverDate ? ` on ${handoverDate}` : ''}, and the Buyer agrees to purchase and accept the same free from all prior liens, hypothecations, or third-party claims.`
+        body: `The Seller (First Party) hereby agrees to sell, transfer, and deliver full ownership, title, and peaceful physical possession of the used ${deviceLabelWithModel}${idPart} to the Buyer (Second Party)${handoverDate ? ` on ${handoverDate}` : ''}, and the Buyer agrees to purchase and accept the same free from all prior liens, hypothecations, or third-party claims.`
       });
       built.push({
         id: 'gadget-consideration',
@@ -2229,12 +2389,12 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
       built.push({
         id: 'gadget-title-warranty',
         title: 'Lawful Ownership & Non-Stolen Undertaking',
-        body: `The Seller unequivocally represents and warrants that the said ${brandModel}${idPart} is their bona fide, lawfully acquired personal property, is not stolen, lost, financed under any active EMI lock, blacklisted, or involved in any police/cyber complaint or legal dispute, and undertakes to fully indemnify the Buyer against any defect in title arising prior to handover.`
+        body: `The Seller unequivocally represents and warrants that the said ${shortAssetRef}${idPart} is their bona fide, lawfully acquired personal property, is not stolen, lost, financed under any active EMI lock, blacklisted, or involved in any police/cyber complaint or legal dispute, and undertakes to fully indemnify the Buyer against any defect in title arising prior to handover.`
       });
       built.push({
         id: 'gadget-condition-inspection',
         title: 'Inspection, Working Condition & Accessories',
-        body: `The Buyer confirms having thoroughly inspected and tested the hardware, display, battery, ports, and functionality of the said ${brandModel}${condition ? ` (recorded condition: ${lowerFirst(condition)})` : ''} and accepts delivery on an "As-Is-Where-Is" basis${accessories ? `, together with included accessories/records: ${accessories}` : ''}. Post-delivery operational risk and responsibility shall rest solely with the Buyer.`
+        body: `The Buyer confirms having thoroughly inspected and tested the hardware, display, battery, ports, and functionality of the said ${shortAssetRef}${condition ? ` (recorded condition: ${lowerFirst(condition)})` : ''} and accepts delivery on an "As-Is-Where-Is" basis${accessories ? `, together with included accessories/records: ${accessories}` : ''}. Post-delivery operational risk and responsibility shall rest solely with the Buyer.`
       });
       built.push({
         id: 'gadget-data-reset',

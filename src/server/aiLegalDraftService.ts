@@ -28,6 +28,7 @@ import {
   isBannedNoiseKey,
   isBannedNoiseText,
   isGenericBoilerplateClauses,
+  isGenericRolePlaceholderName,
   isMissingPlaceholderValue,
   isPlatformIndemnityText,
   isViewEntryCoveredInText,
@@ -35,8 +36,10 @@ import {
   mergeAddressSegments,
   normalizeDatesInProse,
   polishAddressLine,
+  polishParticularValue,
   polishUserSubmittedProse,
   refineClausesWithDocumentSpecifics,
+  resolveWitnessSelection,
   shouldDiscardPrebuiltPreamble,
   syncVerificationClauseCount,
   synthesizeNaturalClauseFromEntry,
@@ -46,7 +49,7 @@ import {
 import { extractOrderQaDocument } from '../utils/qaPayloadUtils';
 
 const DEFAULT_GEMINI_TIMEOUT_MS = 30000;
-export const CURRENT_AI_DRAFT_VERSION = 9;
+export const CURRENT_AI_DRAFT_VERSION = 10;
 
 export type AiDraftErrorCode =
   | 'MISSING_API_KEY'
@@ -332,23 +335,23 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
   for (const src of witnessSources) {
     if (Array.isArray(src)) {
       for (const w of src) {
-        if (typeof w === 'string' && !isPlaceholderWitness(w)) {
+        if (typeof w === 'string' && !isPlaceholderWitness(w) && !isGenericRolePlaceholderName(w)) {
           witnesses.push({ name: w.trim() });
         } else if (w && typeof w === 'object') {
           const wName = String(w.name || w.fullName || '').trim();
           const wAddr = String(w.address || w.fullAddress || '').trim();
           const wPhone = String(w.phone || w.mobile || '').trim();
-          if (!isPlaceholderWitness(wName) || !isPlaceholderWitness(wAddr) || !isPlaceholderWitness(wPhone)) {
+          if ((!isPlaceholderWitness(wName) && !isGenericRolePlaceholderName(wName)) || !isPlaceholderWitness(wAddr) || !isPlaceholderWitness(wPhone)) {
             witnesses.push({
-              name: isPlaceholderWitness(wName) ? 'Witness' : wName,
+              name: isPlaceholderWitness(wName) || isGenericRolePlaceholderName(wName) ? 'Witness' : wName,
               ...(isPlaceholderWitness(wAddr) ? {} : { address: wAddr }),
               ...(isPlaceholderWitness(wPhone) ? {} : { phone: wPhone }),
             });
           }
         }
       }
-    } else if (typeof src === 'string' && !isPlaceholderWitness(src)) {
-      src.split(/[\n;]+/).map((s) => s.trim()).filter((s) => !isPlaceholderWitness(s)).forEach((name) => {
+    } else if (typeof src === 'string' && !isPlaceholderWitness(src) && !isGenericRolePlaceholderName(src)) {
+      src.split(/[\n;]+/).map((s) => s.trim()).filter((s) => !isPlaceholderWitness(s) && !isGenericRolePlaceholderName(s)).forEach((name) => {
         witnesses.push({ name });
       });
     }
@@ -360,9 +363,9 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
     for (const idx of [1, 2, 3]) {
       const wn = b5[`witness${idx}Name`] || raw[`witness${idx}Name`] || orderData[`witness${idx}Name`];
       const wa = b5[`witness${idx}Address`] || raw[`witness${idx}Address`] || orderData[`witness${idx}Address`];
-      if (!isPlaceholderWitness(wn) || !isPlaceholderWitness(wa)) {
+      if ((!isPlaceholderWitness(wn) && !isGenericRolePlaceholderName(wn)) || !isPlaceholderWitness(wa)) {
         witnesses.push({
-          name: isPlaceholderWitness(wn) ? `Witness ${idx}` : String(wn).trim(),
+          name: isPlaceholderWitness(wn) || isGenericRolePlaceholderName(wn) ? `Witness ${idx}` : String(wn).trim(),
           ...(isPlaceholderWitness(wa) ? {} : { address: String(wa).trim() }),
         });
       }
@@ -403,8 +406,8 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
     orderData.party2Name ||
     '';
   const hasSubmittedSecondParty = Boolean(
-    (typeof p2Name === 'string' && p2Name.trim() && !isMissingPlaceholderValue(p2Name) && !/^(second party|buyer|tenant)$/i.test(p2Name.trim())) ||
-    (p2Candidate && typeof p2Candidate === 'object' && Object.values(p2Candidate).some((v) => !isEmptyVal(v))) ||
+    (typeof p2Name === 'string' && p2Name.trim() && !isMissingPlaceholderValue(p2Name) && !isGenericRolePlaceholderName(p2Name)) ||
+    (p2Candidate && typeof p2Candidate === 'object' && Object.entries(p2Candidate).some(([pk, v]) => !isEmptyVal(v) && !(/(?:name|role)/i.test(pk) && isGenericRolePlaceholderName(v)))) ||
     !isEmptyVal(raw.buyerPhone || raw.buyerEmail || raw.buyerAddress || raw.purchaserAddress || raw.tenantAddress || raw.secondPartyAddress)
   );
 
@@ -458,10 +461,13 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
     hasRealParty2: hasSubmittedSecondParty
   });
 
+  const witnessSelection = resolveWitnessSelection(orderData, witnesses);
+
   return {
     docCategory,
     hasSubmittedWitnesses: witnesses.length > 0,
     submittedWitnesses: witnesses,
+    witnessSelection,
     hasSubmittedSecondParty: docCategory === 'affidavit' || docCategory === 'noc' ? false : hasSubmittedSecondParty,
     hasSubmittedPropertyTerms,
     confirmedDeclarations,
@@ -514,17 +520,19 @@ function buildCategoryBlueprintInstruction(category: LegalDocumentCategory): str
     case 'agreement':
     default:
       return `MANDATORY INSTRUMENT CATEGORY: FORMAL INDIAN LEGAL AGREEMENT / DEED
-- Dynamically adapt to ANY bilateral/commercial instrument from the form title and submitted View pages (Rent/Lease, Used Phone/Laptop/Gadgets Sale, Vehicle/Equipment Sale, NDA, Service/Freelancer/Vendor/Consultancy, Co-Founder, Partnership/MOU/Sponsorship, Settlement, Loan).
+- Dynamically adapt to ANY bilateral/commercial instrument from the form title and submitted View pages (Rent/Lease, Used Phone/Laptop/Gadgets Sale, Vehicle/Equipment Sale, NDA, Service/Freelancer/Vendor/Consultancy, Co-Founder, Partnership/LLP/MOU/Sponsorship, Settlement, Loan).
 - documentTitle: Formal uppercase Agreement title matching exact transaction.
 - statutoryArticle: Appropriate Indian Act/Stamp reference (e.g., "Indian Contract Act, 1872 • Art. 5 Indian Stamp Act").
-- preambleText: Formal execution header naming Place, Date, Stamp Duty (only if > 0), and Stamp Paid By (only if submitted), introducing BOTH First Party and Second Party cleanly (NEVER repeat State twice like "at Uttar Pradesh (Uttar Pradesh)").
+- preambleText: Formal execution header naming Place, Date, Stamp Duty (only if > 0), and Stamp Paid By (only if submitted), introducing BOTH First Party (individual or Partnership/LLP/Company with Authorized Signatory/GSTIN/CIN if given) and Second Party cleanly (NEVER repeat State twice like "at Uttar Pradesh (Uttar Pradesh)").
 - recital: Cohesive "WHEREAS" recitals setting out transaction background using real submitted details and complete assembled addresses.
 - operativeHeading: "NOW THEREFORE THIS AGREEMENT WITNESSETH AND IT IS HEREBY MUTUALLY AGREED AS UNDER:"
-- clauses: Crisp, non-repetitive numbered legal clauses weaving 100% of EVERY non-empty detail submitted across ALL View pages into formal, spotless Indian legal English.
+- clauses: Crisp, non-repetitive numbered legal clauses (using proper sentence case, never double-numbering) weaving 100% of EVERY non-empty detail submitted across ALL View pages into formal, spotless Indian legal English.
+  • CRITICAL AGREEMENT ACCURACY: NEVER write vague phrases like "the used Legal Document — [Model]"! Always state the exact item/device/category (e.g., "the used Mobile Phone / Gadget — Samsung A03 (IMEI / Serial No.: ...)").
+  • NEVER merge "Agreed & Confirmed: Platform Neutrality" or platform disclaimer text into Payment Mode or any other clause.
 - particularsTable: Concise 5 to 8 short factual rows for key commercial/asset/property terms (never duplicate Party details, split address pieces, or long narrative paragraphs).
 - verificationClause: "".
 - includeSecondParty MUST be true.
-- closingStatement: "IN WITNESS WHEREOF, the First Party and the Second Party have set their respective hands hereunto at [Place] on [Date] in the presence of the witnesses named below."`;
+- closingStatement: Set to "IN WITNESS WHEREOF, the First Party and the Second Party have executed and signed this Agreement at [Place] on [Date]." by default; ONLY append "in the presence of the witnesses named below" when includeWitnesses is explicitly TRUE.`;
   }
 }
 
@@ -627,15 +635,16 @@ MANDATORY DATA COMPLETENESS, GRAMMAR, SPELLING, CAPITALIZATION & PLACE RULES:
 1. DYNAMIC COVERAGE ACROSS ALL ~28-30 FORMS (ZERO HARDCODED ASSUMPTIONS):
    - Inspect EVERY non-empty field, date, party detail, asset/property detail, checkbox, and narrative inside \`completeViewFormPages\` and \`submittedOrderPayload\`.
    - Weave EVERY meaningful user-submitted detail naturally into the instrument (omitting ONLY proof logs, billing total price, internal IDs, and unsubmitted/empty fields). NEVER invent facts not present in the input.
-2. SPOTLESS SPELLING, GRAMMAR, CAPITALIZATION & ACRONYMS (CRITICAL — NEVER COPY RAW TYPOS VERBATIM):
-   - NEVER dump unedited form inputs with typos, lowercase names/places, or broken English/Hinglish! Repair ALL spelling, grammar, sentence structure, punctuation, and casing cleanly:
-     • Capitalize personal names, father/relative names, cities, states, landmarks, stations, and schools/colleges in proper Title Case (e.g., "rahul sharma" -> "Rahul Sharma", "station mainpuri" -> "Station Mainpuri", "bnc college" -> "BNC College", "teacher colony" -> "Teacher Colony").
-     • Always capitalize Indian acronyms & terms properly: PAN / PAN Card (NEVER "pen card" or "pan"), Aadhaar / Aadhaar Card (NEVER "adhar"/"aadhar"), GST, GSTIN, IMEI, DOB, PIN Code, IFSC, UPI, UTR, RTO, RC, NOC, NDA, ITR, FIR, LLP, OPC, MSME, FSSAI, EMI, KYC, BNC.
-     • Rewrite rough user text (e.g., "i have sale my phone" -> "Seller has agreed to sell and transfer the said device", "recieved", "spesially", "agrement") into authoritative, grammatically flawless Indian legal English.
-   - ALWAYS name the exact submitted document, certificate, property, vehicle, gadget, business, bank account, or reference number directly inside numbered clauses (e.g., "my original PAN Card (bearing Document No. BIFY8AFJN8)" — NEVER vague "my original document").
-   - STRICTLY BANNED: NEVER write robotic filler like "That regarding [Field], it is affirmed/confirmed that..." or raw "Field: Value." key-value dumps inside numbered clauses!
+2. SPOTLESS SPELLING, GRAMMAR, SENTENCE CASE & USER DATA PRESERVATION (CRITICAL):
+   - NEVER alter, re-spell, or "auto-correct" user-entered personal names (First Party, Second Party, Father/Husband Name, Witnesses, Signatories), permanent residential addresses, PAN/Aadhaar/GSTIN/CIN/IDs, IMEI/Serial numbers, phone numbers, or email addresses — preserve their exact spelling/digits verbatim (only fix all-lowercase or all-caps casing gently and remove duplicate state repeats).
+   - DO repair ALL spelling mistakes, typos, grammar, sentence case, and punctuation spacing cleanly in surrounding template prose, labels, and descriptive text:
+     • Use proper sentence case inside normal clause sentences (no random middle-word capitalization) and consistent defined terms ("First Party", "Second Party", "Seller", "Buyer", "Agreement").
+     • Always format acronyms cleanly: PAN / PAN Card (NEVER "pan crd"/"pen card"), Aadhaar / Aadhaar Card, GST, GSTIN, CIN, IMEI, DOB, PIN Code, IFSC, UPI, UTR, RTO, RC, NOC, NDA, ITR, FIR, LLP, OPC, MSME, FSSAI, EMI, KYC.
+     • Rewrite rough user descriptions (e.g., "i have sale my phone", "Submisston", "specilically", "recieved") into authoritative, grammatically flawless Indian legal English with clean single-space punctuation.
+   - ALWAYS name the exact submitted document, asset, device category, model, vehicle, property, or reference number directly inside numbered clauses (NEVER say "the used Legal Document" or "my original document").
+   - STRICTLY BANNED: NEVER write robotic filler ("That regarding [Field]..."), platform neutrality/disclaimer text inside Payment Mode or clauses, or double numbering ("1. 1.").
 3. INDIAN ADDRESS ORDER, ZERO DUPLICATE CITY/STATE & STRICT DD/MM/YYYY DATES (CRITICAL):
-   - ALWAYS format Indian addresses in natural order: House/Locality, City, State - PIN (e.g., "Mainpuri, Uttar Pradesh - 205001", NEVER "Uttar Pradesh, Mainpuri - 205001").
+   - ALWAYS preserve permanent residential address spelling verbatim while ordering Indian address hierarchy naturally: House/Locality, City, State - PIN (e.g., "Mainpuri, Uttar Pradesh - 205001", NEVER "Uttar Pradesh, Mainpuri - 205001").
    - NEVER repeat a city or state name twice (NEVER output "Uttar Pradesh, Uttar Pradesh", "Uttar Pradesh (Uttar Pradesh)", or "New Delhi, New Delhi"!). Use the exact formatted execution location \`${formattedExecLoc}\` when city equals state.
    - Format EVERY calendar date strictly as DD/MM/YYYY (e.g., 14/12/2026) across preambleText, verificationClause, closingStatement, clauses, and particularsTable. NEVER output YYYY-MM-DD dates anywhere.
 4. SPLIT-ADDRESS ASSEMBLY (CRITICAL):
@@ -647,9 +656,9 @@ MANDATORY DATA COMPLETENESS, GRAMMAR, SPELLING, CAPITALIZATION & PLACE RULES:
    - In \`verificationClause\` (for Affidavits/Verified Declarations), ensure "paragraphs 1 to [N]" matches the EXACT final count of items in your \`clauses\` array.
 6. CONCISE SCHEDULE & CLEAN OUTPUT:
    - Keep \`particularsTable\` concise (4 to 8 short key-value factual rows max so it fits cleanly on one page without spilling). Put narrative facts inside numbered \`clauses\`.
-   - NEVER output "Not Provided", "Not Applicable", "Not Mentioned", "N/A", "TBD", "Unknown", "None", "Nil", "____", "[Insert ...]", raw metadata badges ("(Mandatory)", "Ticked (Checked)", "Terms Responses", "Is Above18", "Page Number", "Section Title", "Total Price"), internal IDs ("cot_har_..."), or platform indemnity text.
+   - NEVER output "Not Provided", "Not Applicable", "Not Mentioned", "N/A", "TBD", "Unknown", "None", "Nil", "____", "[Insert ...]", raw metadata badges ("(Mandatory)", "Ticked (Checked)", "Terms Responses", "Is Above18", "Page Number", "Section Title", "Total Price"), internal IDs ("cot_har_..."), or platform indemnity / Platform Neutrality text.
 7. STRUCTURAL FLAGS:
-   - WITNESSES: \`hasSubmittedWitnesses\` is ${presence.hasSubmittedWitnesses ? 'TRUE (include submitted witnesses cleanly)' : presence.docCategory === 'agreement' ? 'FALSE (bilateral agreement: reference Witness 1 / Witness 2 signature lines at closing)' : 'FALSE — set includeWitnesses = false and NEVER mention witnesses anywhere'}.
+   - WITNESSES: \`includeWitnesses\` MUST be ${presence.witnessSelection.includeWitnesses ? 'TRUE (include submitted or opted-in witnesses cleanly)' : 'FALSE — witnesses were NOT selected/submitted. Set includeWitnesses = false and DO NOT mention witnesses or write "in the presence of the witnesses named below" in closingStatement or anywhere else'}.
    - SECOND PARTY: \`hasSubmittedSecondParty\` is ${presence.hasSubmittedSecondParty ? 'TRUE' : presence.docCategory === 'agreement' ? 'TRUE (bilateral agreement: treat as First Party and Second Party)' : 'FALSE — set includeSecondParty = false and NEVER mention Second Party'}.
    - PROPERTY TERMS: \`hasSubmittedPropertyTerms\` is ${presence.hasSubmittedPropertyTerms ? 'TRUE' : 'FALSE — set includePropertySchedule = false and DO NOT invent lease/rent boilerplate'}.`;
 
@@ -823,10 +832,13 @@ MANDATORY DATA COMPLETENESS, GRAMMAR, SPELLING, CAPITALIZATION & PLACE RULES:
     const cleanedParticulars: Array<{ label: string; value: string }> = Array.isArray(parsed.particularsTable)
       ? parsed.particularsTable
           .filter((r: any) => r && r.label && r.value && !isMissingPlaceholderValue(r.value))
-          .map((r: any) => ({
-            label: cleanLegalProseText(String(r.label)),
-            value: polishUserSubmittedProse(String(r.value)),
-          }))
+          .map((r: any) => {
+            const lbl = cleanLegalProseText(String(r.label));
+            return {
+              label: lbl,
+              value: polishParticularValue(lbl, String(r.value)),
+            };
+          })
           .filter((r: { label: string; value: string }) => {
             if (!r.label || !r.value) return false;
             if (SPLIT_ADDRESS_LABEL_NORMS.has(normKey(r.label))) return false;
@@ -838,10 +850,7 @@ MANDATORY DATA COMPLETENESS, GRAMMAR, SPELLING, CAPITALIZATION & PLACE RULES:
           .slice(0, 8)
       : [];
 
-    const finalIncludeWitnesses =
-      presence.docCategory === 'agreement'
-        ? parsed.includeWitnesses !== false
-        : presence.hasSubmittedWitnesses && parsed.includeWitnesses !== false;
+    const finalIncludeWitnesses = presence.witnessSelection.includeWitnesses;
     const finalIncludeSecondParty =
       presence.docCategory !== 'affidavit' &&
       presence.docCategory !== 'noc' &&
@@ -855,7 +864,10 @@ MANDATORY DATA COMPLETENESS, GRAMMAR, SPELLING, CAPITALIZATION & PLACE RULES:
     } else if (!finalIncludeWitnesses && /witness/i.test(closingText) && !/IN WITNESS WHEREOF/i.test(closingText)) {
       closingText = '';
     } else if (!finalIncludeWitnesses) {
-      closingText = closingText.replace(/\s*in the presence of the (?:following )?witnesses(?:\s*named\s*below)?\s*:?/gi, '').trim();
+      closingText = closingText
+        .replace(/,?\s*in the presence of the (?:following )?witnesses(?:\s*named\s*below)?\s*:?/gi, '')
+        .replace(/\s+\./g, '.')
+        .trim();
     }
 
     let cleanPreamble = polishUserSubmittedProse(String(parsed.preambleText || ''));
@@ -980,7 +992,7 @@ MANDATORY DATA COMPLETENESS, GRAMMAR, SPELLING, CAPITALIZATION & PLACE RULES:
         searchableText += ` ${synthesized.body}`;
         searchableNorm = normKey(searchableText);
       } else {
-        const polishedVal = polishUserSubmittedProse(entry.answer);
+        const polishedVal = polishParticularValue(entry.question, entry.answer);
         if (!polishedVal) continue;
         // Concise short facts (<60 chars) fit into particularsTable up to 8 rows; everything else weaves naturally as prose clauses
         if (polishedVal.length > 60 || cleanedParticulars.length >= 8) {

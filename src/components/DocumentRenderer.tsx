@@ -36,6 +36,7 @@ import {
   isBannedNoiseKey,
   isBannedNoiseText,
   isGenericBoilerplateClauses,
+  isGenericRolePlaceholderName,
   isMissingPlaceholderValue,
   isPlatformIndemnityText,
   isViewEntryCoveredInText,
@@ -47,6 +48,7 @@ import {
   polishParticularValue,
   polishUserSubmittedProse,
   refineClausesWithDocumentSpecifics,
+  resolveWitnessSelection,
   shouldDiscardPrebuiltPreamble,
   syncVerificationClauseCount,
   synthesizeNaturalClauseFromEntry,
@@ -336,6 +338,14 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     return '';
   };
 
+  const pickNameVal = (...candidates: any[]): string => {
+    for (const c of candidates) {
+      const s = safeStr(c).trim();
+      if (s !== '' && !isMissingPlaceholderValue(s) && !isGenericRolePlaceholderName(s)) return s;
+    }
+    return '';
+  };
+
   // Canonical Strict 4-Category Routing: 'agreement' | 'affidavit' | 'noc' | 'declaration'
   const docCategory: LegalDocumentCategory = useMemo(
     () => classifyLegalDocumentCategory(order, legalData, nestedCtx),
@@ -348,10 +358,28 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     [docCategory, rawDisplayTitle]
   );
 
+  const viewP1Name = useMemo(
+    () =>
+      findAuthoritativeViewField(viewQaEntries, [
+        /^(?:seller|landlord|lessor|first\s*party|employer|disclosing\s*party|owner|deponent|declarant)(?:\s*full)?\s*name$/i,
+        /\b(?:first\s*party|seller|landlord|lessor)\b.*\bname\b/i
+      ]),
+    [viewQaEntries]
+  );
+
+  const viewP2Name = useMemo(
+    () =>
+      findAuthoritativeViewField(viewQaEntries, [
+        /^(?:buyer|purchaser|tenant|lessee|second\s*party|vendor|service\s*provider|employee|receiving\s*party|partner\s*2|co[\s-]*founder)(?:\s*full)?\s*name$/i,
+        /\b(?:second\s*party|buyer|purchaser|tenant|lessee)\b.*\bname\b/i
+      ]),
+    [viewQaEntries]
+  );
+
   const party1Raw = safeObj(legalData.party1);
   const party1 = useMemo(
     () => {
-      const rawName = pickVal(party1Raw.fullName, party1Raw.name, nestedCtx.party1.fullName, order?.clientName) || 'Deponent / Executant';
+      const rawName = pickNameVal(party1Raw.fullName, party1Raw.name, nestedCtx.party1.fullName, viewP1Name, order?.clientName) || 'Deponent / Executant';
       const rawRel = pickVal(party1Raw.relativeName, party1Raw.fatherName, party1Raw.fatherHusbandName, nestedCtx.party1.relativeName);
       const rawAddr = mergeAddressSegments([
         party1Raw.address,
@@ -372,6 +400,10 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         email: pickVal(party1Raw.email, nestedCtx.party1.email, order?.clientEmail),
         address: polishAddressLine(rawAddr),
         entityType: formatPersonProperName(pickVal(party1Raw.entityType, nestedCtx.party1.entityType)),
+        authorizedSignatory: formatPersonProperName(pickVal(party1Raw.authorizedSignatory, nestedCtx.party1.authorizedSignatory)),
+        designation: polishUserSubmittedProse(pickVal(party1Raw.designation, nestedCtx.party1.designation)),
+        gstin: pickVal(party1Raw.gstin, nestedCtx.party1.gstin).toUpperCase(),
+        cin: pickVal(party1Raw.cin, nestedCtx.party1.cin).toUpperCase(),
         aadhaar: pickVal(party1Raw.aadhaar, party1Raw.aadhaarNumber, party1Raw.aadhaarLast4, nestedCtx.party1.aadhaar),
         pincode: pickVal(party1Raw.pincode, nestedCtx.party1.pincode, assembledAddresses.party1Pincode),
         signedByPoa: Boolean(party1Raw.signedByPoa ?? nestedCtx.party1.signedByPoa),
@@ -379,7 +411,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         propertyOwnershipProofType: polishUserSubmittedProse(pickVal(party1Raw.propertyOwnershipProofType, nestedCtx.party1.propertyOwnershipProofType))
       };
     },
-    [viewDobOrAge, party1Raw, nestedCtx, assembledAddresses.party1FullAddress, assembledAddresses.party1Pincode, order?.clientName, order?.clientPhone, order?.clientEmail, raw.address]
+    [viewDobOrAge, viewP1Name, party1Raw, nestedCtx, assembledAddresses.party1FullAddress, assembledAddresses.party1Pincode, order?.clientName, order?.clientPhone, order?.clientEmail, raw.address]
   );
 
   // Affidavit & NOC are strictly unilateral; Bilateral Agreements always show BOTH First Party & Second Party signatures
@@ -387,13 +419,13 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
   const isBilateralAgreementCategory = docCategory === 'agreement' && legalData.includeSecondParty !== false;
   const shouldIncludeSecondParty =
     !isStrictUnilateralCategory &&
-    nestedCtx.hasRealParty2 &&
+    (nestedCtx.hasRealParty2 || Boolean(viewP2Name)) &&
     legalData.includeSecondParty !== false;
 
   const party2 = useMemo(() => {
     if (!shouldIncludeSecondParty) return undefined;
     const p2 = safeObj(legalData.party2);
-    const fullName = formatPersonProperName(pickVal(p2.fullName, p2.name, nestedCtx.party2?.fullName));
+    const fullName = formatPersonProperName(pickNameVal(p2.fullName, p2.name, nestedCtx.party2?.fullName, viewP2Name));
     const phone = pickVal(p2.phone, p2.mobile, nestedCtx.party2?.phone);
     const email = pickVal(p2.email, nestedCtx.party2?.email);
     const address = polishAddressLine(
@@ -418,10 +450,14 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       email,
       address,
       entityType: formatPersonProperName(pickVal(p2.entityType, nestedCtx.party2?.entityType)),
+      authorizedSignatory: formatPersonProperName(pickVal(p2.authorizedSignatory, nestedCtx.party2?.authorizedSignatory)),
+      designation: polishUserSubmittedProse(pickVal(p2.designation, nestedCtx.party2?.designation)),
+      gstin: pickVal(p2.gstin, nestedCtx.party2?.gstin).toUpperCase(),
+      cin: pickVal(p2.cin, nestedCtx.party2?.cin).toUpperCase(),
       aadhaar: pickVal(p2.aadhaar, p2.aadhaarNumber, p2.aadhaarLast4, nestedCtx.party2?.aadhaar),
       pincode: pickVal(p2.pincode, nestedCtx.party2?.pincode, assembledAddresses.party2Pincode)
     };
-  }, [shouldIncludeSecondParty, legalData.party2, nestedCtx.party2, assembledAddresses.party2FullAddress, assembledAddresses.party2Pincode, roleLabels.party2Short]);
+  }, [shouldIncludeSecondParty, viewP2Name, legalData.party2, nestedCtx.party2, assembledAddresses.party2FullAddress, assembledAddresses.party2Pincode, roleLabels.party2Short]);
 
   // Also capture Applicant/Business info for NOCs even when party2 block isn't bilateral
   const nocRecipientName = useMemo(() => {
@@ -491,24 +527,37 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
   const isDeclarationDoc = docCategory === 'declaration';
   const isUnilateralDoc = !party2 && !isBilateralAgreementCategory && (isAffidavitDoc || isNocDoc || isDeclarationDoc || legalData.includeSecondParty === false);
 
-  // Submitted witnesses, plus standard Witness 1 / Witness 2 signature block for Agreements
+  // Witnesses appear ONLY when witnesses are submitted or explicitly opted-in (never forced blank blocks)
   const witnesses = useMemo(() => {
-    if (legalData.includeWitnesses === false) return [];
-    const submitted = (nestedCtx.witnesses || []).map((w) => ({
-      name: formatPersonProperName(w.name) || w.name,
-      address: polishAddressLine(w.address || ''),
-      phone: w.phone || '',
-      isBlankSlot: false
-    }));
-    if (submitted.length > 0) return submitted;
-    if (isBilateralAgreementCategory) {
+    const submitted = (nestedCtx.witnesses || [])
+      .map((w) => ({
+        name: formatPersonProperName(w.name) || w.name,
+        address: polishAddressLine(w.address || ''),
+        phone: w.phone || '',
+        isBlankSlot: false
+      }))
+      .filter((w) => !isMissingPlaceholderValue(w.name) && !isGenericRolePlaceholderName(w.name));
+
+    const witnessSel = resolveWitnessSelection({ ...(order || {}), legalData }, submitted);
+    if (!witnessSel.includeWitnesses) return [];
+
+    if (submitted.length > 0) {
+      if (submitted.length === 1 && isBilateralAgreementCategory && witnessSel.explicitlyOptedIn) {
+        return [
+          submitted[0],
+          { name: 'Witness 2 (Name & Address)', address: '', phone: '', isBlankSlot: true }
+        ];
+      }
+      return submitted;
+    }
+    if (witnessSel.explicitlyOptedIn && isBilateralAgreementCategory) {
       return [
         { name: 'Witness 1 (Name & Address)', address: '', phone: '', isBlankSlot: true },
         { name: 'Witness 2 (Name & Address)', address: '', phone: '', isBlankSlot: true }
       ];
     }
     return [];
-  }, [legalData.includeWitnesses, nestedCtx.witnesses, isBilateralAgreementCategory]);
+  }, [order, legalData, nestedCtx.witnesses, isBilateralAgreementCategory]);
 
   const rawFormData = useMemo(() => {
     const fd = safeObj(raw.formData);
@@ -715,7 +764,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
     const mergedRows: ParticularsRow[] = [];
     const seen = new Set<string>();
-    const isFreshAi = Boolean(legalData.aiFormatted && Number(legalData.aiDraftVersion || 0) >= 9 && !hasBoilerplateClauses);
+    const isFreshAi = Boolean(legalData.aiFormatted && Number(legalData.aiDraftVersion || 0) >= 10 && !hasBoilerplateClauses);
 
     if (Array.isArray(legalData.particularsTable) && legalData.particularsTable.length > 0) {
       for (const r of legalData.particularsTable) {
@@ -1172,6 +1221,8 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
             <p>
               <strong>{party1.fullName}</strong>
               {party1.entityType && <> ({party1.entityType})</>}
+              {party1.gstin && <>, GSTIN: <strong>{party1.gstin}</strong></>}
+              {party1.cin && <>, CIN: <strong>{party1.cin}</strong></>}
               {party1.relativeName && <>, {party1.relationshipType} {party1.relativeName}</>}
               {party1.age && <>, {formatAgeOrDobSegment(party1.age)}</>}
               {party1.pan && <>, bearing PAN: <strong>{party1.pan}</strong></>}
@@ -1179,6 +1230,9 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
               {party1.phone && <>, Mobile: <strong>{party1.phone}</strong></>}
               {party1.email && <>, Email: <strong>{party1.email}</strong></>}
               {party1.address ? <>, residing at <em>{party1.address}{party1.pincode && !party1.address.includes(party1.pincode) ? ` — PIN: ${party1.pincode}` : ''}</em></> : null}
+              {party1.authorizedSignatory && (
+                <>, represented by its Authorized Signatory <strong>{party1.authorizedSignatory}</strong>{party1.designation ? <> ({party1.designation})</> : null}</>
+              )}
               {(party1.signedByPoa || party1.poaHolderName) && (
                 <>, acting through Power of Attorney Holder: <strong>{party1.poaHolderName || 'Authorized POA Holder'}</strong></>
               )}
@@ -1204,6 +1258,8 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                 <p>
                   <strong>{party2.fullName}</strong>
                   {party2.entityType && <> ({party2.entityType})</>}
+                  {party2.gstin && <>, GSTIN: <strong>{party2.gstin}</strong></>}
+                  {party2.cin && <>, CIN: <strong>{party2.cin}</strong></>}
                   {party2.relativeName && <>, {party2.relationshipType} {party2.relativeName}</>}
                   {party2.age && <>, {formatAgeOrDobSegment(party2.age)}</>}
                   {party2.pan && <>, bearing PAN: <strong>{party2.pan}</strong></>}
@@ -1211,6 +1267,9 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                   {party2.phone && <>, Mobile: <strong>{party2.phone}</strong></>}
                   {party2.email && <>, Email: <strong>{party2.email}</strong></>}
                   {party2.address ? <>, residing at <em>{party2.address}{party2.pincode && !party2.address.includes(party2.pincode) ? ` — PIN: ${party2.pincode}` : ''}</em></> : null}
+                  {party2.authorizedSignatory && (
+                    <>, represented by its Authorized Signatory <strong>{party2.authorizedSignatory}</strong>{party2.designation ? <> ({party2.designation})</> : null}</>
+                  )}
                   {formattedOccupants ? <>, Permitted Occupants: <strong>{formattedOccupants}</strong></> : null}{' '}
                   (hereinafter referred to as the <strong>&quot;{roleLabels.party2Full}&quot;</strong>, which expression shall include their permitted successors and assigns).
                 </p>
@@ -1419,10 +1478,17 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       : `IN WITNESS WHEREOF, the Declarant has executed and signed this instrument at ${execLocComma} on this ${execDate}.`;
 
     const rawClosing = cleanLegalProseText(pickVal(legalData.closingStatement));
-    const effectiveClosing =
+    let effectiveClosing =
       isAffidavitDoc && (!rawClosing || /\bon\s+(?:this\s+)?\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}\b/i.test(rawClosing) || /\bat\s+/i.test(rawClosing))
         ? 'Solemnly affirmed and signed by the Deponent.'
         : rawClosing || defaultClosing;
+    if (witnesses.length === 0) {
+      effectiveClosing = effectiveClosing
+        .replace(/,?\s*in\s+the\s+presence\s+of\s+the\s+(?:following\s+)?witnesses(?:\s*named\s*below)?/gi, '')
+        .replace(/\s+,/g, ',')
+        .replace(/\s+\./g, '.')
+        .trim();
+    }
     const closingStatement = normalizeDatesInProse(effectiveClosing);
 
     list.push({
@@ -1443,6 +1509,11 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         <div className="pt-6 pb-3 grid grid-cols-2 gap-10 text-center legal-keep-together">
           <div className="border-t border-slate-800 pt-2">
             <div className="font-bold text-slate-950">{party1.fullName}</div>
+            {party1.authorizedSignatory && (
+              <div className="text-[10.5px] text-slate-700 font-medium">
+                Auth. Signatory: {party1.authorizedSignatory}{party1.designation ? ` (${party1.designation})` : ''}
+              </div>
+            )}
             <div className="text-[11px] text-slate-600 uppercase font-semibold tracking-wide">
               {roleLabels.party1Full}
             </div>
@@ -1454,6 +1525,11 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
           </div>
           <div className="border-t border-slate-800 pt-2">
             <div className="font-bold text-slate-950">{party2?.fullName || roleLabels.party2Short}</div>
+            {party2?.authorizedSignatory && (
+              <div className="text-[10.5px] text-slate-700 font-medium">
+                Auth. Signatory: {party2.authorizedSignatory}{party2.designation ? ` (${party2.designation})` : ''}
+              </div>
+            )}
             <div className="text-[11px] text-slate-600 uppercase font-semibold tracking-wide">
               {roleLabels.party2Full}
             </div>
@@ -1468,6 +1544,11 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         <div className="pt-6 pb-3 flex justify-end legal-keep-together">
           <div className="w-64 text-center border-t border-slate-800 pt-2">
             <div className="font-bold text-slate-950">{party1.fullName}</div>
+            {party1.authorizedSignatory && (
+              <div className="text-[10.5px] text-slate-700 font-medium">
+                Auth. Signatory: {party1.authorizedSignatory}{party1.designation ? ` (${party1.designation})` : ''}
+              </div>
+            )}
             <div className="text-[11px] text-slate-600 uppercase font-semibold tracking-wide">
               {roleLabels.party1Full}
             </div>
