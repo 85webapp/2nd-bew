@@ -186,7 +186,7 @@ export default async function handler(req, res) {
         const baseLegalData = rLegal || pLegal || (p.party1 || p.party2 || p.clauses || p.structuredBlocks ? {
           documentType: p.formType || p.documentType || 'custom_document',
           documentTitle: resolvedFormName,
-          stampDutyAmount: Number(r.stamp_duty_value ?? p.stampDutyAmount ?? p.stampDutyValue ?? 500),
+          stampDutyAmount: Number(r.stamp_duty_value ?? p.stampDutyAmount ?? p.stampDutyValue ?? 0),
           state: resolvedState,
           executionDate: p.executionDate || new Date().toISOString().split('T')[0],
           executionPlace: p.executionPlace || resolvedState,

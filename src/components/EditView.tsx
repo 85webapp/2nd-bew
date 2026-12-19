@@ -229,7 +229,7 @@ export const EditView: React.FC<EditViewProps> = ({
     return (
       <div className="space-y-5 pb-24 max-w-4xl mx-auto">
         {/* Top Sticky Save Header */}
-        <div className="bg-white rounded-xl border border-gray-200 p-4 shadow-xs flex flex-wrap items-center justify-between gap-3 sticky top-16 z-20">
+        <div className="no-print bg-white rounded-xl border border-gray-200 p-4 shadow-xs flex flex-wrap items-center justify-between gap-3 sticky top-16 z-20">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"

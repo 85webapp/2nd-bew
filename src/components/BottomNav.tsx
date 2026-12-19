@@ -57,7 +57,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
   ];
 
   return (
-    <nav className="bottom-nav-bar fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-gray-200 shadow-md">
+    <nav className="no-print bottom-nav-bar fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-gray-200 shadow-md">
       <div className="max-w-md mx-auto sm:max-w-xl md:max-w-2xl px-3 sm:px-6">
         <div className="grid grid-cols-4 h-16 sm:h-18">
           {tabs.map((tab) => {

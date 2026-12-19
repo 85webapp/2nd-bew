@@ -33,6 +33,7 @@ import {
   isNeonProofConfigured
 } from './src/server/consentProofService.ts';
 import { CURRENT_AI_DRAFT_VERSION, structureLegalDraftWithGemini } from './src/server/aiLegalDraftService.ts';
+import { formatLegalDocumentWithGemini } from './api/_formatDocument.js';
 import {
   isNeonMainDocConfigured,
   ensureMainDocumentTablesReady,
@@ -705,7 +706,7 @@ async function handleRenderPdf(req: Request, res: Response) {
           clientPhone: r.client_phone || p.clientPhone || '',
           clientEmail: r.client_email || p.clientEmail || '',
           state: r.state || p.state || 'Delhi',
-          stampDutyValue: Number(r.stamp_duty_value ?? p.stampDutyValue ?? 500),
+          stampDutyValue: Number(r.stamp_duty_value ?? p.stampDutyValue ?? 0),
           legalData: r.legal_data || p.legalData,
           registrationData: r.registration_data || p.registrationData,
           stampData: r.stamp_data || p.stampData,
@@ -981,6 +982,35 @@ app.post('/api/ai/draft-legal', async (req: Request, res: Response) => {
     return res.status(500).json({
       success: false,
       error: err?.message || 'Failed to format legal draft with Gemini AI'
+    });
+  }
+});
+
+// Strict Gemini-only A4 Document Formatter Endpoint (zero silent fallback)
+app.post('/api/format-document', async (req: Request, res: Response) => {
+  try {
+    const result = await formatLegalDocumentWithGemini(req.body);
+    if (!result.ok) {
+      console.error('[POST /api/format-document] Failed:', {
+        httpStatus: result.httpStatus,
+        errorCode: result.errorCode,
+        model: result.model,
+        error: result.error
+      });
+      return res.status(result.httpStatus).json({
+        success: false,
+        errorCode: result.errorCode,
+        model: result.model,
+        error: result.error
+      });
+    }
+    return res.status(200).json(result.data);
+  } catch (err: any) {
+    console.error('[POST /api/format-document] Unhandled error:', err);
+    return res.status(500).json({
+      success: false,
+      errorCode: 'INTERNAL_ERROR',
+      error: err?.message || 'Unexpected server error while formatting legal document.'
     });
   }
 });
@@ -1735,7 +1765,7 @@ async function handleReceiveOrder(req: Request, res: Response) {
   }
   const duty = parsedPositiveDuty !== undefined
     ? parsedPositiveDuty
-    : (hasExplicitZeroDuty ? 0 : (inferredCategory === 'legal' ? 500 : 0));
+    : (hasExplicitZeroDuty ? 0 : 0);
 
   const party1Obj = orderData.legalData?.party1 || orderData.party1 || {};
   const party2Obj = orderData.legalData?.party2 || orderData.party2 || undefined;
@@ -2287,7 +2317,7 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
         legalData: stripEncryptedGarbageServer(r.legal_data) || p.legalData || existing?.legalData || (p.party1 || p.structuredBlocks ? {
           documentType: p.formType || 'custom_document',
           documentTitle: resolvedFormName,
-          stampDutyAmount: r.stamp_duty_value ?? p.stampDutyAmount ?? 500,
+          stampDutyAmount: r.stamp_duty_value ?? p.stampDutyAmount ?? 0,
           state: resolvedState,
           executionDate: p.executionDate || new Date().toISOString().split('T')[0],
           executionPlace: p.executionPlace || resolvedState,
@@ -2718,7 +2748,7 @@ app.post('/api/webhook/website-a', async (req: Request, res: Response) => {
     category: orderData.category || 'legal',
     channel: tgChatId,
     status: botToken ? 'Delivered' : 'Simulated',
-    messageText: `⚡ *INBOUND ORDER RECEIVED FROM WEBSITE A*\n• ID: ${orderId}\n• Client: ${clientName}\n• Service: ${formName}\n• Duty: ₹${orderData.stampDutyValue || orderData.stampDutyAmount || 500}/-\n• Decrypted via Shared Master Key`
+    messageText: `⚡ *INBOUND ORDER RECEIVED FROM WEBSITE A*\n• ID: ${orderId}\n• Client: ${clientName}\n• Service: ${formName}${Number(orderData.stampDutyValue || orderData.stampDutyAmount || 0) > 0 ? `\n• Duty: ₹${orderData.stampDutyValue || orderData.stampDutyAmount}/-` : ''}\n• Decrypted via Shared Master Key`
   };
   notificationsLog.unshift(notification);
 
@@ -2748,7 +2778,7 @@ app.post('/api/webhook/website-a', async (req: Request, res: Response) => {
     formName,
     category: orderData.category || 'legal',
     state: orderData.state || 'Delhi',
-    stampDutyValue: orderData.stampDutyValue || 500,
+    stampDutyValue: Number(orderData.stampDutyValue || orderData.stampDutyAmount || 0),
     status: 'decrypted',
     legalData: orderData.legalData || null,
     registrationData: orderData.registrationData || null,

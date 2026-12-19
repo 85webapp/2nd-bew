@@ -512,15 +512,15 @@ export async function generateLegalAgreementPdf(
         for (const cand of [
           nestedCtx.stampDutyValue,
           viewStampDutyStr,
-          order.stampDutyValue,
-          order.stampDutyAmount,
-          order.legalData?.stampDutyAmount,
-          order.legalData?.stampDutyValue,
-          order.stampData?.stampDutyAmount,
-          raw.stampDutyValue,
           raw.stampPaperValue,
+          raw.stampDutyValue,
           raw.stampDutyAmount,
-          raw.stampDuty
+          raw.stampDuty,
+          order.legalData?.stampDutyValue,
+          order.legalData?.stampDutyAmount,
+          order.stampData?.stampDutyAmount,
+          order.stampDutyValue,
+          order.stampDutyAmount
         ]) {
           if (cand === undefined || cand === null || cand === '') continue;
           const n = Number(String(cand).replace(/[^0-9.]/g, ''));
@@ -579,13 +579,27 @@ export async function generateLegalAgreementPdf(
       const isUnilateralDoc = !hasValidP2 && !isBilateralAgreementDoc && (isAffidavitDoc || isNocDoc || isDeclarationDoc || order.legalData?.includeSecondParty === false);
 
       const submittedWitnesses = (nestedCtx.witnesses || [])
-        .map((w) => ({
-          name: formatPersonProperName(w.name) || w.name,
-          address: polishAddressLine(w.address || ''),
-          phone: w.phone || '',
-          isBlankSlot: false
-        }))
-        .filter((w) => !isMissingPlaceholderValue(w.name) && !isGenericRolePlaceholderName(w.name));
+        .map((w, idx) => {
+          const rawName = safePdfStr(w.name).trim();
+          const hasRealName = Boolean(rawName && !isMissingPlaceholderValue(rawName) && !isGenericRolePlaceholderName(rawName));
+          const fatherName = formatPersonProperName(safePdfStr((w as any).fatherName || ''));
+          const address = polishAddressLine(w.address || '');
+          const phone = safePdfStr(w.phone || '').trim();
+          const email = safePdfStr((w as any).email || '').trim();
+          const profession = polishUserSubmittedProse(safePdfStr((w as any).profession || ''));
+          const hasAnyRealDetail = hasRealName || Boolean(fatherName || address || phone || email || profession);
+          if (!hasAnyRealDetail) return null;
+          return {
+            name: hasRealName ? (formatPersonProperName(rawName) || rawName) : `Witness ${idx + 1}`,
+            fatherName,
+            address,
+            phone,
+            email,
+            profession,
+            isBlankSlot: false
+          };
+        })
+        .filter((w): w is { name: string; fatherName: string; address: string; phone: string; email: string; profession: string; isBlankSlot: boolean } => Boolean(w));
 
       const witnessSel = resolveWitnessSelection(normalizedOrder, submittedWitnesses);
       const effectiveWitnesses = !witnessSel.includeWitnesses
@@ -594,13 +608,13 @@ export async function generateLegalAgreementPdf(
         ? (submittedWitnesses.length === 1 && isBilateralAgreementDoc && witnessSel.explicitlyOptedIn
             ? [
                 submittedWitnesses[0],
-                { name: 'Witness 2 (Name & Address)', address: '', phone: '', isBlankSlot: true }
+                { name: 'Witness 2 (Name & Address)', fatherName: '', address: '', phone: '', email: '', profession: '', isBlankSlot: true }
               ]
             : submittedWitnesses)
         : (isBilateralAgreementDoc && witnessSel.explicitlyOptedIn
             ? [
-                { name: 'Witness 1 (Name & Address)', address: '', phone: '', isBlankSlot: true },
-                { name: 'Witness 2 (Name & Address)', address: '', phone: '', isBlankSlot: true }
+                { name: 'Witness 1 (Name & Address)', fatherName: '', address: '', phone: '', email: '', profession: '', isBlankSlot: true },
+                { name: 'Witness 2 (Name & Address)', fatherName: '', address: '', phone: '', email: '', profession: '', isBlankSlot: true }
               ]
             : []);
 
@@ -685,13 +699,21 @@ export async function generateLegalAgreementPdf(
         'tehsil', 'taluka', 'city', 'town', 'district', 'citydistrict',
         'title', 'formname', 'documenttitle', 'servicename',
         'sellername', 'buyername', 'purchasername', 'selleraddress', 'buyeraddress', 'purchaseraddress',
-        'sellerphone', 'buyerphone', 'selleremail', 'buyeremail'
+        'sellerphone', 'buyerphone', 'selleremail', 'buyeremail',
+        'submissionkind', 'submissiontype', 'submissionmode', 'submissionoverview', 'showstatus',
+        'recommendedminimumstampduty', 'recommendedminimumstatestampduty', 'recommendedstampduty',
+        'minimumstampduty', 'minimumstatestampduty', 'witnessaddon', 'witnessfee', 'witnessprice',
+        'witnesscharge', 'withwitnesssign', 'withwitnesses', 'addon', 'addons', 'addonfee',
+        'addonprice', 'optionaladdon', 'deliveryfee', 'deliverycharge', 'handlingfee', 'subtotal',
+        'grandtotal', 'finalamount', 'discountamount', 'totalpayablepostdelivery',
+        'totalpayablepostdeliveryinr', 'totalpayableamount', 'totalamountpayable',
+        'totalamountpayableinr', 'totalprice', 'billingamount', 'invoicetotal'
       ]);
 
       // Extract clean, concise particulars rows (short key-value facts only; narratives go into Clauses)
       const particularsRows: ParticularsRow[] = [];
       const seenPartNorm = new Set<string>();
-      const isFreshAi = Boolean(order.legalData?.aiFormatted && Number(order.legalData?.aiDraftVersion || 0) >= 10 && !hasBoilerplateClauses);
+      const isFreshAi = Boolean(order.legalData?.aiFormatted && Number(order.legalData?.aiDraftVersion || 0) >= 11 && !hasBoilerplateClauses);
 
       if (Array.isArray(order.legalData?.particularsTable) && order.legalData.particularsTable.length > 0) {
         for (const r of order.legalData.particularsTable) {
@@ -866,7 +888,7 @@ export async function generateLegalAgreementPdf(
       } else {
         const preambleStr = cleanLegalProseText(
           pickVal(effectivePreambleText) ||
-            `THIS ${docTitle} is made and executed at ${execLocParen} on this ${execDate}${duty > 0 ? ` (Non-Judicial Stamp Duty: ₹${duty}/-${stampDutyPaidBy ? `, paid by ${stampDutyPaidBy}` : ''})` : ''}${hasValidP2 ? ', BETWEEN:' : ':'}`
+            `THIS ${docTitle} is made and executed at ${execLocParen} on this ${execDate}${prop && leaseCommencementDate && leaseCommencementDate !== execDate ? ` (with tenancy effective from ${leaseCommencementDate}${leaseTenure ? ` for a tenure of ${leaseTenure}` : ''})` : ''}${duty > 0 ? ` (Non-Judicial Stamp Duty: ₹${duty}/-${stampDutyPaidBy ? `, paid by ${stampDutyPaidBy}` : ''})` : ''}${hasValidP2 ? ', BETWEEN:' : ':'}`
         );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(preambleStr, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
         doc.moveDown(0.5);
@@ -943,7 +965,7 @@ export async function generateLegalAgreementPdf(
         );
         doc.moveDown(0.2);
         doc.text(
-          `B. The Second Party has agreed to take the said premises on lease/tenancy${purposeOfTenancy ? ` for ${purposeOfTenancy}` : ''}${leaseCommencementDate ? `, commencing from ${leaseCommencementDate}` : ''}${leaseEndDate ? ` until ${leaseEndDate}` : ''}, on the terms recorded hereinafter.`,
+          `B. The Second Party has agreed to take the said premises on ${/license/i.test(roleLabels.party2Short) ? 'leave and license' : 'lease/tenancy'}${purposeOfTenancy ? ` for ${purposeOfTenancy}` : ''}${leaseCommencementDate ? `, commencing from ${leaseCommencementDate}` : ''}${leaseEndDate ? ` until ${leaseEndDate}` : ''}${leaseTenure ? ` (tenure: ${leaseTenure})` : ''}, on the terms recorded hereinafter.`,
           activeLeft(),
           doc.y,
           { width: activeWidth(), align: 'justify' }
@@ -1235,10 +1257,15 @@ export async function generateLegalAgreementPdf(
         doc.y = Math.max(sigY + 55, afterSigY + 12);
         ensurePageSpace(65);
         const witnessRows = effectiveWitnesses.map((w, idx) => ({
-          label: `${idx + 1}. ${w.name}`,
+          label: `${idx + 1}. ${w.name}${w.fatherName ? `\nS/o / D/o / W/o: ${w.fatherName}` : ''}`,
           value: w.isBlankSlot
             ? 'Signature: ______________________'
-            : [w.address, w.phone ? `Tel: ${w.phone}` : ''].filter(Boolean).join(' • ') || 'Attesting Witness   |   Signature: ______________'
+            : `${[
+                w.address,
+                w.phone ? `Tel: ${w.phone}` : '',
+                w.email ? `Email: ${w.email}` : '',
+                w.profession ? `Profession: ${w.profession}` : ''
+              ].filter(Boolean).join(' • ') || 'Attesting Witness'}   |   Signature: ______________`
         }));
         drawBorderedRows(witnessRows, 'WITNESSES:');
       }

@@ -49,7 +49,7 @@ import {
 import { extractOrderQaDocument } from '../utils/qaPayloadUtils';
 
 const DEFAULT_GEMINI_TIMEOUT_MS = 30000;
-export const CURRENT_AI_DRAFT_VERSION = 10;
+export const CURRENT_AI_DRAFT_VERSION = 11;
 
 export type AiDraftErrorCode =
   | 'MISSING_API_KEY'
@@ -156,7 +156,15 @@ const AI_SKIP_KEYS = new Set([
   'filled', 'confirmed', 'ticked', 'checked', 'selected', 'optionalfields',
   'requiredfields', 'mandatoryfields', 'fieldschema', 'fieldsmetadata', 'uischema',
   'qadocument', 'originalreceivedpayload', 'uploadedfiles', 'mediaurls',
-  'showstatus', 'showstatusbox'
+  'showstatus', 'showstatusbox',
+  'submissionkind', 'submissiontype', 'submissionmode', 'submissionoverview',
+  'recommendedminimumstampduty', 'recommendedminimumstatestampduty', 'recommendedstampduty',
+  'minimumstampduty', 'minimumstatestampduty', 'witnessaddon', 'witnessfee', 'witnessprice',
+  'witnesscharge', 'withwitnesssign', 'withwitnesses', 'addon', 'addons', 'addonfee',
+  'addonprice', 'optionaladdon', 'deliveryfee', 'deliverycharge', 'handlingfee', 'subtotal',
+  'grandtotal', 'finalamount', 'discountamount', 'totalpayablepostdelivery',
+  'totalpayablepostdeliveryinr', 'totalpayableamount', 'totalamountpayable',
+  'totalamountpayableinr', 'billingamount', 'invoicetotal'
 ].map(normKey));
 
 const AI_ROOT_CONSENT_BOX_KEYS = new Set(['checkbox1', 'checkbox2', 'checkbox3', 'checkbox4', 'checkbox5']);
@@ -324,7 +332,14 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
     orderData.documentSections?.['Main Document']?.blocks ||
     {};
 
-  const witnesses: Array<{ name: string; address?: string; phone?: string }> = [];
+  const witnesses: Array<{
+    name: string;
+    fatherName?: string;
+    address?: string;
+    phone?: string;
+    email?: string;
+    profession?: string;
+  }> = [];
   const witnessSources = [
     orderData.legalData?.witnesses,
     orderData.witnesses,
@@ -335,22 +350,29 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
 
   for (const src of witnessSources) {
     if (Array.isArray(src)) {
-      for (const w of src) {
+      src.forEach((w, i) => {
         if (typeof w === 'string' && !isPlaceholderWitness(w) && !isGenericRolePlaceholderName(w)) {
           witnesses.push({ name: w.trim() });
         } else if (w && typeof w === 'object') {
-          const wName = String(w.name || w.fullName || '').trim();
+          const wName = String(w.fullName || w.name || w.fullLegalName || w.witnessFullName || w.witnessName || '').trim();
+          const wFather = String(w.fatherName || w.fatherHusbandName || w.fatherOrHusbandName || w.relativeName || '').trim();
           const wAddr = String(w.address || w.fullAddress || '').trim();
-          const wPhone = String(w.phone || w.mobile || '').trim();
-          if ((!isPlaceholderWitness(wName) && !isGenericRolePlaceholderName(wName)) || !isPlaceholderWitness(wAddr) || !isPlaceholderWitness(wPhone)) {
+          const wPhone = String(w.phone || w.mobile || w.mobileNumber || w.contactNumber || '').trim();
+          const wEmail = String(w.email || w.emailAddress || '').trim();
+          const wProf = String(w.profession || w.occupation || '').trim();
+          const hasRealName = !isPlaceholderWitness(wName) && !isGenericRolePlaceholderName(wName);
+          if (hasRealName || !isPlaceholderWitness(wFather) || !isPlaceholderWitness(wAddr) || !isPlaceholderWitness(wPhone) || !isPlaceholderWitness(wEmail) || !isPlaceholderWitness(wProf)) {
             witnesses.push({
-              name: isPlaceholderWitness(wName) || isGenericRolePlaceholderName(wName) ? 'Witness' : wName,
+              name: hasRealName ? wName : `Witness ${i + 1}`,
+              ...(isPlaceholderWitness(wFather) ? {} : { fatherName: wFather }),
               ...(isPlaceholderWitness(wAddr) ? {} : { address: wAddr }),
               ...(isPlaceholderWitness(wPhone) ? {} : { phone: wPhone }),
+              ...(isPlaceholderWitness(wEmail) ? {} : { email: wEmail }),
+              ...(isPlaceholderWitness(wProf) ? {} : { profession: wProf }),
             });
           }
         }
-      }
+      });
     } else if (typeof src === 'string' && !isPlaceholderWitness(src) && !isGenericRolePlaceholderName(src)) {
       src.split(/[\n;]+/).map((s) => s.trim()).filter((s) => !isPlaceholderWitness(s) && !isGenericRolePlaceholderName(s)).forEach((name) => {
         witnesses.push({ name });
@@ -360,16 +382,46 @@ function extractAiPresenceAndContext(orderData: Record<string, any>) {
   }
 
   const b5 = blocksObj?.block5_witness_verification_and_meta || {};
-  if (witnesses.length === 0) {
-    for (const idx of [1, 2, 3]) {
-      const wn = b5[`witness${idx}Name`] || raw[`witness${idx}Name`] || orderData[`witness${idx}Name`];
-      const wa = b5[`witness${idx}Address`] || raw[`witness${idx}Address`] || orderData[`witness${idx}Address`];
-      if ((!isPlaceholderWitness(wn) && !isGenericRolePlaceholderName(wn)) || !isPlaceholderWitness(wa)) {
-        witnesses.push({
-          name: isPlaceholderWitness(wn) || isGenericRolePlaceholderName(wn) ? `Witness ${idx}` : String(wn).trim(),
-          ...(isPlaceholderWitness(wa) ? {} : { address: String(wa).trim() }),
-        });
+  const formDataObj = raw.formData || raw.fields || raw.answers || {};
+  const pickWitnessFlat = (idx: number, suffixes: string[]) => {
+    for (const sfx of suffixes) {
+      for (const obj of [b5, raw, orderData, formDataObj]) {
+        const val = obj?.[`witness${idx}${sfx}`];
+        if (val !== undefined && val !== null && !isPlaceholderWitness(val)) return String(val).trim();
       }
+    }
+    return '';
+  };
+  for (const idx of [1, 2, 3]) {
+    const wn = pickWitnessFlat(idx, ['FullName', 'Name', 'LegalName']);
+    const wf = pickWitnessFlat(idx, ['FatherName', 'FatherHusbandName', 'FatherOrHusbandName', 'RelativeName']);
+    const wa = pickWitnessFlat(idx, ['Address', 'FullAddress', 'ResidentialAddress']);
+    const wp = pickWitnessFlat(idx, ['Phone', 'Mobile', 'MobileNumber', 'Contact']);
+    const we = pickWitnessFlat(idx, ['Email', 'EmailAddress']);
+    const wpr = pickWitnessFlat(idx, ['Profession', 'Occupation']);
+    const hasRealName = Boolean(wn && !isGenericRolePlaceholderName(wn));
+    const hasAny = hasRealName || Boolean(wf || wa || wp || we || wpr);
+    if (!hasAny) continue;
+    const slotIdx = idx - 1;
+    if (witnesses[slotIdx]) {
+      const existing = witnesses[slotIdx];
+      if (hasRealName && (isPlaceholderWitness(existing.name) || isGenericRolePlaceholderName(existing.name))) {
+        existing.name = wn;
+      }
+      if (!existing.fatherName && wf) existing.fatherName = wf;
+      if (!existing.address && wa) existing.address = wa;
+      if (!existing.phone && wp) existing.phone = wp;
+      if (!existing.email && we) existing.email = we;
+      if (!existing.profession && wpr) existing.profession = wpr;
+    } else if (witnesses.length === slotIdx) {
+      witnesses.push({
+        name: hasRealName ? wn : `Witness ${idx}`,
+        ...(wf ? { fatherName: wf } : {}),
+        ...(wa ? { address: wa } : {}),
+        ...(wp ? { phone: wp } : {}),
+        ...(we ? { email: we } : {}),
+        ...(wpr ? { profession: wpr } : {}),
+      });
     }
   }
 
@@ -524,13 +576,16 @@ function buildCategoryBlueprintInstruction(category: LegalDocumentCategory): str
 - Dynamically adapt to ANY bilateral/commercial instrument from the form title and submitted View pages (Rent/Lease, Used Phone/Laptop/Gadgets Sale, Vehicle/Equipment Sale, NDA, Service/Freelancer/Vendor/Consultancy, Co-Founder, Partnership/LLP/MOU/Sponsorship, Settlement, Loan).
 - documentTitle: Formal uppercase Agreement title matching exact transaction.
 - statutoryArticle: Appropriate Indian Act/Stamp reference (e.g., "Indian Contract Act, 1872 • Art. 5 Indian Stamp Act").
-- preambleText: Formal execution header naming Place, Date, Stamp Duty (only if > 0), and Stamp Paid By (only if submitted), introducing BOTH First Party (individual or Partnership/LLP/Company with Authorized Signatory/GSTIN/CIN if given) and Second Party cleanly (NEVER repeat State twice like "at Uttar Pradesh (Uttar Pradesh)").
+- preambleText: Formal execution header naming Place, Execution Date, Commencement Date & Tenure (when distinct from Execution Date), exact submitted Stamp Duty ONLY if > 0 (NEVER invent ₹500!), and Stamp Paid By (only if submitted), introducing BOTH First Party (individual or Partnership/LLP/Company with Authorized Signatory/GSTIN/CIN if given) and Second Party cleanly (NEVER repeat State twice like "at Uttar Pradesh (Uttar Pradesh)", and NEVER prepend currency like "₹100," into an address!).
 - recital: Cohesive "WHEREAS" recitals setting out transaction background using real submitted details and complete assembled addresses.
 - operativeHeading: "NOW THEREFORE THIS AGREEMENT WITNESSETH AND IT IS HEREBY MUTUALLY AGREED AS UNDER:"
-- clauses: Crisp, non-repetitive numbered legal clauses (using proper sentence case, never double-numbering) weaving 100% of EVERY non-empty detail submitted across ALL View pages into formal, spotless Indian legal English.
+- clauses: Crisp, non-repetitive numbered legal clauses (using proper sentence case, never double-numbering) weaving 100% of EVERY non-empty substantive detail submitted across ALL View pages into formal, spotless Indian legal English.
+  • RENT / LEASE / LEAVE & LICENSE CONSISTENCY: Use consistent terminology throughout ("LANDLORD / LESSOR" & "TENANT / LESSEE" for Rent/Lease/Tenancy; use "LICENSOR" & "LICENSEE" ONLY if the document is explicitly titled Leave and License). NEVER mix OWNER, LESSOR, LESSEE, and LICENSEE in the same agreement!
+  • DISTINGUISH DATES CLEARLY: Clearly state Agreement/Execution Date separately from Tenancy Commencement Date and Tenure (e.g., "executed on 19/12/2026 with tenancy effective from 18/12/2026 for a tenure of 10 Months").
   • CRITICAL AGREEMENT ACCURACY: NEVER write vague phrases like "the used Legal Document — [Model]"! Always state the exact item/device/category (e.g., "the used Mobile Phone / Gadget — Samsung A03 (IMEI / Serial No.: ...)").
-  • NEVER merge "Agreed & Confirmed: Platform Neutrality" or platform disclaimer text into Payment Mode or any other clause.
-- particularsTable: Concise 5 to 8 short factual rows for key commercial/asset/property terms (never duplicate Party details, split address pieces, or long narrative paragraphs).
+  • NATURAL PROSE (NO RAW FORM DUMPS): Fix furnishing/rule typos cleanly ("Bad" -> "Bed", "Albari" -> "Almirah", "T.V" -> "TV", "5 Day" -> "5 Days", "late Payment Fees applies" -> "late payment fees apply", informal visitor rules like "Visite rull: No allowed relatives more visit in one day One day max visit 5 times." -> crisp formal Visitor Policy clause). NEVER write "The who Will Pay — ...", "is specifically agreed and recorded as", or raw "Purpose of Tenancy (Specific)" dumps.
+  • ZERO PRICING / PLATFORM / ADD-ON LEAKS: NEVER include "Total Payable Post-Delivery (INR)", "total price", "With Witness Sign (+₹49 Optional)", "Mandatory Yes 49+", "submissionKind", "Recommended Minimum State Stamp Duty", "showStatus", or platform disclaimers anywhere in preamble, recitals, clauses, or tables.
+- particularsTable: Concise 5 to 8 short factual rows for key commercial/asset/property terms, furnishings, fixtures, and boundaries (never duplicate Party details, split address pieces, pricing/add-on meta, or long narrative paragraphs).
 - verificationClause: "".
 - includeSecondParty MUST be true.
 - closingStatement: Set to "IN WITNESS WHEREOF, the First Party and the Second Party have executed and signed this Agreement at [Place] on [Date]." by default; ONLY append "in the presence of the witnesses named below" when includeWitnesses is explicitly TRUE.`;
@@ -656,10 +711,12 @@ MANDATORY DATA COMPLETENESS, GRAMMAR, SPELLING, CAPITALIZATION & PLACE RULES:
    - \`completeViewFormPages\` is the authoritative source of truth. Copy EVERY Date of Birth (in DD/MM/YYYY), date, year, document number, PAN, Aadhaar, phone, ₹ amount, and location accurately everywhere (NEVER contradict DOB or dates!).
    - In \`verificationClause\` (for Affidavits/Verified Declarations), ensure "paragraphs 1 to [N]" matches the EXACT final count of items in your \`clauses\` array.
 6. CONCISE SCHEDULE & CLEAN OUTPUT:
-   - Keep \`particularsTable\` concise (4 to 8 short key-value factual rows max so it fits cleanly on one page without spilling). Put narrative facts inside numbered \`clauses\`.
-   - NEVER output "Not Provided", "Not Applicable", "Not Mentioned", "N/A", "TBD", "Unknown", "None", "Nil", "____", "[Insert ...]", raw metadata badges ("(Mandatory)", "Ticked (Checked)", "Terms Responses", "Is Above18", "Page Number", "Section Title", "Total Price"), internal IDs ("cot_har_..."), or platform indemnity / Platform Neutrality text.
+   - Keep \`particularsTable\` concise (4 to 8 short key-value factual rows max so it fits cleanly on one page without spilling). Put furnishings/fixtures/boundaries concisely inside \`particularsTable\` (Schedule) and narrative covenants inside numbered \`clauses\`.
+   - NEVER output "Not Provided", "Not Applicable", "Not Mentioned", "N/A", "TBD", "Unknown", "None", "Nil", "____", "[Insert ...]", raw metadata badges ("(Mandatory)", "Ticked (Checked)", "Terms Responses", "Is Above18", "Page Number", "Section Title", "Total Price", "Total Payable Post-Delivery", "+₹49 Optional", "With Witness Sign", "Recommended Minimum State Stamp Duty", "Mandatory Yes 49", "submissionKind", "showStatus"), internal IDs ("cot_har_..."), invented ₹500 stamp duty, or platform indemnity / Platform Neutrality text.
+   - ALWAYS capitalize personal names properly (e.g., "vignesh kumar" -> "Vignesh Kumar", "ankit" -> "Ankit", "ramesh" -> "Ramesh") while preserving exact user spelling.
+   - NEVER prepend currency values (like "₹100, ") to any address.
 7. STRUCTURAL FLAGS:
-   - WITNESSES: \`includeWitnesses\` MUST be ${presence.witnessSelection.includeWitnesses ? 'TRUE (include submitted or opted-in witnesses cleanly)' : 'FALSE — witnesses were NOT selected/submitted. Set includeWitnesses = false and DO NOT mention witnesses or write "in the presence of the witnesses named below" in closingStatement or anywhere else'}.
+   - WITNESSES: \`includeWitnesses\` MUST be ${presence.witnessSelection.includeWitnesses ? 'TRUE (include ALL submitted or opted-in witnesses cleanly, including father/husband name, phone, email, address, profession if given)' : 'FALSE — witnesses were NOT selected/submitted. Set includeWitnesses = false and DO NOT mention witnesses or write "in the presence of the witnesses named below" in closingStatement or anywhere else'}.
    - SECOND PARTY: \`hasSubmittedSecondParty\` is ${presence.hasSubmittedSecondParty ? 'TRUE' : presence.docCategory === 'agreement' ? 'TRUE (bilateral agreement: treat as First Party and Second Party)' : 'FALSE — set includeSecondParty = false and NEVER mention Second Party'}.
    - PROPERTY TERMS: \`hasSubmittedPropertyTerms\` is ${presence.hasSubmittedPropertyTerms ? 'TRUE' : 'FALSE — set includePropertySchedule = false and DO NOT invent lease/rent boilerplate'}.`;
 

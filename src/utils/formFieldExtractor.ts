@@ -83,8 +83,11 @@ export interface ResolvedPartyDetails {
 
 export interface ResolvedWitnessItem {
   name: string;
+  fatherName?: string;
   address: string;
   phone: string;
+  email?: string;
+  profession?: string;
 }
 
 export interface NestedOrderContext {
@@ -1210,8 +1213,10 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
         if (!addrKeys.has(nk)) continue;
         const actual = (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v) ? v.value : v;
         if (isValueEmpty(actual)) continue;
-        const s = (typeof actual === 'object' ? safeLabelStr(actual) : String(actual)).trim();
+        let s = (typeof actual === 'object' ? safeLabelStr(actual) : String(actual)).trim();
         if (!s) continue;
+        s = s.replace(/^(?:(?:₹|rs\.?|inr)\s*\d[\d,]*(?:\.\d+)?\s*[,;:\-–—]+\s*)+/i, '').trim();
+        if (!s || /^₹|^(?:rs\.?|inr)\s*\d/i.test(s) || /^[\d,./\-\s]+$/.test(s)) continue;
         if (rolePreferredKeys.has(nk) && !preferredCandidates.some((c) => normalizeKey(c) === normalizeKey(s))) {
           preferredCandidates.push(s);
         }
@@ -1394,7 +1399,8 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
       }
     : undefined;
 
-  // Witnesses: ONLY populate if genuinely non-placeholder witness details arrived
+  // Witnesses: capture full details (Name, Father/Husband Name, Address, Phone, Email, Profession)
+  // and MERGE array entries with flat witness1/2/3 fields so Witness 1 Full Name is never lost.
   const witnesses: ResolvedWitnessItem[] = [];
   const rawWitnessCandidates = [
     legalObj.witnesses,
@@ -1405,21 +1411,34 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
   for (const cand of rawWitnessCandidates) {
     const arr = safeArr(cand);
     if (arr.length > 0) {
-      for (const w of arr) {
+      for (let i = 0; i < arr.length; i++) {
+        const w = arr[i];
         if (typeof w === 'string') {
           if (!isPlaceholderWitnessText(w)) {
             witnesses.push({ name: w.trim(), address: '', phone: '' });
           }
         } else if (w && typeof w === 'object') {
-          const wName = String(w.name || w.fullName || '').trim();
-          const wAddr = String(w.address || w.fullAddress || '').trim();
-          const wPhone = String(w.phone || w.mobile || '').trim();
-          const hasReal = !isPlaceholderWitnessText(wName) || (!isPlaceholderWitnessText(wAddr) && wAddr.length > 3) || (!isPlaceholderWitnessText(wPhone));
+          const wName = String(w.fullName || w.name || w.fullLegalName || w.witnessFullName || w.witnessName || '').trim();
+          const wFather = String(w.fatherName || w.fatherHusbandName || w.fatherOrHusbandName || w.relativeName || '').trim();
+          const wAddr = String(w.address || w.fullAddress || w.residentialAddress || '').trim();
+          const wPhone = String(w.phone || w.mobile || w.mobileNumber || w.contactNumber || '').trim();
+          const wEmail = String(w.email || w.emailAddress || '').trim();
+          const wProf = String(w.profession || w.occupation || '').trim();
+          const hasReal =
+            !isPlaceholderWitnessText(wName) ||
+            !isPlaceholderWitnessText(wFather) ||
+            (!isPlaceholderWitnessText(wAddr) && wAddr.length > 3) ||
+            !isPlaceholderWitnessText(wPhone) ||
+            !isPlaceholderWitnessText(wEmail) ||
+            !isPlaceholderWitnessText(wProf);
           if (hasReal) {
             witnesses.push({
-              name: isPlaceholderWitnessText(wName) ? 'Witness' : wName,
+              name: isPlaceholderWitnessText(wName) ? `Witness ${i + 1}` : wName,
+              ...(isPlaceholderWitnessText(wFather) ? {} : { fatherName: wFather }),
               address: isPlaceholderWitnessText(wAddr) ? '' : wAddr,
-              phone: isPlaceholderWitnessText(wPhone) ? '' : wPhone
+              phone: isPlaceholderWitnessText(wPhone) ? '' : wPhone,
+              ...(isPlaceholderWitnessText(wEmail) ? {} : { email: wEmail }),
+              ...(isPlaceholderWitnessText(wProf) ? {} : { profession: wProf })
             });
           }
         }
@@ -1432,52 +1451,113 @@ export function extractNestedOrderContext(order: Order): NestedOrderContext {
     }
   }
 
-  // Also check explicit witness1Name / witness2Name / witness1 / firstWitnessName inside block5 or scopes
-  if (witnesses.length === 0) {
-    const witnessScopes = [...block5WitnessMetaScopes, ...scopes];
-    const ordinalNames = ['first', 'second', 'third'];
-    for (const idx of [1, 2, 3]) {
-      const ord = ordinalNames[idx - 1];
-      const wn = pickFrom(
-        witnessScopes,
-        [
-          `witness${idx}Name`,
-          `witness${idx}FullName`,
-          `witnessName${idx}`,
-          `${ord}WitnessName`,
-          `witness${idx}`,
-          idx === 1 ? 'witnessName' : ''
-        ].filter(Boolean),
-        ''
-      );
-      const wa = pickFrom(
-        witnessScopes,
-        [
-          `witness${idx}Address`,
-          `witnessAddress${idx}`,
-          `${ord}WitnessAddress`,
-          idx === 1 ? 'witnessAddress' : ''
-        ].filter(Boolean),
-        ''
-      );
-      const wp = pickFrom(
-        witnessScopes,
-        [
-          `witness${idx}Phone`,
-          `witness${idx}Mobile`,
-          `witnessPhone${idx}`,
-          `${ord}WitnessPhone`,
-          idx === 1 ? 'witnessPhone' : ''
-        ].filter(Boolean),
-        ''
-      );
-      if (!isPlaceholderWitnessText(wn) || !isPlaceholderWitnessText(wa) || !isPlaceholderWitnessText(wp)) {
-        witnesses.push({
-          name: isPlaceholderWitnessText(wn) ? `Witness ${idx}` : wn,
-          address: isPlaceholderWitnessText(wa) ? '' : wa,
-          phone: isPlaceholderWitnessText(wp) ? '' : wp
-        });
+  // Merge/backfill explicit witness1/witness2/witness3 flat fields (even when array entries lacked a name!)
+  const witnessScopes = [...block5WitnessMetaScopes, ...scopes];
+  const ordinalNames = ['first', 'second', 'third'];
+  for (const idx of [1, 2, 3]) {
+    const ord = ordinalNames[idx - 1];
+    const wn = pickFrom(
+      witnessScopes,
+      [
+        `witness${idx}FullName`,
+        `witness${idx}FullLegalName`,
+        `witness${idx}Name`,
+        `witnessFullName${idx}`,
+        `witnessName${idx}`,
+        `${ord}WitnessFullName`,
+        `${ord}WitnessName`,
+        `witness${idx}`,
+        idx === 1 ? 'witnessFullName' : '',
+        idx === 1 ? 'witnessName' : ''
+      ].filter(Boolean),
+      ''
+    );
+    const wf = pickFrom(
+      witnessScopes,
+      [
+        `witness${idx}FatherName`,
+        `witness${idx}FatherHusbandName`,
+        `witness${idx}FatherOrHusbandName`,
+        `witness${idx}RelativeName`,
+        `${ord}WitnessFatherName`,
+        idx === 1 ? 'witnessFatherName' : ''
+      ].filter(Boolean),
+      ''
+    );
+    const wa = pickFrom(
+      witnessScopes,
+      [
+        `witness${idx}Address`,
+        `witness${idx}FullAddress`,
+        `witnessAddress${idx}`,
+        `${ord}WitnessAddress`,
+        idx === 1 ? 'witnessAddress' : ''
+      ].filter(Boolean),
+      ''
+    );
+    const wp = pickFrom(
+      witnessScopes,
+      [
+        `witness${idx}Phone`,
+        `witness${idx}Mobile`,
+        `witness${idx}MobileNumber`,
+        `witnessPhone${idx}`,
+        `${ord}WitnessPhone`,
+        idx === 1 ? 'witnessPhone' : '',
+        idx === 1 ? 'witnessMobile' : ''
+      ].filter(Boolean),
+      ''
+    );
+    const we = pickFrom(
+      witnessScopes,
+      [
+        `witness${idx}Email`,
+        `witness${idx}EmailAddress`,
+        `witnessEmail${idx}`,
+        `${ord}WitnessEmail`,
+        idx === 1 ? 'witnessEmail' : ''
+      ].filter(Boolean),
+      ''
+    );
+    const wprof = pickFrom(
+      witnessScopes,
+      [
+        `witness${idx}Profession`,
+        `witness${idx}Occupation`,
+        `witnessProfession${idx}`,
+        `${ord}WitnessProfession`,
+        idx === 1 ? 'witnessProfession' : ''
+      ].filter(Boolean),
+      ''
+    );
+    const hasFlat =
+      !isPlaceholderWitnessText(wn) ||
+      !isPlaceholderWitnessText(wf) ||
+      !isPlaceholderWitnessText(wa) ||
+      !isPlaceholderWitnessText(wp) ||
+      !isPlaceholderWitnessText(we) ||
+      !isPlaceholderWitnessText(wprof);
+
+    if (!hasFlat) continue;
+    const existing = witnesses[idx - 1];
+    if (existing) {
+      if ((!existing.name || /^Witness(?:\s*\d+)?$/i.test(existing.name)) && !isPlaceholderWitnessText(wn)) {
+        existing.name = wn;
       }
+      if (!existing.fatherName && !isPlaceholderWitnessText(wf)) existing.fatherName = wf;
+      if (!existing.address && !isPlaceholderWitnessText(wa)) existing.address = wa;
+      if (!existing.phone && !isPlaceholderWitnessText(wp)) existing.phone = wp;
+      if (!existing.email && !isPlaceholderWitnessText(we)) existing.email = we;
+      if (!existing.profession && !isPlaceholderWitnessText(wprof)) existing.profession = wprof;
+    } else if (witnesses.length === idx - 1) {
+      witnesses.push({
+        name: isPlaceholderWitnessText(wn) ? `Witness ${idx}` : wn,
+        ...(isPlaceholderWitnessText(wf) ? {} : { fatherName: wf }),
+        address: isPlaceholderWitnessText(wa) ? '' : wa,
+        phone: isPlaceholderWitnessText(wp) ? '' : wp,
+        ...(isPlaceholderWitnessText(we) ? {} : { email: we }),
+        ...(isPlaceholderWitnessText(wprof) ? {} : { profession: wprof })
+      });
     }
   }
 

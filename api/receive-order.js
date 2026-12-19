@@ -767,7 +767,7 @@ export default async function handler(req, res) {
             seenZero = true;
           }
         }
-        return seenZero ? 0 : 500;
+        return seenZero ? 0 : 0;
       })();
       const { category, subCategory: classifiedSubCategory } = classifyOrderCategoryAndSubCategory({
         ...sourceData,

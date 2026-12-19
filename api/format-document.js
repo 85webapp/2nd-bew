@@ -1,0 +1,56 @@
+/**
+ * Vercel Serverless API Function: POST /api/format-document
+ * Server-only endpoint calling Gemini Interactions API using process.env.GEMINI_API_KEY.
+ * ZERO silent fallback: returns non-200 status and explicit error JSON on any failure.
+ */
+
+import { formatLegalDocumentWithGemini } from './_formatDocument.js';
+
+export default async function handler(req, res) {
+  const reqOrigin = req.headers?.origin || '';
+  if (reqOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+
+  if (req.method === 'OPTIONS') return res.status(200).end();
+  if (req.method !== 'POST') {
+    return res.status(405).json({
+      success: false,
+      errorCode: 'METHOD_NOT_ALLOWED',
+      error: 'Only POST requests are supported on /api/format-document.'
+    });
+  }
+
+  try {
+    const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
+    const result = await formatLegalDocumentWithGemini(body);
+
+    if (!result.ok) {
+      console.error('[POST /api/format-document] Failed:', {
+        httpStatus: result.httpStatus,
+        errorCode: result.errorCode,
+        model: result.model,
+        error: result.error
+      });
+      return res.status(result.httpStatus).json({
+        success: false,
+        errorCode: result.errorCode,
+        model: result.model,
+        error: result.error
+      });
+    }
+
+    return res.status(200).json(result.data);
+  } catch (err) {
+    const message = err?.message || 'Unexpected error while formatting legal document.';
+    console.error('[POST /api/format-document] Unhandled error:', message);
+    return res.status(err instanceof SyntaxError ? 400 : 500).json({
+      success: false,
+      errorCode: err instanceof SyntaxError ? 'INVALID_JSON_BODY' : 'INTERNAL_ERROR',
+      error: message
+    });
+  }
+}

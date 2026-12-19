@@ -57,26 +57,46 @@ input[type="date"]::-webkit-calendar-picker-indicator {
 
 /* Print Specific Rules for Indian Legal Stamp Paper & Contracts */
 @media print {
+  html,
   body {
-    background: transparent !important;
+    background: #ffffff !important;
     color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 210mm !important;
   }
 
-  /* Hide navigation, header, actions during document print */
-  header, 
-  nav, 
+  main,
+  #root > div {
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: none !important;
+  }
+
+  /* Hide admin bars, navigation, sticky chrome, and action buttons during print */
+  header,
+  nav,
+  aside,
+  footer.no-print,
   .no-print,
-  button:not(.print-keep),
-  .bottom-nav-bar {
+  .bottom-nav-bar,
+  button:not(.print-keep) {
     display: none !important;
   }
 
   .print-only-container {
     display: block !important;
-    width: 100% !important;
+    width: 210mm !important;
     margin: 0 !important;
     padding: 0 !important;
     box-shadow: none !important;
+  }
+
+  .print-only-container > div {
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 210mm !important;
+    height: auto !important;
   }
 
   .page-break-after,
@@ -86,6 +106,7 @@ input[type="date"]::-webkit-calendar-picker-indicator {
     box-shadow: none !important;
     border: none !important;
     margin: 0 auto !important;
+    transform: none !important;
   }
 
   .a4-sheet-page:last-child {

@@ -1,0 +1,636 @@
+/**
+ * Single Source of Truth for POST /api/format-document
+ * Used identically by BOTH:
+ * - Vercel serverless function: /api/format-document.js
+ * - Express dev/prod server: /server.ts
+ *
+ * Prefix `_` prevents Vercel from exposing this module as a public route.
+ * - Strictly reads process.env.GEMINI_API_KEY on the server
+ * - Uses @google/genai Interactions API (ai.interactions.create) with gemini-4-hydrogen
+ * - Returns structured JSON: { success: true, source: "gemini", model, payloadHash, formattedAt, header, partyBlocks, clauses, scheduleItems, executionBlocks }
+ * - ZERO silent fallback: returns clear non-200 error codes with model name on any failure
+ */
+
+import crypto from 'node:crypto';
+import { GoogleGenAI } from '@google/genai';
+
+export const FORMAT_MODEL_NAME = 'gemini-4-hydrogen';
+const REQUEST_TIMEOUT_MS = 35000;
+const MAX_PAYLOAD_BYTES = 250 * 1024;
+const HASH_SCHEMA_VERSION = 2;
+
+let cachedAi = null;
+let cachedApiKey = '';
+
+function getServerGeminiClient() {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return null;
+  if (!cachedAi || cachedApiKey !== apiKey) {
+    cachedApiKey = apiKey;
+    cachedAi = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build'
+        }
+      }
+    });
+  }
+  return cachedAi;
+}
+
+/**
+ * Intentionally narrow metadata key filter.
+ * Only blocks unmistakable admin/checkout/internal chrome keys.
+ * NEVER blocks genuine legal keys such as "Total Price", "Sale Price",
+ * "Consideration", "IP Address" (cyber/NDA), or "Is Above 18" (competency).
+ */
+const BANNED_META_KEY_RE =
+  /^(?:show\s*status(?:\s*box)?|submission\s*(?:kind|type|mode|overview)|total\s*(?:amount\s*)?payable\s*post[\s-]*delivery(?:\s*\(inr\))?|checkout\s*total|order\s*total\s*paid|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|witness\s*add[\s-]*on|with\s*witness\s*sign(?:\s*\([^)]*\))?|consent\s*proof|user[\s-]*agent|record\s*hash|hmac|page\s*number|section\s*title)$/i;
+
+/**
+ * Narrow text leak filter — only matches unmistakable admin/checkout/platform leaks.
+ * Does NOT match genuine commercial numbers like "₹49", "₹500", "Total Price: ₹25,000", etc.
+ */
+const BANNED_TEXT_RE =
+  /total\s*(?:amount\s*)?payable\s*post[\s-]*delivery|with\s*witness\s*sign\s*\(\s*\+?\s*(?:₹|rs\.?|inr)|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|\bmandatory\s+yes\s*49\b|\bsubmission\s*kind\s*:|\bshow\s*status\s*:|\+\s*(?:₹|rs\.?|inr)\s*49\s*(?:optional|add[\s-]*on)|admin\s*panel\s*legal\s*compliance|cotrix\s+tax\s*&?\s*compliance|platform\s+neutrality|important\s+legal\s+notice\s*&?\s*user\s+indemnity/i;
+
+/**
+ * Strips ONLY explicit optional/add-on UI badges such as "(+₹49 Optional)",
+ * "(+₹100 Add-on)", "+₹49 optional", or "With Witness Sign (+₹49 Optional)".
+ * Preserves genuine monetary values like "(+₹500 maintenance)" or "₹10,000 + ₹49 water charge".
+ */
+function stripAddOnBadges(s) {
+  return String(s || '')
+    .replace(/\bwith\s*witness\s*sign\s*\(\s*\+?\s*(?:₹|rs\.?|inr)\s*\d[\d,]*(?:\.\d+)?[^)]*\)/gi, '')
+    .replace(/\(\s*\+\s*(?:₹|rs\.?|inr)\s*\d[\d,]*(?:\.\d+)?\s*(?:optional|extra|add[\s-]*on)\s*\)/gi, '')
+    .replace(/\s*\+\s*(?:₹|rs\.?|inr)\s*49\s*(?:optional|add[\s-]*on)\b/gi, '')
+    .replace(/admin\s*panel\s*legal\s*compliance/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function stripLeadingCurrencyFromAddr(s) {
+  return String(s || '')
+    .replace(/^(?:(?:₹|rs\.?|inr)\s*\d[\d,.]*(?:\s*\/-)?\s*[,;\-–—]+\s*)+/i, '')
+    .trim();
+}
+
+function stableStringify(obj) {
+  if (obj === null || obj === undefined) return 'null';
+  if (typeof obj !== 'object') return JSON.stringify(obj);
+  if (Array.isArray(obj)) return `[${obj.map(stableStringify).join(',')}]`;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
+}
+
+export function sanitizeInputForPrompt(raw) {
+  const docType = stripAddOnBadges(String(raw.docType || '').trim());
+  const parties = (Array.isArray(raw.parties) ? raw.parties : [])
+    .filter((p) => p && typeof p === 'object')
+    .map((p) => {
+      const out = {};
+      for (const [k, v] of Object.entries(p)) {
+        if (v === undefined || v === null) continue;
+        const val = k === 'address' ? stripLeadingCurrencyFromAddr(String(v).trim()) : String(v).trim();
+        if (!val || BANNED_TEXT_RE.test(val)) continue;
+        out[k] = val;
+      }
+      return out;
+    })
+    .filter((p) => Object.keys(p).length > 0);
+
+  const fields = (Array.isArray(raw.fields) ? raw.fields : [])
+    .filter((f) => f && typeof f === 'object')
+    .map((f) => ({
+      ...(f.section ? { section: String(f.section).trim() } : {}),
+      label: stripAddOnBadges(String(f.label || '').trim()),
+      value: stripAddOnBadges(String(f.value || '').trim())
+    }))
+    .filter((f) => f.label && f.value && !BANNED_META_KEY_RE.test(f.label) && !BANNED_TEXT_RE.test(`${f.label}: ${f.value}`));
+
+  const customNotes = (Array.isArray(raw.customNotes) ? raw.customNotes : [])
+    .map((n) => stripAddOnBadges(String(n || '').trim()))
+    .filter((n) => n && !BANNED_TEXT_RE.test(n));
+
+  const witnesses = (Array.isArray(raw.witnesses) ? raw.witnesses : [])
+    .filter((w) => w && typeof w === 'object')
+    .map((w, idx) => {
+      const out = { index: Number(w.index) || idx + 1 };
+      for (const [k, v] of Object.entries(w)) {
+        if (k === 'index' || v === undefined || v === null) continue;
+        const val = k === 'address' ? stripLeadingCurrencyFromAddr(String(v).trim()) : String(v).trim();
+        if (!val || BANNED_TEXT_RE.test(val)) continue;
+        out[k] = val;
+      }
+      return out;
+    })
+    .filter((w) => Object.keys(w).length > 1);
+
+  const metaIn = raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {};
+  const metadata = {};
+  for (const [k, v] of Object.entries(metaIn)) {
+    if (v === undefined || v === null || v === '') continue;
+    if (BANNED_META_KEY_RE.test(k)) continue;
+    if (typeof v === 'string' && BANNED_TEXT_RE.test(v)) continue;
+    metadata[k] = v;
+  }
+
+  return { docType, parties, fields, customNotes, witnesses, metadata };
+}
+
+const RESPONSE_SCHEMA = {
+  type: 'object',
+  properties: {
+    header: {
+      type: 'object',
+      properties: {
+        documentTitle: { type: 'string', description: 'Formal uppercase Indian legal document title.' },
+        documentCategory: {
+          type: 'string',
+          enum: ['agreement', 'affidavit', 'noc', 'sub-noc', 'declaration']
+        },
+        statutoryArticle: { type: 'string', description: 'Applicable Indian statute / stamp article, or empty string if none.' },
+        jurisdictionLine: { type: 'string', description: 'Single clean line with State, stamp duty (ONLY if > 0 in input), and paid by.' },
+        stampDutyAmount: { type: 'number', description: 'Exact positive stamp duty from input, or 0 if not provided. NEVER invent 500.' },
+        stampDutyPaidBy: { type: 'string' },
+        executionDate: { type: 'string', description: 'DD/MM/YYYY format.' },
+        executionPlace: { type: 'string' },
+        commencementDate: { type: 'string', description: 'DD/MM/YYYY format if distinct/provided, else empty string.' },
+        tenure: { type: 'string' },
+        preambleText: { type: 'string', description: 'Formal execution opening sentence. Distinguish execution date vs commencement date and tenure when provided.' },
+        recitalText: { type: 'string', description: 'Formal WHEREAS recitals for agreements, or empty string for affidavits/NOCs.' },
+        operativeHeading: { type: 'string', description: 'e.g., NOW THIS AGREEMENT WITNESSETH AS UNDER: / STATEMENT ON OATH: / CONDITIONS & CONFIRMATION OF NO OBJECTION:' }
+      },
+      required: [
+        'documentTitle',
+        'documentCategory',
+        'statutoryArticle',
+        'jurisdictionLine',
+        'stampDutyAmount',
+        'stampDutyPaidBy',
+        'executionDate',
+        'executionPlace',
+        'commencementDate',
+        'tenure',
+        'preambleText',
+        'recitalText',
+        'operativeHeading'
+      ]
+    },
+    partyBlocks: {
+      type: 'array',
+      description: 'ONLY parties present in the input (1 party for affidavits/NOCs/declarations, 2+ for bilateral agreements).',
+      items: {
+        type: 'object',
+        properties: {
+          roleLabel: { type: 'string', description: 'Consistent role label throughout document.' },
+          shortRole: { type: 'string' },
+          entityType: { type: 'string' },
+          displayName: { type: 'string' },
+          introductionParagraph: { type: 'string', description: 'Formal Indian legal party introduction paragraph with properly capitalized names and clean Indian address order.' }
+        },
+        required: ['roleLabel', 'shortRole', 'entityType', 'displayName', 'introductionParagraph']
+      }
+    },
+    clauses: {
+      type: 'array',
+      description: 'Sequential numbered legal clauses in spotless formal Indian legal English. Zero double numbering.',
+      items: {
+        type: 'object',
+        properties: {
+          number: { type: 'integer' },
+          title: { type: 'string', description: 'Concise Title Case heading without leading numbers.' },
+          body: { type: 'string', description: 'Complete, grammatically flawless sentence-case legal clause text without leading numbers.' }
+        },
+        required: ['number', 'title', 'body']
+      }
+    },
+    scheduleItems: {
+      type: 'array',
+      description: 'Concise schedule/annexure key-value items (premises, rent, deposit, total/sale price, furnishings, fixtures, boundaries, asset/IMEI, vehicle details, encumbrances, etc.). Omit duplicates & blank items.',
+      items: {
+        type: 'object',
+        properties: {
+          label: { type: 'string' },
+          value: { type: 'string' }
+        },
+        required: ['label', 'value']
+      }
+    },
+    executionBlocks: {
+      type: 'object',
+      properties: {
+        verificationClause: { type: 'string', description: 'Mandatory for Affidavits/verified declarations; match paragraph count to exact clauses.length. Empty string for Agreements/NOCs.' },
+        closingStatement: { type: 'string', description: 'Formal IN WITNESS WHEREOF / solemn affirmation closing. Mention witnesses ONLY if witnesses array is non-empty or explicitly opted in.' },
+        signatories: {
+          type: 'array',
+          description: 'ONLY signatories for parties actually present in partyBlocks.',
+          items: {
+            type: 'object',
+            properties: {
+              roleLabel: { type: 'string' },
+              displayName: { type: 'string' },
+              subLabel: { type: 'string' }
+            },
+            required: ['roleLabel', 'displayName', 'subLabel']
+          }
+        },
+        witnesses: {
+          type: 'array',
+          description: 'ONLY witnesses provided in input (or blank slots ONLY when metadata.includeWitnesses is true and not opted out). Include fatherName, address, phone, email, profession if provided.',
+          items: {
+            type: 'object',
+            properties: {
+              label: { type: 'string' },
+              displayName: { type: 'string' },
+              details: { type: 'string' }
+            },
+            required: ['label', 'displayName', 'details']
+          }
+        }
+      },
+      required: ['verificationClause', 'closingStatement', 'signatories', 'witnesses']
+    }
+  },
+  required: ['header', 'partyBlocks', 'clauses', 'scheduleItems', 'executionBlocks']
+};
+
+const ADVOCATE_SYSTEM_INSTRUCTION = `You are a Senior Advocate & Conveyancing Counsel practicing in India. Draft a 100% court-ready, legally strong, A4-printable Indian legal instrument strictly from the decrypted JSON data provided.
+
+NON-NEGOTIABLE LEGAL DRAFTING RULES:
+1. DYNAMIC INSTRUMENT ADAPTATION (WORKS ACROSS ALL 27+ FORMS):
+   - Identify the exact instrument type from docType/metadata:
+     • Bilateral Agreements (Rent Agreement, 11th Month Rent Agreement, Lease, Leave & License, Used Phone/Laptop/Gadgets Sales Agreement, Old Bike/Vehicle Sale Agreement, Brand Sponsorship, Influencer Collaboration, Content Rights, Copyright Transfer, Freelancer & Client Service Contract, NDA, Founder & Co-Founder Agreement, Vendor & Supplier Agreement, Equipment & Machinery Lease).
+     • Sworn Affidavits (Name Change, Address Proof Correction, Date of Birth Correction, Loss of Document, Gap Year, Anti-Ragging, Income, Unemployment, First Child, Single Girl Child, General Affidavit).
+     • NOCs & Sub-NOCs (Landlord NOC for GST, Landlord NOC for Business, Sub-NOC / Tenant / Owner / Co-owner NOCs).
+     • Declarations & Release Forms (Declaration Letter, Proprietorship Declaration Deed, Video/Audio Release Form, Old Vehicle Sale Declaration).
+   - Build sections dynamically ONLY from present data:
+     • 1 party (Affidavit, NOC, Sub-NOC, unilateral Declaration) -> ONLY 1 partyBlock & 1 signatory. NEVER invent a Second Party.
+     • 2+ parties (Agreements) -> include each present party with exact legal identifiers (entityType, Authorized Signatory, designation, GSTIN, CIN, PAN, Aadhaar, relativeName, age/DOB, mobile, email, full address).
+     • Witnesses -> Include executionBlocks.witnesses ONLY if witnesses were provided in input (including partial witnesses whose fullName is missing but fatherName/phone/email/address/profession IS present — label them "Witness 1", etc. without dropping them!) OR metadata.includeWitnesses is true and explicitlyWithoutWitnesses is NOT true. If no witnesses apply, executionBlocks.witnesses MUST be [] and closingStatement MUST NOT mention witnesses.
+
+2. ZERO FABRICATION & EXACT DATA FIDELITY:
+   - NEVER invent facts, addresses, stamp duty values (NEVER invent ₹500!), witness names, PAN/Aadhaar numbers, dates, or boundaries not present in the input.
+   - Preserve EVERY provided date (formatted strictly as DD/MM/YYYY), amount, phone number, email address, PAN/Aadhaar/GSTIN/CIN/IMEI/registration/ID number, and boundary EXACTLY as supplied.
+   - Distinguish Agreement/Execution Date from Tenancy/Agreement Commencement Date and Tenure clearly (e.g., "executed on 19/12/2026, with tenancy effective from 18/12/2026 for a tenure of 10 Months").
+
+3. SPOTLESS ENGLISH GRAMMAR, CAPITALIZATION, PUNCTUATION & SPACING:
+   - Write like a seasoned Indian High Court advocate: crisp, authoritative, unambiguous, legally enforceable prose.
+   - Proper noun capitalization: capitalize personal names, father/husband names, places, institutions, and cities cleanly (e.g., "vignesh kumar" -> "Vignesh Kumar", "ankit" -> "Ankit", "mainpuri" -> "Mainpuri", "bnc college" -> "BNC College") WITHOUT altering the user's spelling.
+   - Sentence case inside normal clause body text — NEVER capitalize random middle words. Use Title Case for clause titles.
+   - Standard acronyms ALWAYS uppercase: PAN, PAN Card, Aadhaar, Aadhaar Card, GST, GSTIN, CIN, IMEI, DOB, PIN Code, IFSC, UPI, UTR, RTO, RC, NOC, NDA, ITR, FIR, NCR, LLP, OPC, MSME, FSSAI, EMI, KYC, TV, AC.
+   - Clean punctuation & single spacing: space after every comma, colon, semicolon, and period; NO space before punctuation; NO double spaces; NO double numbering ("1. 1."); every clause body ends cleanly with a period.
+   - Natural Indian address order: House/Flat/Street, Locality, City, State - PIN (e.g., "Mainpuri, Uttar Pradesh - 205001", NEVER "Uttar Pradesh, Mainpuri - 205001", NEVER duplicate state like "Delhi, Delhi" or "Uttar Pradesh (Uttar Pradesh)").
+   - NEVER prepend currency values (like "₹100, ") to any address.
+
+4. REWRITE RAW CUSTOM NOTES & FIX INFORMAL/BROKEN INPUTS:
+   - Transform raw custom notes, typos, and Hinglish into formal legal clauses:
+     • Furnishings typos: "Bad" -> "Bed", "Albari" -> "Almirah", "T.V" -> "TV".
+     • Grammar/pluralization: "5 Day" -> "5 Days", "10 Month" -> "10 Months", "late Payment Fees applies" -> "late payment fees apply".
+     • Informal rules (e.g., "Visite rull: No allowed relatives more visit in one day One day max visit 5 times.") -> formal Visitor Policy clause (e.g., "Visits by relatives or guests shall be regulated such that no more than five (5) visits occur in a single calendar day, without causing disturbance to neighbouring occupants.").
+     • NEVER output raw form prompts or broken templates like "The who Will Pay — ...", "is specifically agreed and recorded as", "Purpose of Tenancy (Specific):", or robotic "Regarding [Field]..." sentences.
+   - Place concise factual items (premises, rent, deposit, total/sale price, commencement, tenure, lock-in, notice, furnishings/fixtures, boundaries, device model/IMEI, vehicle RC/engine/chassis, encumbrances) in scheduleItems so the document reads cleanly and professionally.
+
+5. CONSISTENT PARTY TERMINOLOGY:
+   - Rent / Lease / Tenancy Agreement: use "LANDLORD / LESSOR" and "TENANT / LESSEE" consistently throughout every section. NEVER mix OWNER, LESSOR, LESSEE, and LICENSEE in the same document!
+   - Leave and License Agreement (ONLY when docType explicitly says Leave and License): use "LICENSOR" and "LICENSEE" consistently.
+   - Sale Agreement: use "SELLER" and "BUYER" (or "FIRST PARTY" / "SECOND PARTY") consistently.
+   - NDA: use "DISCLOSING PARTY" and "RECEIVING PARTY".
+   - Affidavit: use "DEPONENT".
+   - NOC / Sub-NOC: use "OWNER / ISSUER" (or "ISSUER / NO-OBJECTION GRANTOR").
+   - Declaration: use "DECLARANT".
+
+6. STRICT ZERO-LEAK POLICY:
+   - NEVER include admin headers ("CTC", "ADMIN PANEL LEGAL COMPLIANCE"), internal UI chrome, checkout billing totals ("Total Payable Post-Delivery (INR)"), witness add-on tags ("With Witness Sign (+₹49 Optional)", "Mandatory Yes 49+"), "Recommended Minimum State Stamp Duty", "submissionKind", "showStatus", internal IDs ("cot_har_..."), "Not Provided", "N/A", "TBD", "____", or platform indemnity / Platform Neutrality disclaimers anywhere in the output.
+   - For Affidavits, executionBlocks.verificationClause MUST state "VERIFICATION: Verified at [City, State] on this [DD/MM/YYYY] that the contents of paragraphs 1 to [N]..." where [N] EXACTLY equals clauses.length.
+   - Return ONLY valid JSON matching the requested schema.`;
+
+export function validateAndSanitizeFormattedOutput(parsed, input) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: 'Gemini returned a non-object JSON payload.' };
+  }
+  const h = parsed.header;
+  if (!h || typeof h !== 'object' || !String(h.documentTitle || '').trim()) {
+    return { ok: false, error: 'Gemini response is missing required header.documentTitle.' };
+  }
+  if (!Array.isArray(parsed.partyBlocks) || parsed.partyBlocks.length === 0) {
+    return { ok: false, error: 'Gemini response is missing required partyBlocks.' };
+  }
+  if (!Array.isArray(parsed.clauses) || parsed.clauses.length === 0) {
+    return { ok: false, error: 'Gemini response is missing required clauses.' };
+  }
+  if (!parsed.executionBlocks || typeof parsed.executionBlocks !== 'object') {
+    return { ok: false, error: 'Gemini response is missing required executionBlocks.' };
+  }
+
+  const allowedCats = new Set(['agreement', 'affidavit', 'noc', 'sub-noc', 'declaration']);
+  const rawCat = String(h.documentCategory || 'agreement').toLowerCase().trim();
+  const documentCategory = allowedCats.has(rawCat) ? rawCat : 'agreement';
+
+  const submittedStamp = Number(input.metadata?.stampDutyAmount || 0);
+  const stampDutyAmount = submittedStamp > 0 ? submittedStamp : 0;
+
+  const sanitizeText = (s) => stripAddOnBadges(s);
+
+  const droppedItems = [];
+  const clauses = parsed.clauses
+    .map((c) => ({
+      title: sanitizeText(c?.title).replace(/^(?:\d+\s*[.):\-–—]+\s*)+/, ''),
+      body: sanitizeText(c?.body).replace(/^(?:\d+\s*[.):\-–—]+\s*)+/, '')
+    }))
+    .filter((c) => {
+      if (!c.body) return false;
+      if (BANNED_META_KEY_RE.test(c.title) || BANNED_TEXT_RE.test(`${c.title} ${c.body}`)) {
+        droppedItems.push({ kind: 'clause', title: c.title });
+        return false;
+      }
+      return true;
+    })
+    .map((c, idx) => ({
+      number: idx + 1,
+      title: c.title || `Clause ${idx + 1}`,
+      body: /[.।]$/.test(c.body) ? c.body : `${c.body}.`
+    }));
+
+  if (clauses.length === 0) {
+    return { ok: false, error: 'Gemini returned no valid legal clauses after safety filtering.' };
+  }
+
+  // Keep legally meaningful "Nil" / "None" (e.g. Encumbrances: Nil, Existing Disputes: None).
+  // Only drop unmistakable placeholder strings.
+  const EMPTY_PLACEHOLDER_RE = /^(?:not\s*(?:provided|applicable)|n\/?a|tbd|_+)$/i;
+
+  const scheduleItems = (Array.isArray(parsed.scheduleItems) ? parsed.scheduleItems : [])
+    .map((it) => ({
+      label: sanitizeText(it?.label),
+      value: sanitizeText(it?.value)
+    }))
+    .filter((it) => {
+      if (!it.label || !it.value || EMPTY_PLACEHOLDER_RE.test(it.value)) return false;
+      if (BANNED_META_KEY_RE.test(it.label) || BANNED_TEXT_RE.test(`${it.label}: ${it.value}`)) {
+        droppedItems.push({ kind: 'scheduleItem', label: it.label });
+        return false;
+      }
+      return true;
+    });
+
+  if (droppedItems.length > 0) {
+    console.warn('[POST /api/format-document] Filtered leaked admin/checkout items:', droppedItems);
+  }
+
+  const partyBlocks = parsed.partyBlocks
+    .map((p) => ({
+      roleLabel: sanitizeText(p?.roleLabel || 'FIRST PARTY'),
+      shortRole: sanitizeText(p?.shortRole || p?.roleLabel || 'FIRST PARTY'),
+      entityType: sanitizeText(p?.entityType),
+      displayName: sanitizeText(p?.displayName),
+      introductionParagraph: stripLeadingCurrencyFromAddr(sanitizeText(p?.introductionParagraph))
+    }))
+    .filter((p) => p.displayName || p.introductionParagraph);
+
+  if (partyBlocks.length === 0) {
+    return { ok: false, error: 'Gemini returned empty partyBlocks after validation.' };
+  }
+
+  const execIn = parsed.executionBlocks;
+  const signatories = (Array.isArray(execIn.signatories) ? execIn.signatories : [])
+    .map((s) => ({
+      roleLabel: sanitizeText(s?.roleLabel),
+      displayName: sanitizeText(s?.displayName),
+      subLabel: sanitizeText(s?.subLabel)
+    }))
+    .filter((s) => s.displayName || s.roleLabel);
+
+  const shouldOmitWitnesses =
+    input.witnesses.length === 0 &&
+    (input.metadata?.explicitlyWithoutWitnesses === true || input.metadata?.includeWitnesses !== true);
+
+  const witnesses = shouldOmitWitnesses
+    ? []
+    : (Array.isArray(execIn.witnesses) ? execIn.witnesses : [])
+        .map((w, idx) => ({
+          label: sanitizeText(w?.label || `Witness ${idx + 1}`),
+          displayName: sanitizeText(w?.displayName || `Witness ${idx + 1}`),
+          details: stripLeadingCurrencyFromAddr(sanitizeText(w?.details))
+        }))
+        .filter((w) => w.displayName || w.details);
+
+  let closingStatement = sanitizeText(execIn.closingStatement);
+  if (witnesses.length === 0) {
+    closingStatement = closingStatement
+      .replace(/,?\s*in\s+the\s+presence\s+of\s+the\s+(?:following\s+)?witnesses(?:\s+named\s+below)?/gi, '')
+      .replace(/\s+([.,])/g, '$1')
+      .trim();
+  }
+
+  let verificationClause = sanitizeText(execIn.verificationClause);
+  if (documentCategory === 'affidavit' && verificationClause) {
+    const n = clauses.length;
+    verificationClause = verificationClause.replace(
+      /\b(paragraphs?|paras?|clauses?)\s*(\d+)\s*(?:to|[-–—])\s*\d+\b/gi,
+      (_m, word, startNum) => (n === 1 ? `${word.replace(/s$/i, '')} 1` : `${word} ${startNum} to ${n}`)
+    );
+  }
+
+  return {
+    ok: true,
+    data: {
+      header: {
+        documentTitle: sanitizeText(h.documentTitle).toUpperCase(),
+        documentCategory,
+        statutoryArticle: sanitizeText(h.statutoryArticle),
+        jurisdictionLine: sanitizeText(h.jurisdictionLine),
+        stampDutyAmount,
+        stampDutyPaidBy: sanitizeText(h.stampDutyPaidBy || input.metadata?.stampDutyPaidBy || ''),
+        executionDate: sanitizeText(h.executionDate || input.metadata?.executionDate || ''),
+        executionPlace: sanitizeText(h.executionPlace || input.metadata?.executionPlace || ''),
+        commencementDate: sanitizeText(h.commencementDate || input.metadata?.commencementDate || ''),
+        tenure: sanitizeText(h.tenure || input.metadata?.tenure || ''),
+        preambleText: sanitizeText(h.preambleText),
+        recitalText: sanitizeText(h.recitalText),
+        operativeHeading: sanitizeText(h.operativeHeading)
+      },
+      partyBlocks,
+      clauses,
+      scheduleItems,
+      executionBlocks: {
+        verificationClause: documentCategory === 'affidavit' || documentCategory === 'declaration' ? verificationClause : '',
+        closingStatement,
+        signatories,
+        witnesses
+      }
+    }
+  };
+}
+
+export async function formatLegalDocumentWithGemini(rawInput) {
+  const ai = getServerGeminiClient();
+  if (!ai) {
+    return {
+      ok: false,
+      httpStatus: 503,
+      errorCode: 'MISSING_API_KEY',
+      model: FORMAT_MODEL_NAME,
+      error: 'GEMINI_API_KEY is not configured in the server environment.'
+    };
+  }
+
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+    return {
+      ok: false,
+      httpStatus: 400,
+      errorCode: 'INVALID_INPUT',
+      model: FORMAT_MODEL_NAME,
+      error: 'Request body must be a JSON object containing decrypted form data.'
+    };
+  }
+
+  const rawByteLen = Buffer.byteLength(JSON.stringify(rawInput), 'utf8');
+  if (rawByteLen > MAX_PAYLOAD_BYTES) {
+    return {
+      ok: false,
+      httpStatus: 413,
+      errorCode: 'PAYLOAD_TOO_LARGE',
+      model: FORMAT_MODEL_NAME,
+      error: `Payload exceeds maximum supported size (${Math.round(MAX_PAYLOAD_BYTES / 1024)} KB).`
+    };
+  }
+
+  const sanitized = sanitizeInputForPrompt(rawInput);
+  if (!sanitized.docType && sanitized.parties.length === 0 && sanitized.fields.length === 0 && sanitized.customNotes.length === 0) {
+    return {
+      ok: false,
+      httpStatus: 400,
+      errorCode: 'INVALID_INPUT',
+      model: FORMAT_MODEL_NAME,
+      error: 'At least docType and non-empty parties, fields, or customNotes are required.'
+    };
+  }
+
+  const payloadHash = crypto
+    .createHash('sha256')
+    .update(stableStringify({ v: HASH_SCHEMA_VERSION, ...sanitized }))
+    .digest('hex')
+    .slice(0, 32);
+
+  const userPrompt = `Format the following decrypted legal submission into a complete, error-free, court-ready Indian A4 legal document JSON payload.\n\nDecrypted Submission Data:\n${JSON.stringify(sanitized, null, 2)}`;
+
+  let timer;
+  let interaction;
+  try {
+    const apiPromise = ai.interactions.create({
+      model: FORMAT_MODEL_NAME,
+      input: userPrompt,
+      system_instruction: ADVOCATE_SYSTEM_INSTRUCTION,
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: RESPONSE_SCHEMA
+      }
+    });
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error(`Gemini request (${FORMAT_MODEL_NAME}) timed out after ${REQUEST_TIMEOUT_MS}ms.`);
+        err.code = 'TIMEOUT';
+        reject(err);
+      }, REQUEST_TIMEOUT_MS);
+    });
+    interaction = await Promise.race([apiPromise, timeoutPromise]);
+  } catch (err) {
+    const msg = String(err?.message || 'Gemini API call failed.');
+    const statusNum = Number(err?.status || err?.statusCode || 0);
+    if (err?.code === 'TIMEOUT' || /timed?\s*out/i.test(msg)) {
+      return { ok: false, httpStatus: 504, errorCode: 'TIMEOUT', model: FORMAT_MODEL_NAME, error: msg };
+    }
+    if (statusNum === 429 || /RESOURCE_EXHAUSTED|quota|rate\s*limit/i.test(msg)) {
+      return {
+        ok: false,
+        httpStatus: 429,
+        errorCode: 'RATE_LIMITED',
+        model: FORMAT_MODEL_NAME,
+        error: `Gemini (${FORMAT_MODEL_NAME}) rate limit / quota exceeded: ${msg}`
+      };
+    }
+    if (statusNum === 404 || /MODEL_NOT_FOUND|not found/i.test(msg)) {
+      return {
+        ok: false,
+        httpStatus: 502,
+        errorCode: 'MODEL_NOT_FOUND',
+        model: FORMAT_MODEL_NAME,
+        error: `Gemini model "${FORMAT_MODEL_NAME}" was rejected/not found upstream (HTTP ${statusNum || 404}): ${msg}`
+      };
+    }
+    if (statusNum === 401 || statusNum === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(msg)) {
+      return {
+        ok: false,
+        httpStatus: 502,
+        errorCode: 'AUTH_ERROR',
+        model: FORMAT_MODEL_NAME,
+        error: `Gemini API key rejected upstream for model "${FORMAT_MODEL_NAME}": ${msg}`
+      };
+    }
+    return {
+      ok: false,
+      httpStatus: 502,
+      errorCode: 'UPSTREAM_ERROR',
+      model: FORMAT_MODEL_NAME,
+      error: `Gemini (${FORMAT_MODEL_NAME}) upstream error${statusNum ? ` (HTTP ${statusNum})` : ''}: ${msg}`
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
+  const rawText = String(interaction?.output_text ?? '').trim();
+  if (!rawText) {
+    return {
+      ok: false,
+      httpStatus: 502,
+      errorCode: 'INVALID_AI_RESPONSE',
+      model: FORMAT_MODEL_NAME,
+      error: `Gemini (${FORMAT_MODEL_NAME}) returned an empty response body.`
+    };
+  }
+
+  let parsed;
+  try {
+    const jsonCandidate = rawText
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    parsed = JSON.parse(jsonCandidate);
+  } catch (parseErr) {
+    return {
+      ok: false,
+      httpStatus: 502,
+      errorCode: 'INVALID_AI_RESPONSE',
+      model: FORMAT_MODEL_NAME,
+      error: `Gemini (${FORMAT_MODEL_NAME}) returned invalid JSON: ${parseErr?.message || 'parse error'}`
+    };
+  }
+
+  const validated = validateAndSanitizeFormattedOutput(parsed, sanitized);
+  if (!validated.ok) {
+    return {
+      ok: false,
+      httpStatus: 502,
+      errorCode: 'INVALID_AI_RESPONSE',
+      model: FORMAT_MODEL_NAME,
+      error: validated.error
+    };
+  }
+
+  return {
+    ok: true,
+    httpStatus: 200,
+    data: {
+      success: true,
+      source: 'gemini',
+      model: FORMAT_MODEL_NAME,
+      payloadHash,
+      formattedAt: new Date().toISOString(),
+      ...validated.data
+    }
+  };
+}

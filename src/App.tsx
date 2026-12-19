@@ -19,6 +19,7 @@ import {
 } from './utils/consentProofClient';
 import { stripEncryptedGarbageClient } from './utils/qaPayloadUtils';
 import { subscribePdfDownloadToast, PdfDownloadToastEvent } from './utils/pdfDownload';
+import { clearCachedFormattedDocument } from './utils/formatDocumentTypes';
 
 // Components
 import { Header } from './components/Header';
@@ -754,6 +755,7 @@ export default function App() {
 
   // Ingest newly unlocked order from InboundPayloadModal
   const handleIngestOrder = (newOrder: Order) => {
+    clearCachedFormattedDocument(newOrder.id);
     setOrders(prev => {
       const exists = prev.some(o => o.id === newOrder.id);
       return exists ? prev.map(o => o.id === newOrder.id ? newOrder : o) : [newOrder, ...prev];
@@ -773,6 +775,7 @@ export default function App() {
 
   // Update order in state
   const handleSaveOrder = (updatedOrder: Order) => {
+    clearCachedFormattedDocument(updatedOrder.id);
     setOrders(prev => prev.map(o => o.id === updatedOrder.id ? updatedOrder : o));
     if (selectedOrder?.id === updatedOrder.id) {
       setSelectedOrder(updatedOrder);

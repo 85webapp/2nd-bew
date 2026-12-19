@@ -99,12 +99,60 @@ export function isBannedNoiseKey(key: string): boolean {
     nk === 'proofsummary' ||
     nk === 'showstatus' ||
     nk === 'showstatusbox' ||
+    nk === 'submissionkind' ||
+    nk === 'submissiontype' ||
+    nk === 'submissionmode' ||
+    nk === 'submissionoverview' ||
+    nk === 'recommendedminimumstampduty' ||
+    nk === 'recommendedminimumstatestampduty' ||
+    nk === 'recommendedstampduty' ||
+    nk === 'minimumstampduty' ||
+    nk === 'minimumstatestampduty' ||
+    nk === 'witnessaddon' ||
+    nk === 'witnessfee' ||
+    nk === 'witnessprice' ||
+    nk === 'witnesscharge' ||
+    nk === 'withwitnesssign' ||
+    nk === 'withwitnesses' ||
+    nk === 'addon' ||
+    nk === 'addons' ||
+    nk === 'addonfee' ||
+    nk === 'addonprice' ||
+    nk === 'optionaladdon' ||
+    nk === 'deliveryfee' ||
+    nk === 'deliverycharge' ||
+    nk === 'handlingfee' ||
+    nk === 'subtotal' ||
+    nk === 'grandtotal' ||
+    nk === 'finalamount' ||
+    nk === 'discountamount' ||
+    nk === 'totalpayablepostdelivery' ||
+    nk === 'totalpayablepostdeliveryinr' ||
+    nk === 'totalpayableamount' ||
+    nk === 'totalamountpayable' ||
+    nk === 'totalamountpayableinr' ||
+    nk === 'billingamount' ||
+    nk === 'invoicetotal' ||
     nk === 'cot_har' ||
     nk.startsWith('cothar')
   ) {
     return true;
   }
   return /^covenant\d*$/i.test(nk) || /^checkbox\d+$/i.test(nk);
+}
+
+/**
+ * Strips inline platform pricing/option badges like "(+₹49 Optional)", "(Mandatory)",
+ * "(+Rs. 49)", "₹49 Optional", etc. without touching real rent/deposit/consideration amounts.
+ */
+export function stripInlinePricingTags(text: string): string {
+  return String(text || '')
+    .replace(/\(\s*\+\s*(?:₹|rs\.?|inr)\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:optional|extra|add[\s-]*on|mandatory))?\s*\)/gi, '')
+    .replace(/\(\s*(?:optional|mandatory|recommended|add[\s-]*on|yes\s*49\+?)\s*\)/gi, '')
+    .replace(/\s*\+\s*(?:₹|rs\.?|inr)\s*49\b(?:\s*optional)?/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+([.,;:])/g, '$1')
+    .trim();
 }
 
 export function isMissingPlaceholderValue(val: any): boolean {
@@ -149,6 +197,16 @@ export function isBannedNoiseText(text: string): boolean {
     return true;
   }
   if (/^show\s*status(?:\s*box)?\s*:/i.test(s) || /^show\s*status(?:\s*box)?$/i.test(s)) {
+    return true;
+  }
+  if (
+    /total\s*(?:amount\s*)?payable\s*(?:post[\s-]*delivery)?/i.test(s) ||
+    /with\s*witness\s*sign\s*\(\s*\+?\s*(?:₹|rs\.?|inr)?\s*\d+/i.test(s) ||
+    /recommended\s*minimum\s*(?:state\s*)?stamp\s*duty/i.test(s) ||
+    /\bmandatory\s*yes\s*49\b/i.test(s) ||
+    /^submission\s*(?:kind|type|mode)\s*:/i.test(s) ||
+    /^\+\s*(?:₹|rs\.?|inr)\s*\d+\s*optional$/i.test(s)
+  ) {
     return true;
   }
   return false;
@@ -505,7 +563,7 @@ const LOWERCASE_CONNECTORS = new Set([
   'of', 'and', 'or', 'for', 'the', 'in', 'at', 'to', 'on', 'by', 'from', 'with', 'as', 'per', 'via', 'a', 'an'
 ]);
 
-const COMMON_TYPO_REPLACEMENTS: Array<[RegExp, string]> = [
+const COMMON_TYPO_REPLACEMENTS: Array<[RegExp, string | ((match: string, ...args: any[]) => string)]> = [
   [/\bthife\b/gi, 'thief'],
   [/\btheif\b/gi, 'thief'],
   [/\bpokit\b/gi, 'pocket'],
@@ -623,9 +681,25 @@ const COMMON_TYPO_REPLACEMENTS: Array<[RegExp, string]> = [
   [/\bbcz\b/gi, 'because'],
   [/\bbcoz\b/gi, 'because'],
   [/\bdept\b/gi, 'Department'],
+  [/\balb[ae]r[iy]\b/gi, 'Almirah'],
+  [/\balmarah\b/gi, 'Almirah'],
+  [/\bt\.v\.?(?!\w)/gi, 'TV'],
+  [/\b(\d+)\s+day\b/gi, (_m: string, n: string) => (Number(n) === 1 ? `${n} Day` : `${n} Days`)],
+  [/\b(\d+)\s+month\b/gi, (_m: string, n: string) => (Number(n) === 1 ? `${n} Month` : `${n} Months`)],
+  [/\b(\d+)\s+year\b/gi, (_m: string, n: string) => (Number(n) === 1 ? `${n} Year` : `${n} Years`)],
+  [/\blate\s+payment\s+fees?\s+applies\b/gi, 'late payment fees apply'],
+  [/\bvisit[e]?\s*rull\b/gi, 'visitor policy'],
+  [/\bvisiting\s*rull\b/gi, 'visitor policy'],
+  [/\bno\s+allowed\s+relatives\s+more\s+visit\s+in\s+one\s+day\.?\s*one\s+day\s+max\s+visit\s+(\d+)\s+times?\.?/gi, 'visits by relatives or guests shall be limited to a maximum of $1 times per day'],
+  [/\bmax\s+visit\s+(\d+)\s+times?\b/gi, 'maximum of $1 visits per day'],
+  [/\bthe\s+who\s+will\s+pay\s*[—:\-]*\s*/gi, 'Payment responsibility for '],
   [/\bschool\s+use\s+for\s+pan\s+card\s+for\s+scholarship\b/gi, 'school scholarship documentation and PAN Card verification'],
   [/\byes,\s*searched\s*thoroughly\s*but\s*no\s*police\s*complaint\s*yet\b/gi, 'conducted a thorough search, though no formal police complaint has been lodged thus far'],
   [/\bno\s*police\s*complaint\s*yet\b/gi, 'no formal police complaint has been lodged thus far'],
+  // Fix "Bad" -> "Bed" safely only in furnishing/inventory contexts (never "bad faith" / "bad condition")
+  [/(\b(?:fan|almirah|chair|table|mattress|cooler|fridge|refrigerator|tv|ac|sofa|cupboard|furniture|wardrobe)\b[^.;]{0,25})\bbad\b/gi, '$1Bed'],
+  [/\bbad\b([^.;]{0,25}\b(?:fan|almirah|chair|table|mattress|cooler|fridge|refrigerator|tv|ac|sofa|cupboard|furniture|wardrobe)\b)/gi, 'Bed$1'],
+  [/((?:^|[,;\n])\s*(?:\d+\s*[.)]\s*)?)bad(?=\s*(?:[,;\n]|$|\(|-|\d))/gi, '$1Bed'],
 ];
 
 function preserveAcronymsCase(text: string): string {
@@ -854,7 +928,7 @@ export function polishAddressLine(raw: string): string {
  * normalizing dates to DD/MM/YYYY, fixing typos/grammar, and enforcing clean punctuation spacing.
  */
 export function polishUserSubmittedProse(rawText: string): string {
-  let s = cleanLegalProseText(rawText);
+  let s = stripInlinePricingTags(cleanLegalProseText(rawText));
   if (!s) return '';
 
   const formattedDate = formatDateDDMMYYYY(s);
@@ -866,7 +940,7 @@ export function polishUserSubmittedProse(rawText: string): string {
   }
 
   for (const [pattern, replacement] of COMMON_TYPO_REPLACEMENTS) {
-    s = s.replace(pattern, replacement);
+    s = s.replace(pattern, replacement as any);
   }
 
   s = dedupeLocationRepeats(normalizeDatesInProse(s))
@@ -1056,12 +1130,20 @@ export function getPartyRoleLabels(
     };
   }
 
-  if (/\b(rent|lease|leave\s*and\s*license|tenancy|landlord)\b/i.test(lower)) {
+  if (/\bleave\s*(?:and|&)\s*licen[cs]e\b/i.test(lower)) {
+    return {
+      party1Short: 'LICENSOR',
+      party1Full: 'FIRST PARTY (LICENSOR)',
+      party2Short: 'LICENSEE',
+      party2Full: 'SECOND PARTY (LICENSEE)'
+    };
+  }
+  if (/\b(rent|lease|tenancy|landlord|lessor)\b/i.test(lower)) {
     return {
       party1Short: 'LANDLORD / LESSOR',
-      party1Full: 'FIRST PARTY (LANDLORD / OWNER)',
+      party1Full: 'FIRST PARTY (LANDLORD / LESSOR)',
       party2Short: 'TENANT / LESSEE',
-      party2Full: 'SECOND PARTY (TENANT / LICENSEE)'
+      party2Full: 'SECOND PARTY (TENANT / LESSEE)'
     };
   }
   if (/\b(sale|purchase|gadget|electronics|vehicle|laptop|mobile|phone|equipment\s*sale)\b/i.test(lower)) {
@@ -1153,11 +1235,11 @@ function stripLeadingClauseNumber(txt: string): string {
 }
 
 const STAMP_OR_HEADER_LEAK_TITLE_RE =
-  /^(?:stamp\s*duty\s*(?:paid\s*by|amount|value|mode|option)|stamp\s*paper\s*(?:value|amount|mode|option)|e[\s-]*stamp\s*(?:value|mode)|state\s*\/?\s*union\s*territory|document\s*category|total\s*price|order\s*id|submitted\s*(?:date|time|timestamp))$/i;
+  /^(?:stamp\s*duty\s*(?:paid\s*by|amount|value|mode|option|cost\s*paid\s*by)|stamp\s*paper\s*(?:value|amount|mode|option|override)|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|e[\s-]*stamp\s*(?:value|mode)|state\s*\/?\s*union\s*territory|document\s*category|total\s*(?:amount\s*)?payable(?:\s*post[\s-]*delivery)?(?:\s*\(inr\))?|total\s*price|order\s*id|submission\s*(?:kind|type|mode)|with\s*witness\s*sign.*|witness\s*add[\s-]*on.*|submitted\s*(?:date|time|timestamp))$/i;
 
 /**
- * Strips broken/metadata clauses, filters out platform indemnity disclaimers & leaked stamp/billing clauses,
- * removes duplicate leading numbering ("1. 1. ..."), and deduplicates repeated covenants semantically.
+ * Strips broken/metadata clauses, filters out platform indemnity disclaimers & leaked stamp/billing/pricing clauses,
+ * removes duplicate leading numbering ("1. 1. ..."), repairs awkward template leftovers, and deduplicates covenants.
  */
 export function deduplicateAndCleanClauses(rawClauses: Array<{ id?: string; title?: string; body?: string }>): CleanClause[] {
   const cleanedList: CleanClause[] = [];
@@ -1168,26 +1250,44 @@ export function deduplicateAndCleanClauses(rawClauses: Array<{ id?: string; titl
     const c = rawClauses[i];
     if (!c) continue;
 
-    const rawTitle = String(c.title || '').trim();
-    const rawBody = String(c.body || '').trim();
+    const rawTitleOrig = String(c.title || '').trim();
+    const rawBodyOrig = String(c.body || '').trim();
 
-    if (isPlatformIndemnityText(rawTitle) || isPlatformIndemnityText(rawBody)) continue;
-    if (isBannedNoiseKey(rawTitle) && isBannedNoiseText(rawBody)) continue;
+    if (isPlatformIndemnityText(rawTitleOrig) || isPlatformIndemnityText(rawBodyOrig)) continue;
+    if (isBannedNoiseKey(rawTitleOrig) && isBannedNoiseText(rawBodyOrig)) continue;
+    if (
+      isBannedNoiseText(rawBodyOrig) ||
+      /total\s*(?:amount\s*)?payable\s*post[\s-]*delivery|with\s*witness\s*sign|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|submission\s*kind|\+\s*(?:₹|rs\.?)\s*49\s*optional|\bmandatory\s+yes\s*49\b/i.test(`${rawTitleOrig} ${rawBodyOrig}`)
+    ) {
+      continue;
+    }
 
-    const cleanBody = stripLeadingClauseNumber(polishUserSubmittedProse(rawBody));
+    const rawTitle = stripInlinePricingTags(rawTitleOrig);
+    const rawBody = stripInlinePricingTags(rawBodyOrig);
+
+    let cleanBody = stripLeadingClauseNumber(polishUserSubmittedProse(rawBody));
     let cleanTitle = stripLeadingClauseNumber(polishUserSubmittedProse(rawTitle));
+
+    // Repair broken leftover template sentences
+    cleanBody = cleanBody
+      .replace(/^the\s+who\s+will\s+pay\s*[—:\-]*\s*([^—:\-]{2,80}?)\s*(?:is\s+specifically\s+agreed\s+and\s+recorded\s+as|stands\s+fixed\s+and\s+recorded\s+at)\s*/i, 'Responsibility for $1 shall be borne by ')
+      .replace(/^the\s+second\s+party\s+tenant\s+full\s+legal\s+name\s+is\s+specifically\s+agreed\s+and\s+recorded\s+as\s+/i, 'The Tenant / Lessee named in this Agreement is ')
+      .replace(/\s+is\s+specifically\s+agreed\s+and\s+recorded\s+as\s+/i, ' shall be ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    if (cleanBody && /^[a-z]/.test(cleanBody)) cleanBody = cleanBody.charAt(0).toUpperCase() + cleanBody.slice(1);
 
     if (!cleanBody || isBannedNoiseText(cleanBody)) continue;
     if (isBannedNoiseKey(cleanTitle) || STAMP_OR_HEADER_LEAK_TITLE_RE.test(cleanTitle)) {
       if (
         STAMP_OR_HEADER_LEAK_TITLE_RE.test(cleanTitle) ||
-        /^(?:that\s+)?(?:the\s+)?stamp\s*(?:duty|paper)\s*(?:paid\s*by|value|amount|mode)\b/i.test(cleanBody)
+        /^(?:that\s+)?(?:the\s+)?stamp\s*(?:duty|paper)\s*(?:paid\s*by|value|amount|mode|cost)\b/i.test(cleanBody)
       ) {
         continue;
       }
       cleanTitle = '';
     }
-    if (/^(?:that\s+)?(?:the\s+)?stamp\s*duty\s*(?:paid\s*by|is\s+paid\s+by)\b/i.test(cleanBody)) {
+    if (/^(?:that\s+)?(?:the\s+)?stamp\s*duty\s*(?:cost\s*)?(?:paid\s*by|is\s+paid\s+by)\b/i.test(cleanBody)) {
       continue;
     }
 
@@ -1439,6 +1539,17 @@ export function entrySignature(entry: ViewQaEntry): string {
   return `${normStr(entry.key || entry.question)}::${normStr(entry.answer)}`;
 }
 
+function isCurrencyOrNonAddressValue(val: string, allowPin = false): boolean {
+  const s = String(val || '').trim();
+  if (!s) return true;
+  if (/^(?:₹|rs\.?|inr)\s*\d/i.test(s)) return true;
+  if (/₹/.test(s)) return true;
+  if (allowPin && /^\d{6}$/.test(s)) return false;
+  if (/^[\d,./\-\s]+$/.test(s)) return true;
+  if (/^\d+\s*(?:months?|years?|days?|sq\.?\s*ft\.?|sqft|sq\.?\s*m\.?|sqm|bhk|units?|rooms?|floors?|percent|%|rupees|inr)\b/i.test(s)) return true;
+  return false;
+}
+
 function classifyAddressEntry(entry: ViewQaEntry): {
   scope: AddressScope;
   slot: 'line1' | 'street' | 'landmark' | 'locality' | 'city' | 'state' | 'pincode' | 'full';
@@ -1447,8 +1558,12 @@ function classifyAddressEntry(entry: ViewQaEntry): {
   const combined = `${entry.key} ${entry.question}`;
   const pageCtx = `${entry.pageTitle} ${entry.key} ${entry.question}`.toLowerCase();
 
-  // Skip incident/loss place or jurisdiction-only state fields so they stay in their narrative/header role
-  if (/\b(?:lost|loss|incident|birth|execution|verification|jurisdiction|police\s*station|newspaper|court)\b/i.test(combined)) {
+  // Skip incident/loss place, jurisdiction-only state, AND any money/stamp/rent/area/tenure/meta field
+  if (
+    /\b(?:lost|loss|incident|birth|execution|verification|jurisdiction|police\s*station|newspaper|court|stamp|duty|rent|deposit|fee|fees|price|charge|charges|amount|cost|value|rate|tax|total|payable|recommended|minimum|payment|billing|tenure|duration|month|year|day|who\s*will\s*pay|sq\s*\.?\s*ft|sqft|carpet|built[\s-]*up|dimension|size|bedroom|washroom|bathroom|parking|maintenance|electricity|water|brokerage|security|advance|notice|lock[\s-]*in)\b/i.test(
+      combined
+    )
+  ) {
     return null;
   }
 
@@ -1465,6 +1580,11 @@ function classifyAddressEntry(entry: ViewQaEntry): {
   }
   if (!slot) return null;
 
+  // Guard against currency/numeric values (e.g. "₹100") leaking into address lines
+  if (isCurrencyOrNonAddressValue(entry.answer, slot === 'pincode')) {
+    return null;
+  }
+
   let scope: AddressScope = 'party1';
   if (/\bwitness\s*2\b/i.test(pageCtx)) scope = 'witness2';
   else if (/\bwitness(?:\s*1)?\b/i.test(pageCtx)) scope = 'witness1';
@@ -1478,7 +1598,8 @@ function classifyAddressEntry(entry: ViewQaEntry): {
 }
 
 /**
- * Merges base address text with split address components and PIN without duplicating segments.
+ * Merges base address text with split address components and PIN without duplicating segments
+ * and strictly rejecting currency/stamp amounts like "₹100".
  */
 export function mergeAddressSegments(
   parts: Array<string | undefined | null>,
@@ -1490,6 +1611,9 @@ export function mergeAddressSegments(
   for (const raw of parts) {
     let val = cleanLegalProseText(String(raw || '').replace(/^[,\s-]+|[,\s]+$/g, ''));
     if (!val || isMissingPlaceholderValue(val)) continue;
+    // Strip accidental leading currency/stamp tokens such as "₹100, 43, Bhagat Singh Marg..."
+    val = val.replace(/^(?:(?:₹|rs\.?|inr)\s*\d[\d,]*(?:\.\d+)?\s*[,;:\-–—]+\s*)+/i, '').trim();
+    if (!val || isCurrencyOrNonAddressValue(val, false)) continue;
     const pinMatch = val.match(/(?:[-–—,]\s*)?(?:pin\s*(?:code)?\s*[:.\-]?\s*)?(\b\d{6}\b)\s*$/i);
     if (pinMatch) {
       if (!detectedPin) detectedPin = pinMatch[1];
@@ -1768,32 +1892,59 @@ export function synthesizeNaturalClauseFromEntry(
     };
   }
 
-  const topicClean = stripQuestionPromptPrefix(entry.question) || cleanLegalProseText(entry.question);
-  const ans = polishUserSubmittedProse(entry.answer);
+  const topicClean = stripInlinePricingTags(stripQuestionPromptPrefix(entry.question) || cleanLegalProseText(entry.question));
+  const ans = stripInlinePricingTags(polishUserSubmittedProse(entry.answer));
   if (!topicClean || !ans) return null;
+  if (isBannedNoiseKey(topicClean) || isBannedNoiseText(topicClean) || isBannedNoiseText(ans)) return null;
+  if (/^with\s*witness\s*sign|total\s*payable|submission\s*kind|recommended\s*minimum/i.test(`${topicClean} ${ans}`)) return null;
 
   const titleCaseTopic = preserveAcronymsCase(
     topicClean
+      .replace(/^who\s+will\s+pay\s*[—:\-]*\s*/i, 'Payment Responsibility — ')
       .replace(/\bpan\b/gi, 'PAN')
       .replace(/\bimei\b/gi, 'IMEI')
       .replace(/\bgst\b/gi, 'GST')
       .replace(/\bdob\b/gi, 'DOB')
+      .replace(/\bt\.v\.?\b/gi, 'TV')
       .replace(/\b[a-z]/g, (ch) => ch.toUpperCase())
   );
   const topicLower = lowerFirst(topicClean);
 
+  // Clean natural clause for "Who will pay — Electricity / Water / Maintenance / Utility"
+  const whoPaysMatch = topicClean.match(/^who\s+will\s+pay\s*[—:\-]*\s*(.*)$/i);
+  if (whoPaysMatch) {
+    const item = (whoPaysMatch[1] || 'applicable charges').replace(/^[—:\-\s]+|[—:\-\s]+$/g, '').trim() || 'applicable utility charges';
+    return {
+      title: `Payment Responsibility — ${preserveAcronymsCase(item.replace(/\b[a-z]/g, (ch) => ch.toUpperCase()))}`,
+      body: `Charges and expenses towards ${lowerFirst(item)} shall be borne and paid regularly by ${ans}.`
+    };
+  }
+
+  // Clean natural clause for visitor / house rules
+  if (/\b(?:visit(?:e|ing|or)?\s*rull|visitor\s*(?:policy|rule)|relative\s*visit|guest\s*(?:policy|rule))\b/i.test(`${topicClean} ${ans}`)) {
+    const cleanedRule = polishUserSubmittedProse(ans)
+      .replace(/^visitor\s*policy\s*:\s*/i, '')
+      .trim();
+    return {
+      title: 'Visitor Policy & House Rules',
+      body: /[.।]$/.test(cleanedRule)
+        ? `The Tenant / Lessee agrees to abide by the premises visitor rules: ${cleanedRule}`
+        : `The Tenant / Lessee agrees to abide by the premises visitor rules: ${cleanedRule}.`
+    };
+  }
+
   if (/^(yes|confirmed|true)$/i.test(ans)) {
-    const body = `${lead}it is hereby affirmed and confirmed that ${topicLower} applies and stands verified in the affirmative.`;
+    const body = `${lead}${topicClean} applies and stands confirmed between the Parties.`;
     return { title: titleCaseTopic, body };
   }
   if (/^(no|false)$/i.test(ans)) {
-    const body = `${lead}it is expressly declared that ${topicLower} is not applicable ("No") as per true facts.`;
+    const body = `${lead}${topicClean} shall not apply unless separately agreed in writing.`;
     return { title: titleCaseTopic, body };
   }
 
   // Narrative sentence answer (>= 5 words or ends with a period)
   const wordCount = ans.split(/\s+/).filter(Boolean).length;
-  const hasClauseVerb = /\b(is|are|was|were|has|have|had|shall|will|agreed|lost|paid|residing|born|working|studying|carried|executed|authorized|undertake|declare)\b/i.test(ans);
+  const hasClauseVerb = /\b(is|are|was|were|has|have|had|shall|will|agreed|lost|paid|residing|born|working|studying|carried|executed|authorized|undertake|declare|apply|applies|limit|limited)\b/i.test(ans);
 
   if (wordCount >= 5 && hasClauseVerb) {
     const body = isAff
@@ -1807,15 +1958,15 @@ export function synthesizeNaturalClauseFromEntry(
 
   // Semantic framing by field topic pattern
   if (/\b(?:purpose|reason|cause|ground|objective|intention)\b/i.test(topicClean)) {
-    const body = `${lead}the ${topicLower} is expressly stated to be ${lowerFirst(ans)}.`;
+    const body = `${lead}the premises/instrument shall be used strictly for ${lowerFirst(ans)} purposes.`;
     return { title: titleCaseTopic, body };
   }
   if (/\b(?:date|period|duration|tenure|year|month|day|gap|validity|effective)\b/i.test(topicClean)) {
-    const body = `${lead}the ${topicLower} is duly recorded as ${ans}.`;
+    const body = `${lead}the ${topicLower} shall be ${ans}.`;
     return { title: titleCaseTopic, body };
   }
   if (/\b(?:amount|fee|price|rent|deposit|income|turnover|salary|value|consideration|compensation|sum|cost)\b/i.test(topicClean)) {
-    const body = `${lead}the ${topicLower} stands fixed and recorded at ${ans}.`;
+    const body = `${lead}the ${topicLower} is fixed at ${ans}.`;
     return { title: titleCaseTopic, body };
   }
   if (/\b(?:institution|school|college|university|company|employer|organization|organisation|bank|department|office|authority)\b/i.test(topicClean)) {
@@ -1823,15 +1974,15 @@ export function synthesizeNaturalClauseFromEntry(
     return { title: titleCaseTopic, body };
   }
   if (/\b(?:number|no|id|registration|serial|imei|chassis|engine|account|ifsc|license|licence|certificate|reference)\b/i.test(topicClean)) {
-    const body = `${lead}the ${topicLower} bears reference/particulars ${ans}.`;
+    const body = `${lead}the ${topicLower} is ${ans}.`;
     return { title: titleCaseTopic, body };
   }
 
   const body = isAff
-    ? `That the ${topicLower} stands specifically recorded on oath as ${ans}.`
+    ? `That the ${topicLower} is ${ans}.`
     : isNoc
     ? `That the ${topicLower} is confirmed as ${ans}.`
-    : `The ${topicLower} is specifically agreed and recorded as ${ans}.`;
+    : `${titleCaseTopic} shall be ${ans}.`;
   return { title: titleCaseTopic, body };
 }
 
@@ -1974,7 +2125,7 @@ export function resolveWitnessSelection(
       explicitlyOptedOut = true;
       break;
     }
-    if (/^(?:yes|true|with\s*witness(?:es)?|include|required|opt\s*in)$/i.test(s)) {
+    if (/^(?:yes|true|with\s*witness(?:es)?|include|required|opt\s*in)$/i.test(s) || (/\bwith\s*witness/i.test(s) && !/without/i.test(s))) {
       explicitlyOptedIn = true;
     }
   }
@@ -2334,7 +2485,95 @@ export function buildRichCategoryFallbackClauses(ctx: FallbackClauseContext): Cl
       /\b(?:used|old)\s*(?:phone|mobile|laptop|electronics?|gadget|gajist)|(?:phone|mobile).*laptop.*(?:gadget|gajist|electronic|sales)/i.test(ctx.docTitle) ||
       Boolean(findEntryVal(entries, [/^devicetype$/i, /^devicebrand$/i, /^devicemodel$/i, /^imei(?:number|no)?$/i, /^serialnumber$/i]));
 
-    if (isGadgetSaleDoc && !isDecl) {
+    const isRentLeaseDoc =
+      !isDecl &&
+      /\b(?:rent|lease|leave\s*(?:and|&)\s*licen[cs]e|tenancy)\b/i.test(ctx.docTitle);
+
+    if (isRentLeaseDoc) {
+      const roles = getPartyRoleLabels(ctx.docCategory, ctx.docTitle);
+      const isLeaveLic = /\bleave\s*(?:and|&)\s*licen[cs]e\b/i.test(ctx.docTitle);
+      const p1Role = isLeaveLic ? 'Licensor' : 'Landlord / Lessor';
+      const p2Role = isLeaveLic ? 'Licensee' : 'Tenant / Lessee';
+      const startDt = formatDateDDMMYYYY(findEntryVal(entries, [/\b(?:commence|start)\s*date\b/i, /^leasecommencementdate$/i, /^startdate$/i])) || '';
+      const endDt = formatDateDDMMYYYY(findEntryVal(entries, [/\b(?:end|expiry|termination)\s*date\b/i, /^leaseenddate$/i, /^enddate$/i])) || '';
+      const tenureVal = polishUserSubmittedProse(findEntryVal(entries, [/\b(?:lease\s*)?(?:tenure|duration|term|period)\b/i, /^leasetenure$/i, /^agreementdurationmonths$/i]));
+      const rentVal = findEntryVal(entries, [/\bmonthly\s*rent\b/i, /^monthlyrent$/i, /\brent\s*amount\b/i, /\blicen[cs]e\s*fee\b/i]);
+      const depVal = findEntryVal(entries, [/\bsecurity\s*deposit\b/i, /^securitydeposit$/i, /\badvance\s*deposit\b/i]);
+      const maintVal = findEntryVal(entries, [/\bmaintenance\s*(?:charge|amount|fee)?\b/i, /^maintenancecharges$/i]);
+      const dueDay = findEntryVal(entries, [/\brent\s*(?:due|payment)\s*(?:date|day)\b/i, /\bdue\s*date\b/i]);
+      const lateFeeVal = polishUserSubmittedProse(findEntryVal(entries, [/\blate\s*(?:payment\s*)?fee\b/i, /\bpenalty\b/i]));
+      const noticeVal = polishUserSubmittedProse(findEntryVal(entries, [/\bnotice\s*period\b/i, /^noticeperiod$/i]));
+      const lockInVal = polishUserSubmittedProse(findEntryVal(entries, [/\block[\s-]*in\s*(?:period)?\b/i, /^lockinperiod$/i]));
+      const purposeVal = polishUserSubmittedProse(ctx.purpose || findEntryVal(entries, [/purpose\s*of\s*tenancy/i, /^tenancypurpose$/i, /^purpose$/i]));
+      const escVal = polishUserSubmittedProse(findEntryVal(entries, [/\b(?:rent\s*)?(?:escalation|increase|hike|renewal)\b/i]));
+      const elecVal = polishUserSubmittedProse(findEntryVal(entries, [/\belectricity\b/i]));
+      const waterVal = polishUserSubmittedProse(findEntryVal(entries, [/\bwater\s*(?:charge|bill|supply)?\b/i]));
+      const visitVal = polishUserSubmittedProse(findEntryVal(entries, [/\b(?:visit(?:e|ing|or)?\s*rull|visitor|guest\s*(?:policy|rule)|relative\s*visit)\b/i]));
+
+      built.push({
+        id: 'rent-premises-use',
+        title: 'Premises & Permitted Use',
+        body: `The ${p1Role} hereby lets out and grants peaceful possession of the scheduled premises${effectivePropAddr ? ` situated at ${effectivePropAddr}` : ''} to the ${p2Role}${purposeVal ? `, to be used strictly for ${lowerFirst(purposeVal)} purposes` : ''}, and not for any unlawful, hazardous, or unauthorized commercial activity.`
+      });
+      if (startDt || endDt || tenureVal) {
+        built.push({
+          id: 'rent-term-tenure',
+          title: 'Term & Effective Dates',
+          body: `The ${isLeaveLic ? 'license' : 'tenancy'} shall remain in force${tenureVal ? ` for a period of ${tenureVal}` : ''}${startDt ? `, effective from ${startDt}` : ''}${endDt ? ` and expiring on ${endDt}` : ''}, unless renewed by mutual written consent or terminated earlier in accordance with this Agreement.`
+        });
+      }
+      if (rentVal || dueDay || lateFeeVal) {
+        const fmtRent = rentVal ? (/₹|rs/i.test(rentVal) ? rentVal : `₹${rentVal}/-`) : 'the mutually agreed monthly rent';
+        built.push({
+          id: 'rent-payment',
+          title: `${isLeaveLic ? 'Monthly License Fee' : 'Monthly Rent'} & Payment Schedule`,
+          body: `The ${p2Role} shall pay a monthly rent of ${fmtRent}${dueDay ? `, payable in advance on or before the ${dueDay} of each calendar month` : ''}.${lateFeeVal ? ` In the event of delayed payment, late payment fees apply as agreed: ${lowerFirst(lateFeeVal)}.` : ''}`
+        });
+      }
+      if (depVal) {
+        const fmtDep = /₹|rs/i.test(depVal) ? depVal : `₹${depVal}/-`;
+        built.push({
+          id: 'rent-deposit',
+          title: 'Security Deposit',
+          body: `The ${p2Role} has deposited an interest-free refundable security deposit of ${fmtDep} with the ${p1Role}, which shall be refunded at the time of handing over vacant, peaceful possession of the premises after deducting any unpaid rent, utility arrears, or actual repair costs beyond normal wear and tear.`
+        });
+      }
+      if (elecVal || waterVal || maintVal) {
+        const parts: string[] = [];
+        if (elecVal) parts.push(`electricity charges (${elecVal})`);
+        if (waterVal) parts.push(`water charges (${waterVal})`);
+        if (maintVal) parts.push(`monthly maintenance charges (${/₹|rs/i.test(maintVal) ? maintVal : `₹${maintVal}/-`})`);
+        built.push({
+          id: 'rent-utilities',
+          title: 'Utilities & Maintenance Charges',
+          body: `During the continuance of this Agreement, responsibility for regular outgoings shall be as follows: ${parts.join('; ')}.`
+        });
+      }
+      built.push({
+        id: 'rent-repairs',
+        title: 'Maintenance, Alterations & Sub-letting',
+        body: `The ${p2Role} shall keep the premises and fixtures listed in the Schedule in good, tenantable condition, shall not make any permanent structural alterations without the prior written consent of the ${p1Role}, and shall not sub-let, assign, or part with possession of the premises to any third party.`
+      });
+      if (visitVal) {
+        built.push({
+          id: 'rent-visitor-policy',
+          title: 'Visitor Policy & House Rules',
+          body: `The ${p2Role} agrees to maintain peaceful enjoyment of the premises and comply with the agreed visitor policy: ${lowerFirst(visitVal).replace(/\.+$/, '')}.`
+        });
+      }
+      if (noticeVal || lockInVal || escVal) {
+        const pieces: string[] = [];
+        if (lockInVal) pieces.push(`a lock-in period of ${lockInVal} shall apply`);
+        if (noticeVal) pieces.push(`either Party may terminate this Agreement by giving ${noticeVal} prior written notice`);
+        if (escVal) pieces.push(`upon renewal, escalation shall be ${lowerFirst(escVal)}`);
+        built.push({
+          id: 'rent-termination',
+          title: 'Lock-in Period, Notice & Termination',
+          body: `${pieces.map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join('. ')}. Upon termination or expiry, the ${p2Role} shall deliver vacant and peaceful possession of the premises and all scheduled fixtures to the ${p1Role}.`
+        });
+      }
+      void roles;
+    } else if (isGadgetSaleDoc && !isDecl) {
       const NON_DEVICE_TYPE_RE = /^(?:legal\s*document|legal|agreement|affidavit|declaration|noc|custom_document|form|sales\s*agreement)$/i;
       const rawDeviceCategory = findEntryVal(
         entries,

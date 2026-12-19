@@ -54,8 +54,9 @@ import {
   synthesizeNaturalClauseFromEntry,
   VIEW_CORE_PERSON_PROP_NORMS
 } from '../utils/legalDocumentHelpers';
-import { Printer, Download, CheckCircle, Shield, Stamp, FileText, Layers, ArrowLeft, AlertTriangle } from 'lucide-react';
+import { Printer, Download, CheckCircle, Shield, Stamp, FileText, Layers, ArrowLeft, AlertTriangle, Sparkles } from 'lucide-react';
 import { IndianNonJudicialStampBackdrop } from './IndianNonJudicialStampBackdrop';
+import type { FormattedLegalA4Document } from '../utils/formatDocumentTypes';
 
 interface DocumentRendererProps {
   order: Order;
@@ -64,6 +65,7 @@ interface DocumentRendererProps {
   hideRibbon?: boolean;
   showEStampOverlay?: boolean;
   useSampleEStamp?: boolean;
+  formattedDoc?: FormattedLegalA4Document | null;
 }
 
 const A4_WIDTH_PX = 794;
@@ -221,8 +223,10 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
   onUploadStampRequest,
   hideRibbon = false,
   showEStampOverlay = false,
-  useSampleEStamp = false
+  useSampleEStamp = false,
+  formattedDoc = null
 }) => {
+  const isGeminiFormatted = Boolean(formattedDoc && formattedDoc.source === 'gemini');
   const stampData = useMemo(() => {
     const sd = safeObj(order?.stampData);
     return Object.keys(sd).length > 0 ? (sd as NonNullable<Order['stampData']>) : undefined;
@@ -530,13 +534,27 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
   // Witnesses appear ONLY when witnesses are submitted or explicitly opted-in (never forced blank blocks)
   const witnesses = useMemo(() => {
     const submitted = (nestedCtx.witnesses || [])
-      .map((w) => ({
-        name: formatPersonProperName(w.name) || w.name,
-        address: polishAddressLine(w.address || ''),
-        phone: w.phone || '',
-        isBlankSlot: false
-      }))
-      .filter((w) => !isMissingPlaceholderValue(w.name) && !isGenericRolePlaceholderName(w.name));
+      .map((w, idx) => {
+        const rawName = safeStr(w.name).trim();
+        const hasRealName = Boolean(rawName && !isMissingPlaceholderValue(rawName) && !isGenericRolePlaceholderName(rawName));
+        const fatherName = formatPersonProperName(safeStr((w as any).fatherName || ''));
+        const address = polishAddressLine(w.address || '');
+        const phone = safeStr(w.phone || '').trim();
+        const email = safeStr((w as any).email || '').trim();
+        const profession = polishUserSubmittedProse(safeStr((w as any).profession || ''));
+        const hasAnyRealDetail = hasRealName || Boolean(fatherName || address || phone || email || profession);
+        if (!hasAnyRealDetail) return null;
+        return {
+          name: hasRealName ? (formatPersonProperName(rawName) || rawName) : `Witness ${idx + 1}`,
+          fatherName,
+          address,
+          phone,
+          email,
+          profession,
+          isBlankSlot: false
+        };
+      })
+      .filter((w): w is { name: string; fatherName: string; address: string; phone: string; email: string; profession: string; isBlankSlot: boolean } => Boolean(w));
 
     const witnessSel = resolveWitnessSelection({ ...(order || {}), legalData }, submitted);
     if (!witnessSel.includeWitnesses) return [];
@@ -545,15 +563,15 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       if (submitted.length === 1 && isBilateralAgreementCategory && witnessSel.explicitlyOptedIn) {
         return [
           submitted[0],
-          { name: 'Witness 2 (Name & Address)', address: '', phone: '', isBlankSlot: true }
+          { name: 'Witness 2 (Name & Address)', fatherName: '', address: '', phone: '', email: '', profession: '', isBlankSlot: true }
         ];
       }
       return submitted;
     }
     if (witnessSel.explicitlyOptedIn && isBilateralAgreementCategory) {
       return [
-        { name: 'Witness 1 (Name & Address)', address: '', phone: '', isBlankSlot: true },
-        { name: 'Witness 2 (Name & Address)', address: '', phone: '', isBlankSlot: true }
+        { name: 'Witness 1 (Name & Address)', fatherName: '', address: '', phone: '', email: '', profession: '', isBlankSlot: true },
+        { name: 'Witness 2 (Name & Address)', fatherName: '', address: '', phone: '', email: '', profession: '', isBlankSlot: true }
       ];
     }
     return [];
@@ -617,15 +635,15 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     for (const c of [
       nestedCtx.stampDutyValue,
       viewStampDutyStr,
-      order?.stampDutyValue,
-      (order as any)?.stampDutyAmount,
-      legalData.stampDutyAmount,
-      (order?.legalData as any)?.stampDutyValue,
-      stampData?.stampDutyAmount,
-      raw.stampDutyValue,
       raw.stampPaperValue,
+      raw.stampDutyValue,
       raw.stampDutyAmount,
-      raw.stampDuty
+      raw.stampDuty,
+      (order?.legalData as any)?.stampDutyValue,
+      legalData.stampDutyAmount,
+      stampData?.stampDutyAmount,
+      order?.stampDutyValue,
+      (order as any)?.stampDutyAmount
     ]) {
       if (c === undefined || c === null || c === '') continue;
       const n = Number(String(c).replace(/[^0-9.]/g, ''));
@@ -635,14 +653,14 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
   }, [
     nestedCtx.stampDutyValue,
     viewStampDutyStr,
-    order?.stampDutyValue,
+    raw.stampPaperValue,
+    raw.stampDutyValue,
+    raw.stampDutyAmount,
+    raw.stampDuty,
     order?.legalData,
     legalData.stampDutyAmount,
     stampData?.stampDutyAmount,
-    raw.stampDutyValue,
-    raw.stampPaperValue,
-    raw.stampDutyAmount,
-    raw.stampDuty
+    order?.stampDutyValue
   ]);
 
   // Checked non-noise declarations ONLY (never platform clickwrap indemnity, never Is Above18/Filled/Confirmed)
@@ -759,12 +777,20 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       'tehsil', 'taluka', 'city', 'town', 'district', 'citydistrict',
       'title', 'formname', 'documenttitle', 'servicename',
       'sellername', 'buyername', 'purchasername', 'selleraddress', 'buyeraddress', 'purchaseraddress',
-      'sellerphone', 'buyerphone', 'selleremail', 'buyeremail'
+      'sellerphone', 'buyerphone', 'selleremail', 'buyeremail',
+      'submissionkind', 'submissiontype', 'submissionmode', 'submissionoverview', 'showstatus',
+      'recommendedminimumstampduty', 'recommendedminimumstatestampduty', 'recommendedstampduty',
+      'minimumstampduty', 'minimumstatestampduty', 'witnessaddon', 'witnessfee', 'witnessprice',
+      'witnesscharge', 'withwitnesssign', 'withwitnesses', 'addon', 'addons', 'addonfee',
+      'addonprice', 'optionaladdon', 'deliveryfee', 'deliverycharge', 'handlingfee', 'subtotal',
+      'grandtotal', 'finalamount', 'discountamount', 'totalpayablepostdelivery',
+      'totalpayablepostdeliveryinr', 'totalpayableamount', 'totalamountpayable',
+      'totalamountpayableinr', 'totalprice', 'billingamount', 'invoicetotal'
     ]);
 
     const mergedRows: ParticularsRow[] = [];
     const seen = new Set<string>();
-    const isFreshAi = Boolean(legalData.aiFormatted && Number(legalData.aiDraftVersion || 0) >= 10 && !hasBoilerplateClauses);
+    const isFreshAi = Boolean(legalData.aiFormatted && Number(legalData.aiDraftVersion || 0) >= 11 && !hasBoilerplateClauses);
 
     if (Array.isArray(legalData.particularsTable) && legalData.particularsTable.length > 0) {
       for (const r of legalData.particularsTable) {
@@ -1035,6 +1061,294 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
   // Build pure, category-aware Indian legal document blocks
   const blocks = useMemo(() => {
     const list: Array<{ id: string; estHeight: number; node: React.ReactNode }> = [];
+
+    if (isGeminiFormatted && formattedDoc) {
+      const gh = formattedDoc.header;
+      const gExec = formattedDoc.executionBlocks;
+      const isAff = gh.documentCategory === 'affidavit';
+      const isNoc = gh.documentCategory === 'noc' || gh.documentCategory === 'sub-noc';
+      const isDecl = gh.documentCategory === 'declaration';
+
+      // 1. Header & Title
+      list.push({
+        id: 'gemini_header',
+        estHeight: isOverlayActive ? 68 : 96,
+        node: (
+          <div className="text-center pb-3 mb-3 border-b-2 border-slate-900 legal-keep-together">
+            <h1 className="text-[18px] font-bold uppercase tracking-wide text-slate-950 leading-snug">
+              {gh.documentTitle}
+            </h1>
+            {gh.statutoryArticle && (
+              <div className="text-[11px] font-sans font-semibold text-slate-700 mt-1">
+                {gh.statutoryArticle}
+              </div>
+            )}
+            {gh.jurisdictionLine && !isOverlayActive && (
+              <div className="text-[11px] font-sans text-slate-600 mt-1">
+                {gh.jurisdictionLine}
+              </div>
+            )}
+          </div>
+        )
+      });
+
+      // 2. Preamble
+      if (gh.preambleText) {
+        list.push({
+          id: 'gemini_preamble',
+          estHeight: Math.max(40, Math.ceil(gh.preambleText.length / 95) * 23 + 12),
+          node: (
+            <p className="text-justify mb-3 text-[13.5px] leading-[1.6] text-slate-900">
+              {gh.preambleText}
+            </p>
+          )
+        });
+      }
+
+      // 3. Party Blocks (strictly dynamic: 1 party, 2+ parties, entities)
+      if (formattedDoc.partyBlocks.length > 0) {
+        if (formattedDoc.partyBlocks.length >= 2) {
+          list.push({
+            id: 'gemini_between_heading',
+            estHeight: 26,
+            node: (
+              <div className="text-center font-bold text-[12px] tracking-widest uppercase text-slate-900 my-1.5">
+                BETWEEN
+              </div>
+            )
+          });
+        }
+        formattedDoc.partyBlocks.forEach((pb, idx) => {
+          list.push({
+            id: `gemini_party_${idx}`,
+            estHeight: Math.max(54, Math.ceil((pb.introductionParagraph || '').length / 90) * 22 + 24),
+            node: (
+              <div className="mb-2.5 legal-keep-together">
+                <div className="text-[12px] font-bold uppercase tracking-wide text-slate-900 mb-0.5">
+                  {pb.roleLabel}
+                  {pb.entityType ? (
+                    <span className="font-normal normal-case text-slate-600"> ({pb.entityType})</span>
+                  ) : null}
+                </div>
+                <p className="text-justify text-[13.5px] leading-[1.6] text-slate-900">
+                  {pb.introductionParagraph}
+                </p>
+                {idx < formattedDoc.partyBlocks.length - 1 && (
+                  <div className="text-center font-bold text-[12px] tracking-widest uppercase text-slate-900 mt-2">
+                    AND
+                  </div>
+                )}
+              </div>
+            )
+          });
+        });
+      }
+
+      // 4. Recital
+      if (gh.recitalText) {
+        list.push({
+          id: 'gemini_recital',
+          estHeight: Math.max(44, Math.ceil(gh.recitalText.length / 95) * 22 + 16),
+          node: (
+            <p className="text-justify mt-2 mb-3 text-[13.5px] leading-[1.6] text-slate-900">
+              {gh.recitalText}
+            </p>
+          )
+        });
+      }
+
+      // 5. Operative Heading
+      if (gh.operativeHeading) {
+        list.push({
+          id: 'gemini_operative_heading',
+          estHeight: 30,
+          node: (
+            <div className="font-bold text-[12.5px] uppercase tracking-wide text-slate-950 mt-2 mb-2 border-b border-slate-300 pb-1">
+              {gh.operativeHeading}
+            </div>
+          )
+        });
+      }
+
+      // 6. Schedule / Particulars Table (only when non-empty)
+      if (formattedDoc.scheduleItems.length > 0) {
+        list.push({
+          id: 'gemini_schedule_table',
+          estHeight: 36 + formattedDoc.scheduleItems.length * 28,
+          node: (
+            <div className="my-3 legal-keep-together">
+              <div className="font-bold text-[12px] uppercase tracking-wider text-slate-900 mb-1.5">
+                {isAff || isDecl
+                  ? 'Schedule of Particulars:'
+                  : isNoc
+                  ? 'Premises & Applicant Particulars:'
+                  : 'Schedule of Key Particulars:'}
+              </div>
+              <table className="w-full border-collapse border border-slate-400 text-[12.5px]">
+                <tbody>
+                  {formattedDoc.scheduleItems.map((item, idx) => (
+                    <tr
+                      key={idx}
+                      className={idx < formattedDoc.scheduleItems.length - 1 ? 'border-b border-slate-300' : ''}
+                    >
+                      <td className="px-2.5 py-1.5 font-semibold text-slate-800 bg-slate-50 border-r border-slate-300 w-[38%] align-top">
+                        {item.label}
+                      </td>
+                      <td className="px-2.5 py-1.5 text-slate-950 align-top">
+                        {item.value}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        });
+      }
+
+      // 7. Numbered Clauses (split long bodies for clean A4 page breaks)
+      formattedDoc.clauses.forEach((clause, idx) => {
+        const segments = splitLongClauseText(clause.body || '', 620);
+        segments.forEach((seg, segIdx) => {
+          list.push({
+            id: `gemini_clause_${idx}_${segIdx}`,
+            estHeight: Math.max(36, Math.ceil(seg.length / 92) * 22 + 12),
+            node: (
+              <p className="text-justify mb-2.5 text-[13.5px] leading-[1.6] text-slate-950">
+                {segIdx === 0 && (
+                  <>
+                    <strong className="font-bold">{clause.number}. </strong>
+                    {clause.title && <strong className="font-bold">{clause.title}: </strong>}
+                  </>
+                )}
+                <span>{seg}</span>
+              </p>
+            )
+          });
+        });
+      });
+
+      // 8. Verification Clause (Affidavits / verified declarations only)
+      if (gExec.verificationClause) {
+        list.push({
+          id: 'gemini_verification',
+          estHeight: Math.max(54, Math.ceil(gExec.verificationClause.length / 92) * 22 + 22),
+          node: (
+            <div className="mt-3 pt-2 border-t border-slate-300 legal-keep-together">
+              <div className="font-bold text-[12px] uppercase tracking-wider text-slate-900 mb-1">
+                VERIFICATION
+              </div>
+              <p className="text-justify text-[13.5px] leading-[1.6] text-slate-950">
+                {gExec.verificationClause.replace(/^verification\s*:?\s*/i, '')}
+              </p>
+            </div>
+          )
+        });
+      }
+
+      // 9. Closing Statement
+      if (gExec.closingStatement) {
+        list.push({
+          id: 'gemini_closing',
+          estHeight: Math.max(40, Math.ceil(gExec.closingStatement.length / 92) * 22 + 14),
+          node: (
+            <p className="text-justify mt-3 mb-2 text-[13.5px] leading-[1.6] font-medium text-slate-950 legal-keep-together">
+              {gExec.closingStatement}
+            </p>
+          )
+        });
+      }
+
+      // 10. Signatories Block
+      if (gExec.signatories.length > 0) {
+        const sigCount = gExec.signatories.length;
+        list.push({
+          id: 'gemini_signatories',
+          estHeight: 112,
+          node: (
+            <div
+              className={`pt-8 pb-3 legal-keep-together grid gap-8 ${
+                sigCount === 1 ? 'grid-cols-1 max-w-xs ml-auto' : 'grid-cols-2'
+              }`}
+            >
+              {gExec.signatories.map((sig, idx) => (
+                <div key={idx} className={sigCount === 1 ? 'text-right' : idx === 1 ? 'text-right' : 'text-left'}>
+                  <div className="border-b border-slate-500 h-10 mb-1.5" />
+                  <div className="text-[11.5px] font-bold uppercase tracking-wide text-slate-900">
+                    {sig.roleLabel}
+                  </div>
+                  {sig.displayName && (
+                    <div className="text-[12.5px] font-semibold text-slate-950 mt-0.5">
+                      {sig.displayName}
+                    </div>
+                  )}
+                  {sig.subLabel && (
+                    <div className="text-[11px] text-slate-600">
+                      {sig.subLabel}
+                    </div>
+                  )}
+                  {stampData?.verified && stampData?.uin && (
+                    <div className="inline-flex items-center gap-1 text-[10px] font-sans text-emerald-700 mt-1">
+                      <Shield className="w-3 h-3" /> Digitally Signed
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )
+        });
+      }
+
+      // 11. Witnesses Table (ONLY when non-empty in Gemini output)
+      if (gExec.witnesses.length > 0) {
+        const hasDetails = gExec.witnesses.some((w) => Boolean(w.details));
+        list.push({
+          id: 'gemini_witnesses',
+          estHeight: 46 + gExec.witnesses.length * 40,
+          node: (
+            <div className="pt-2 legal-keep-together">
+              <div className="font-bold text-xs uppercase tracking-wider text-slate-800 mb-1.5">
+                Witnesses:
+              </div>
+              <table className="w-full border-collapse border border-slate-400 text-[12px]">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-400 text-left">
+                    <th className="px-2.5 py-1 border-r border-slate-300 w-10">#</th>
+                    <th className="px-2.5 py-1 border-r border-slate-300">Witness</th>
+                    {hasDetails && (
+                      <th className="px-2.5 py-1 border-r border-slate-300">Particulars / Contact</th>
+                    )}
+                    <th className="px-2.5 py-1 w-36">Signature</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {gExec.witnesses.map((w, idx) => (
+                    <tr key={idx} className={idx < gExec.witnesses.length - 1 ? 'border-b border-slate-300' : ''}>
+                      <td className="px-2.5 py-2 border-r border-slate-300 font-bold align-top">{idx + 1}.</td>
+                      <td className="px-2.5 py-2 border-r border-slate-300 font-semibold align-top">
+                        <div>{w.displayName || w.label}</div>
+                        {w.label && w.displayName && w.label.toLowerCase() !== w.displayName.toLowerCase() && (
+                          <div className="text-[10.5px] font-normal text-slate-500">{w.label}</div>
+                        )}
+                      </td>
+                      {hasDetails && (
+                        <td className="px-2.5 py-2 border-r border-slate-300 text-slate-700 align-top">
+                          {w.details}
+                        </td>
+                      )}
+                      <td className="px-2.5 py-2 align-bottom">&nbsp;</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        });
+      }
+
+      return list;
+    }
+
     const rawExec = safeStr(legalData.executionDate, '');
     const execDate = formatDateDDMMYYYY(rawExec) || normalizeDatesInProse(rawExec) || getTodayDDMMYYYY();
     const stateName = formatPersonProperName(safeStr(legalData.state, 'Delhi')) || 'Delhi';
@@ -1205,6 +1519,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
             ) : (
               <>
                 <strong>THIS {headingTitle.toUpperCase()}</strong> is made and executed at <strong>{execLocParen}</strong> on this <strong>{execDate}</strong>
+                {prop && leaseCommencementDate && leaseCommencementDate !== execDate ? <> (with tenancy effective from <strong>{leaseCommencementDate}</strong>{leaseTenure ? <> for a tenure of <strong>{leaseTenure}</strong></> : null})</> : null}
                 {safeStampDutyVal > 0 ? <> (Non-Judicial Stamp Duty: <strong>₹{safeStampDutyVal}/-</strong>{stampDutyPaidBy ? `, paid by ${stampDutyPaidBy}` : ''})</> : null}
                 {party2 ? ', BETWEEN:' : ':'}
               </>
@@ -1305,7 +1620,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         estHeight: 44,
         node: (
           <p className="text-justify pb-2.5">
-            B. The Second Party has agreed to take the said premises on lease/tenancy{purposeOfTenancy ? ` for ${purposeOfTenancy}` : ''}{leaseCommencementDate ? `, commencing from ${leaseCommencementDate}` : ''}{leaseEndDate ? ` until ${leaseEndDate}` : ''}, on the rent, deposit, and covenants recorded hereinafter.
+            B. The Second Party has agreed to take the said premises on {/license/i.test(roleLabels.party2Short) ? 'leave and license' : 'lease/tenancy'}{purposeOfTenancy ? ` for ${purposeOfTenancy}` : ''}{leaseCommencementDate ? `, commencing from ${leaseCommencementDate}` : ''}{leaseEndDate ? ` until ${leaseEndDate}` : ''}{leaseTenure ? ` (tenure: ${leaseTenure})` : ''}, on the rent, deposit, and covenants recorded hereinafter.
           </p>
         )
       });
@@ -1564,11 +1879,11 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
     // 10. Witnesses Table — rendered for submitted witnesses OR bilateral Agreements
     if (witnesses.length > 0) {
-      const hasAnyWitnessContact = witnesses.some((w) => Boolean(w.address || w.phone));
+      const hasAnyWitnessDetail = witnesses.some((w) => Boolean(w.fatherName || w.address || w.phone || w.email || w.profession));
       const allBlankSlots = witnesses.every((w) => w.isBlankSlot);
       list.push({
         id: 'witnesses_signatures',
-        estHeight: 44 + witnesses.length * (allBlankSlots ? 38 : 32),
+        estHeight: 46 + witnesses.length * (allBlankSlots ? 40 : 38),
         node: (
           <div className="pt-2 legal-keep-together">
             <div className="font-bold text-xs uppercase tracking-wider text-slate-800 mb-1.5">
@@ -1581,8 +1896,8 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                   <th className="px-2.5 py-1 border-r border-slate-300">
                     {allBlankSlots ? 'Witness Name & Address' : 'Witness Name'}
                   </th>
-                  {hasAnyWitnessContact && (
-                    <th className="px-2.5 py-1 border-r border-slate-300">Address / Contact</th>
+                  {hasAnyWitnessDetail && (
+                    <th className="px-2.5 py-1 border-r border-slate-300">Particulars / Contact</th>
                   )}
                   <th className="px-2.5 py-1 w-36">Signature</th>
                 </tr>
@@ -1595,12 +1910,20 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                       {w.isBlankSlot ? (
                         <div className="text-slate-600 font-medium text-[11px] pb-3">{w.name}:</div>
                       ) : (
-                        w.name
+                        <div>
+                          <div>{w.name}</div>
+                          {w.fatherName && <div className="text-[11px] font-normal text-slate-600">S/o / D/o / W/o: {w.fatherName}</div>}
+                        </div>
                       )}
                     </td>
-                    {hasAnyWitnessContact && (
+                    {hasAnyWitnessDetail && (
                       <td className="px-2.5 py-2 border-r border-slate-300 text-slate-700 align-top">
-                        {[w.address, w.phone ? `Tel: ${w.phone}` : ''].filter(Boolean).join(' • ')}
+                        {[
+                          w.address,
+                          w.phone ? `Tel: ${w.phone}` : '',
+                          w.email ? `Email: ${w.email}` : '',
+                          w.profession ? `Profession: ${w.profession}` : ''
+                        ].filter(Boolean).join(' • ')}
                       </td>
                     )}
                     <td className="px-2.5 py-2 align-bottom">&nbsp;</td>
@@ -1620,8 +1943,12 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
     leaseCommencementDate, leaseEndDate, leaseTenure, maintenanceCharges,
     purposeOfTenancy, documentCategoryStr, rawDisplayTitle, safeStampDutyVal,
     isAffidavitDoc, isNocDoc, isDeclarationDoc, isUnilateralDoc, isBilateralAgreementCategory, isOverlayActive,
-    roleLabels, nocRecipientName
+    roleLabels, nocRecipientName, isGeminiFormatted, formattedDoc, stampData?.verified, stampData?.uin
   ]);
+
+  const displayDocTitle = isGeminiFormatted && formattedDoc ? formattedDoc.header.documentTitle : safeFormName;
+  const displayDocCategory = isGeminiFormatted && formattedDoc ? formattedDoc.header.documentCategory : docCategory;
+  const displayStampDuty = isGeminiFormatted && formattedDoc ? formattedDoc.header.stampDutyAmount : safeStampDutyVal;
 
   // Dual-width height bucket pagination (Page 1 measured at page1ContentWidthPx, Page 2+ at A4_CONTENT_WIDTH_PX)
   const computeDualWidthPageBuckets = (
@@ -1793,8 +2120,14 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
             ({safePages.length === 1 ? '1 Sheet' : `${safePages.length} Sheets`})
           </span>
           <span className="text-[11px] font-bold uppercase text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded">
-            {docCategory} Format
+            {displayDocCategory} Format
           </span>
+          {isGeminiFormatted && formattedDoc && (
+            <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+              <Sparkles className="w-3 h-3" />
+              Gemini Live • {formattedDoc.model}
+            </span>
+          )}
         </div>
         {isOverlayActive ? (
           <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded">
@@ -1897,10 +2230,10 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                           prop?.monthlyRentOrConsideration ? `₹${prop.monthlyRentOrConsideration}/-` : '',
                           raw.considerationAmount ? `₹${raw.considerationAmount}/-` : ''
                         )}
-                        firstParty={party1.fullName}
-                        secondParty={pickVal(party2?.fullName, nocRecipientName)}
-                        stampDutyPaidBy={stampDutyPaidBy || party1.fullName}
-                        stampDutyAmount={safeStampDutyVal > 0 ? safeStampDutyVal : (isAffidavitDoc ? 10 : 100)}
+                        firstParty={isGeminiFormatted && formattedDoc ? (formattedDoc.partyBlocks[0]?.displayName || party1.fullName) : party1.fullName}
+                        secondParty={isGeminiFormatted && formattedDoc ? (formattedDoc.partyBlocks[1]?.displayName || '') : pickVal(party2?.fullName, nocRecipientName)}
+                        stampDutyPaidBy={isGeminiFormatted && formattedDoc ? (formattedDoc.header.stampDutyPaidBy || formattedDoc.partyBlocks[0]?.displayName || '') : (stampDutyPaidBy || party1.fullName)}
+                        stampDutyAmount={displayStampDuty > 0 ? displayStampDuty : 0}
                         stateName={sampleStateName}
                       />
                     ) : isStampPdf ? (
@@ -1958,9 +2291,9 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                     <span>
                       {isOverlayActive && (stampData?.uin || isSampleEStamp)
                         ? `Continuation Sheet to e-Stamp ${stampData?.uin ? `UIN: ${safeStr(stampData.uin)}` : `(Sample: ${sampleCertNo})`}`
-                        : `${safeFormName} — Continuation Sheet`}
+                        : `${displayDocTitle} — Continuation Sheet`}
                     </span>
-                    <span className="font-semibold uppercase tracking-wide">{docCategory}</span>
+                    <span className="font-semibold uppercase tracking-wide">{displayDocCategory}</span>
                   </div>
                 )}
 
@@ -1988,7 +2321,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                     isOverlaidPage1 && isSampleEStamp ? 'bottom-1 text-[9px]' : 'bottom-3 border-t border-slate-200/80 pt-1'
                   }`}
                 >
-                  <span>{safeFormName}</span>
+                  <span>{displayDocTitle}</span>
                   <span className="font-bold text-slate-700">
                     Page {pageIdx + 1} of {safePages.length}
                   </span>
