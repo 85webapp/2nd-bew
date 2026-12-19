@@ -1565,7 +1565,7 @@ export async function processOrderMedia(
     if (!s) return false;
     if (s.startsWith('data:') && s.includes(';base64,')) return true;
     if (s.startsWith('http://') || s.startsWith('https://')) {
-      return /\.(pdf|png|jpe?g|webp|gif|docx?|xlsx?)(\?|$)/i.test(s) || s.includes('cloudinary.com') || s.includes('supabase');
+      return /\.(pdf|png|jpe?g|webp|gif|docx?|xlsx?)(\?|$)/i.test(s) || s.includes('cloudinary.com');
     }
     if (s.startsWith('/uploads/')) return true;
     // Raw base64 PDF or image magic header with substantial length

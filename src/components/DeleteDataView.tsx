@@ -2,18 +2,17 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Dedicated Full-Page Data Management & Permanent Supabase Deletion Screen
+ * Dedicated Full-Page Data Management & Permanent Neon PostgreSQL Deletion Screen
  * Accessible from Settings -> Delete.
  * Supports:
  * 1. All Data Erase (2-step confirmation)
  * 2. Selected Data Delete (Customer Name + Form Name list, "All" toggle, 2-step confirmation)
- * Deletes rows strictly at row-level so all Supabase tables and schemas stay intact.
+ * Deletes rows strictly at row-level so all Neon PostgreSQL tables and schemas stay intact.
  */
 
 import React, { useEffect, useMemo, useState } from 'react';
 import { Order } from '../types';
 import { formatDateStandard } from '../utils/dateTime';
-import { deleteOrdersFromSupabase } from '../utils/supabase';
 import {
   ArrowLeft,
   Trash2,
@@ -215,24 +214,18 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
     setResultBanner(null);
 
     try {
-      const [res, clientSupaRes] = await Promise.all([
-        fetch('/api/orders/delete', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            mode: pendingMode,
-            ids: idsToDelete,
-            matchIds,
-            confirmStep1: true,
-            confirmStep2: true,
-            deleteProofsAlso
-          })
-        }),
-        deleteOrdersFromSupabase({
+      const res = await fetch('/api/orders/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
           mode: pendingMode,
-          ids: matchIds.length > 0 ? matchIds : idsToDelete
+          ids: idsToDelete,
+          matchIds,
+          confirmStep1: true,
+          confirmStep2: true,
+          deleteProofsAlso
         })
-      ]);
+      });
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -245,19 +238,14 @@ export const DeleteDataView: React.FC<DeleteDataViewProps> = ({
         return;
       }
 
-      const deletedOrdersCount =
-        Number(data?.deletedOrdersCount || 0) + Number(clientSupaRes?.deletedCount || 0);
+      const deletedOrdersCount = Number(data?.deletedOrdersCount || 0);
       const deletedProofsCount = Number(data?.deletedProofsCount || 0);
       const warnings: string[] = Array.isArray(data?.warnings) ? [...data.warnings] : [];
-      if (clientSupaRes.configured && !clientSupaRes.ok && clientSupaRes.error) {
-        warnings.push(clientSupaRes.error);
-      }
 
       const primaryDbFailed = Boolean(data?.primaryConfigured && !data?.primaryDeleted);
-      const clientSupaFailed = Boolean(clientSupaRes.configured && !clientSupaRes.ok);
       const proofDbFailed = Boolean(deleteProofsAlso && data?.proofConfigured && !data?.proofDeleted);
 
-      if (primaryDbFailed || clientSupaFailed) {
+      if (primaryDbFailed) {
         await loadRemoteOrders();
         setResultBanner({
           type: 'error',

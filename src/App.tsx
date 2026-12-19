@@ -12,14 +12,22 @@ import { Order, AuditLog, TelegramNotification, ConsentProofRecord } from './typ
 import { INITIAL_ORDERS, INITIAL_AUDIT_LOGS, INITIAL_NOTIFICATIONS } from './utils/mockData';
 import { DEFAULT_MASTER_KEY, autoDecryptFromUrl, decryptPayload } from './utils/crypto';
 import { formatTelegramOrderMessage } from './utils/telegramFormatter';
-import { syncOrderToSupabase, fetchOrdersFromSupabase } from './utils/supabase';
 import {
   separateConsentProofFromDecryptedPayload,
   postConsentProofToServer
 } from './utils/consentProofClient';
 import { stripEncryptedGarbageClient } from './utils/qaPayloadUtils';
 import { subscribePdfDownloadToast, PdfDownloadToastEvent } from './utils/pdfDownload';
-import { clearCachedFormattedDocument } from './utils/formatDocumentTypes';
+import { classifyOrder } from './utils/orderClassification';
+import {
+  buildCanonicalAttachmentsAndEsign,
+  buildFormatDocumentRequestFromOrder,
+  clearCachedFormattedDocument,
+  computeFormatPayloadHash,
+  sanitizeOrderForStorage,
+  setCachedFormattedDocument,
+  toFormattedDocSnapshot
+} from './utils/formatDocumentTypes';
 
 // Components
 import { Header } from './components/Header';
@@ -174,34 +182,11 @@ export default function App() {
     return `CTC-2026-${maxNum + 1}`;
   };
 
-  // Save to localStorage (debounced + strip >100KB inline base64 strings so main thread stays snappy & quota-safe)
+  // Save to localStorage (debounced + sanitize raw base64 blobs & ciphertext properly)
   useEffect(() => {
     const timer = setTimeout(() => {
       try {
-        const compactOrders = orders.map((o) => {
-          const stripBigUri = (val?: string) =>
-            typeof val === 'string' && val.length > 100_000 && val.startsWith('data:')
-              ? undefined
-              : val;
-          const cleanEsign = o.esignStatus
-            ? (() => {
-                const { signedPdfBackupBase64: _dropB64, ...restEsign } = o.esignStatus;
-                return restEsign;
-              })()
-            : o.esignStatus;
-          return {
-            ...o,
-            ...(cleanEsign !== undefined ? { esignStatus: cleanEsign } : {}),
-            stampData: o.stampData
-              ? {
-                  ...o.stampData,
-                  scanUrl: stripBigUri(o.stampData.scanUrl) || o.stampData.scanUrl,
-                  eStampPaperUrl: stripBigUri(o.stampData.eStampPaperUrl) || o.stampData.eStampPaperUrl,
-                  pdfUrl: stripBigUri(o.stampData.pdfUrl)
-                }
-              : o.stampData
-          };
-        });
+        const compactOrders = orders.map((o) => sanitizeOrderForStorage(o));
         localStorage.setItem(STORAGE_ORDERS_KEY, JSON.stringify(compactOrders));
       } catch (e) {
         console.warn('localStorage quota skipped for oversized payload:', e);
@@ -411,15 +396,172 @@ export default function App() {
     }
   }, [orders, selectedOrder]);
 
-  // Persist order edits/creation to backend Neon PostgreSQL (/api/orders) + legacy fallback
+  // Persist order edits/creation to backend Neon PostgreSQL (/api/orders)
   const persistOrderToBackend = (order: Order) => {
-    fetch(`/api/orders?id=${encodeURIComponent(order.id)}`, {
+    const clean = sanitizeOrderForStorage(order);
+    fetch(`/api/orders?id=${encodeURIComponent(clean.id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(order)
+      body: JSON.stringify(clean)
     }).catch(() => {});
-    syncOrderToSupabase(order);
   };
+
+  // Bounded non-blocking background auto-format runner (per order_id, zero infinite loops)
+  const formatRetryTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const formatInFlightHashRef = useRef<Map<string, string>>(new Map());
+  const latestOrdersRef = useRef<Order[]>(orders);
+  latestOrdersRef.current = orders;
+
+  const cancelBackgroundFormat = useCallback((orderId: string) => {
+    const existingTimer = formatRetryTimersRef.current.get(orderId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      formatRetryTimersRef.current.delete(orderId);
+    }
+    formatInFlightHashRef.current.delete(orderId);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      formatRetryTimersRef.current.forEach((t) => clearTimeout(t));
+      formatRetryTimersRef.current.clear();
+    };
+  }, []);
+
+  const isEligibleLegalForm = (order: Order): boolean => {
+    const meta = classifyOrder(order);
+    return meta.category === 'legal' && meta.submissionKind !== 'request';
+  };
+
+  const patchOrderStateAndPersist = useCallback((orderId: string, patchFn: (curr: Order) => Order | null) => {
+    let updated: Order | null = null;
+    setOrders((prev) =>
+      prev.map((o) => {
+        if (o.id !== orderId) return o;
+        const next = patchFn(o);
+        if (!next) return o;
+        updated = next;
+        return next;
+      })
+    );
+    if (updated) {
+      const finalized = updated as Order;
+      setSelectedOrder((curr) => (curr?.id === orderId ? finalized : curr));
+      setViewingOrder((curr) => (curr?.id === orderId ? finalized : curr));
+      persistOrderToBackend(finalized);
+    }
+  }, []);
+
+  const runBackgroundFormat = useCallback(
+    async (orderSnapshot: Order, expectedHash: string, attemptIdx = 0) => {
+      if (!orderSnapshot?.id || !isEligibleLegalForm(orderSnapshot)) return;
+      if (formatInFlightHashRef.current.get(orderSnapshot.id) === expectedHash) return;
+
+      const latestNow = latestOrdersRef.current.find((o) => o.id === orderSnapshot.id) || orderSnapshot;
+      if (latestNow.dataHash && latestNow.dataHash !== expectedHash) return;
+      if (latestNow.formattedDoc?.forHash === expectedHash && latestNow.formattedDoc?.source === 'gemini') {
+        return;
+      }
+
+      formatInFlightHashRef.current.set(orderSnapshot.id, expectedHash);
+      try {
+        const reqPayload = buildFormatDocumentRequestFromOrder(latestNow);
+        const res = await fetch('/api/format-document', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(reqPayload)
+        });
+
+        const data = await res.json().catch(() => null);
+        // Abort write if user deleted or edited order while request was in flight
+        const currentAfter = latestOrdersRef.current.find((o) => o.id === orderSnapshot.id);
+        if (currentAfter && currentAfter.dataHash && currentAfter.dataHash !== expectedHash) {
+          return;
+        }
+
+        if (res.ok && data?.success === true && data?.source === 'gemini' && data.header && Array.isArray(data.clauses)) {
+          const verifiedDoc = { ...data, payloadHash: expectedHash };
+          setCachedFormattedDocument(orderSnapshot.id, verifiedDoc);
+          const snapshot = toFormattedDocSnapshot(verifiedDoc);
+          patchOrderStateAndPersist(orderSnapshot.id, (curr) => {
+            if (curr.dataHash && curr.dataHash !== expectedHash) return null;
+            return {
+              ...curr,
+              dataHash: expectedHash,
+              formattedDoc: snapshot,
+              formatStatus: 'ready',
+              formatError: undefined,
+              formatAttempts: attemptIdx + 1,
+              formatNextRetryAt: undefined,
+              updatedAt: new Date().toISOString()
+            };
+          });
+          return;
+        }
+
+        const errMsg = String(data?.error || `HTTP ${res.status} formatting error.`);
+        const serverAttempts = Number(data?.attempts) || (attemptIdx + 1);
+        const isRetryable =
+          Boolean(data?.retryable) || res.status === 503 || res.status === 429 || res.status === 504 || res.status === 502;
+        const keyInfo = data?.keyIndex ? ` [Key ${data.keyIndex}]` : '';
+
+        // Stop immediately after server-side bounded retries (max 3 total across configured keys)
+        // so quota is preserved. Neon stores pending_retry for manual Retry Now or backup cron.
+        patchOrderStateAndPersist(orderSnapshot.id, (curr) => {
+          if (curr.dataHash && curr.dataHash !== expectedHash) return null;
+          return {
+            ...curr,
+            formatStatus: isRetryable ? 'pending_retry' : 'failed',
+            formatError: `[HTTP ${res.status}${data?.errorCode ? ` ${data.errorCode}` : ''}]${keyInfo} ${errMsg}`,
+            formatAttempts: serverAttempts,
+            formatNextRetryAt: undefined
+          };
+        });
+      } catch (err: any) {
+        const errMsg = err?.message || 'Network error calling /api/format-document.';
+        patchOrderStateAndPersist(orderSnapshot.id, (curr) => {
+          if (curr.dataHash && curr.dataHash !== expectedHash) return null;
+          return {
+            ...curr,
+            formatStatus: 'pending_retry',
+            formatError: errMsg,
+            formatAttempts: attemptIdx + 1,
+            formatNextRetryAt: undefined
+          };
+        });
+      } finally {
+        if (formatInFlightHashRef.current.get(orderSnapshot.id) === expectedHash) {
+          formatInFlightHashRef.current.delete(orderSnapshot.id);
+        }
+      }
+    },
+    [patchOrderStateAndPersist]
+  );
+
+  const enqueueAutoFormatIfNeeded = useCallback(
+    async (order: Order, forceInvalidate = false) => {
+      if (!order?.id || !isEligibleLegalForm(order)) return;
+      const reqPayload = buildFormatDocumentRequestFromOrder(order);
+      const hash = await computeFormatPayloadHash(reqPayload);
+      if (!forceInvalidate && order.formattedDoc?.forHash === hash && order.formattedDoc?.source === 'gemini') {
+        return;
+      }
+      cancelBackgroundFormat(order.id);
+      if (forceInvalidate || order.formattedDoc?.forHash !== hash) {
+        clearCachedFormattedDocument(order.id);
+      }
+      patchOrderStateAndPersist(order.id, (curr) => ({
+        ...curr,
+        dataHash: hash,
+        formattedDoc: forceInvalidate || curr.formattedDoc?.forHash !== hash ? null : curr.formattedDoc,
+        formatStatus: 'queued',
+        formatError: undefined,
+        formatNextRetryAt: undefined
+      }));
+      void runBackgroundFormat({ ...order, dataHash: hash }, hash, 0);
+    },
+    [cancelBackgroundFormat, patchOrderStateAndPersist, runBackgroundFormat]
+  );
 
   // Helper to merge remote orders into state only when actual changes exist & never clobber newer local edits
   const mergeRemoteOrders = (prev: Order[], incoming: Order[]): Order[] => {
@@ -433,15 +575,20 @@ export default function App() {
       if (loc) {
         const locTime = Date.parse(loc.updatedAt || loc.createdAt || '0') || 0;
         const srvTime = Date.parse(srv.updatedAt || srv.createdAt || '0') || 0;
-        // Keep local copy if it is strictly newer OR already has verified e-Stamp overlay while server snapshot doesn't
+        // Keep local copy if it is strictly newer, already has verified e-Stamp overlay, OR has a newer Gemini formattedDoc for the same hash
         const keepLocal =
           locTime > srvTime ||
-          (Boolean(loc.stampData?.verified) && !srv.stampData?.verified);
+          (Boolean(loc.stampData?.verified) && !srv.stampData?.verified) ||
+          (loc.formatStatus === 'ready' && srv.formatStatus !== 'ready' && loc.dataHash === srv.dataHash);
         const chosen = keepLocal ? loc : srv;
         if (
           chosen === loc ||
           (loc.updatedAt === srv.updatedAt &&
             loc.status === srv.status &&
+            loc.dataHash === srv.dataHash &&
+            loc.formatStatus === srv.formatStatus &&
+            loc.formatNextRetryAt === srv.formatNextRetryAt &&
+            loc.formattedDoc?.forHash === srv.formattedDoc?.forHash &&
             loc.clientName === srv.clientName &&
             loc.clientPhone === srv.clientPhone &&
             loc.clientEmail === srv.clientEmail &&
@@ -460,8 +607,8 @@ export default function App() {
             loc.stampData?.blankEndPercent === srv.stampData?.blankEndPercent &&
             loc.stampData?.leftPaddingPercent === srv.stampData?.leftPaddingPercent &&
             loc.stampData?.rightPaddingPercent === srv.stampData?.rightPaddingPercent &&
-            Boolean(loc.rawPayload?.originalReceivedPayload) === Boolean(srv.rawPayload?.originalReceivedPayload) &&
             JSON.stringify(loc.rawPayload?.qaDocument || null) === JSON.stringify(srv.rawPayload?.qaDocument || null) &&
+            JSON.stringify(loc.canonicalEsign || null) === JSON.stringify(srv.canonicalEsign || null) &&
             JSON.stringify(loc.esignStatus || null) === JSON.stringify(srv.esignStatus || null))
         ) {
           orderMap.set(srv.id, loc);
@@ -570,11 +717,6 @@ export default function App() {
     } finally {
       if (force) setIsSyncingOrders(false);
     }
-
-    const remoteOrders = filterOutRecentlyDeleted(await fetchOrdersFromSupabase(), fetchStartedAt);
-    if (remoteOrders.length > 0) {
-      setOrders((prev) => mergeRemoteOrders(prev, remoteOrders));
-    }
   }, []);
 
   // Sync with Backend Server (Neon PostgreSQL) on startup, focus, and background interval (every 15s when visible)
@@ -627,8 +769,7 @@ export default function App() {
                   legalData: decryptedData.legalData || (decryptedData.party1 ? decryptedData : o.legalData),
                   registrationData: decryptedData.registrationData || o.registrationData,
                   rawPayload: {
-                    ...decryptedData,
-                    originalReceivedPayload: untouchedDecrypted
+                    ...decryptedData
                   },
                   updatedAt: new Date().toISOString()
                 };
@@ -638,7 +779,9 @@ export default function App() {
             })
           );
           if (updatedTarget) {
-            persistOrderToBackend(updatedTarget);
+            const finalized = sanitizeOrderForStorage(updatedTarget);
+            persistOrderToBackend(finalized);
+            void enqueueAutoFormatIfNeeded(finalized, false);
           }
         }
       }
@@ -666,8 +809,7 @@ export default function App() {
         unlockedOrder.status = 'decrypted';
         unlockedOrder.rawPayload = {
           ...(unlockedOrder.rawPayload || {}),
-          ...sanitizedData,
-          originalReceivedPayload: untouchedDecrypted
+          ...sanitizedData
         };
 
         if (extractedConsentPayload) {
@@ -678,27 +820,29 @@ export default function App() {
           });
         }
 
+        const cleanUnlocked = sanitizeOrderForStorage(unlockedOrder);
         setOrders(prev => {
-          const exists = prev.some(o => o.id === unlockedOrder.id);
-          return exists ? prev : [unlockedOrder, ...prev];
+          const exists = prev.some(o => o.id === cleanUnlocked.id);
+          return exists ? prev.map(o => o.id === cleanUnlocked.id ? cleanUnlocked : o) : [cleanUnlocked, ...prev];
         });
 
-        setSelectedOrder(unlockedOrder);
-        setAutoDecryptNotice(`Order ${unlockedOrder.id} successfully unlocked and decrypted from Website A!`);
+        setSelectedOrder(cleanUnlocked);
+        setAutoDecryptNotice(`Order ${cleanUnlocked.id} successfully unlocked and decrypted from Website A!`);
         setTimeout(() => setAutoDecryptNotice(null), 6000);
 
         addAuditLog({
           type: 'payload_decrypted',
-          orderId: unlockedOrder.id,
-          message: `Inbound order ${unlockedOrder.id} auto-decrypted using AES-256 Master Key from Website A.`,
+          orderId: cleanUnlocked.id,
+          message: `Inbound order ${cleanUnlocked.id} auto-decrypted using AES-256 Master Key from Website A.`,
           status: 'success'
         });
 
-        // Persist to Neon PostgreSQL via backend API
-        persistOrderToBackend(unlockedOrder);
+        // Persist to Neon PostgreSQL via backend API & kick off non-blocking background Gemini format
+        persistOrderToBackend(cleanUnlocked);
+        void enqueueAutoFormatIfNeeded(cleanUnlocked, false);
 
         // Broadcast formatted message to Telegram
-        const telegramFormattedMsg = formatTelegramOrderMessage(unlockedOrder);
+        const telegramFormattedMsg = formatTelegramOrderMessage(cleanUnlocked);
         sendTelegramNotification(telegramFormattedMsg);
 
         window.history.replaceState({}, document.title, window.location.pathname);
@@ -755,43 +899,74 @@ export default function App() {
 
   // Ingest newly unlocked order from InboundPayloadModal
   const handleIngestOrder = (newOrder: Order) => {
-    clearCachedFormattedDocument(newOrder.id);
+    const cleanNew = sanitizeOrderForStorage(newOrder);
+    cancelBackgroundFormat(cleanNew.id);
+    clearCachedFormattedDocument(cleanNew.id);
     setOrders(prev => {
-      const exists = prev.some(o => o.id === newOrder.id);
-      return exists ? prev.map(o => o.id === newOrder.id ? newOrder : o) : [newOrder, ...prev];
+      const exists = prev.some(o => o.id === cleanNew.id);
+      return exists ? prev.map(o => o.id === cleanNew.id ? cleanNew : o) : [cleanNew, ...prev];
     });
-    setSelectedOrder(newOrder);
+    setSelectedOrder(cleanNew);
 
     addAuditLog({
       type: 'payload_decrypted',
-      orderId: newOrder.id,
-      message: `Inbound order ${newOrder.id} successfully decrypted with Secret Key.`,
+      orderId: cleanNew.id,
+      message: `Inbound order ${cleanNew.id} successfully decrypted with Secret Key.`,
       status: 'success'
     });
 
-    // Persist to Neon PostgreSQL via backend API
-    persistOrderToBackend(newOrder);
+    // Persist immediately without blocking UI, then calculate dataHash & auto-format in background
+    persistOrderToBackend(cleanNew);
+    void enqueueAutoFormatIfNeeded(cleanNew, false);
   };
 
-  // Update order in state
+  // Update order in state (isolates Upload/e-Sign/format-status updates from dataHash edits)
   const handleSaveOrder = (updatedOrder: Order) => {
-    clearCachedFormattedDocument(updatedOrder.id);
-    setOrders(prev => prev.map(o => o.id === updatedOrder.id ? updatedOrder : o));
-    if (selectedOrder?.id === updatedOrder.id) {
-      setSelectedOrder(updatedOrder);
+    const prevOrder = latestOrdersRef.current.find((o) => o.id === updatedOrder.id);
+    const { canonicalAttachments, canonicalEsign } = buildCanonicalAttachmentsAndEsign(updatedOrder);
+    const mergedClean: Order = {
+      ...sanitizeOrderForStorage(updatedOrder),
+      canonicalAttachments,
+      ...(canonicalEsign ? { canonicalEsign } : {})
+    };
+
+    setOrders(prev => prev.map(o => o.id === mergedClean.id ? mergedClean : o));
+    if (selectedOrder?.id === mergedClean.id) {
+      setSelectedOrder(mergedClean);
     }
-    if (viewingOrder?.id === updatedOrder.id) {
-      setViewingOrder(updatedOrder);
+    if (viewingOrder?.id === mergedClean.id) {
+      setViewingOrder(mergedClean);
     }
     addAuditLog({
       type: 'field_modified',
-      orderId: updatedOrder.id,
-      message: `Order ${updatedOrder.id} updated and saved.`,
+      orderId: mergedClean.id,
+      message: `Order ${mergedClean.id} updated and saved.`,
       status: 'success'
     });
 
-    // Persist edits to backend server (Neon PostgreSQL + activeOrdersStore)
-    persistOrderToBackend(updatedOrder);
+    // Persist edits immediately
+    persistOrderToBackend(mergedClean);
+
+    // Only invalidate formattedDoc & re-queue Gemini if actual form dataHash changed!
+    // Upload e-Stamp / e-Sign updates / format-status writes keep dataHash & formattedDoc untouched.
+    void (async () => {
+      if (!isEligibleLegalForm(mergedClean)) return;
+      const nextHash = await computeFormatPayloadHash(buildFormatDocumentRequestFromOrder(mergedClean));
+      const prevHash =
+        prevOrder?.dataHash ||
+        (prevOrder ? await computeFormatPayloadHash(buildFormatDocumentRequestFromOrder(prevOrder)) : '');
+
+      if (prevHash && prevHash === nextHash) {
+        // Non-data update (e.g. e-Stamp upload, e-Sign status, or ViewDocumentScreen caching formattedDoc)
+        if (!mergedClean.dataHash) {
+          patchOrderStateAndPersist(mergedClean.id, (curr) => ({ ...curr, dataHash: nextHash }));
+        }
+        return;
+      }
+
+      // Data actually changed -> invalidate stale formattedDoc & localStorage cache, then queue background format
+      await enqueueAutoFormatIfNeeded({ ...mergedClean, dataHash: nextHash }, true);
+    })();
   };
 
   // Confirm order
@@ -864,6 +1039,9 @@ export default function App() {
 
   // Clear all data for fresh production reset
   const handleClearAllData = () => {
+    formatRetryTimersRef.current.forEach((t) => clearTimeout(t));
+    formatRetryTimersRef.current.clear();
+    formatInFlightHashRef.current.clear();
     deletedTrackerRef.current.allClearedAt = Date.now();
     deletedTrackerRef.current.ids.clear();
     setOrders([]);
@@ -884,14 +1062,18 @@ export default function App() {
   };
 
   // Handle permanent deletion from DeleteDataView (updates state + localStorage)
-  const handleSupabaseDeletionComplete = (mode: 'all' | 'selected', deletedIds: string[]) => {
+  const handleDbDeletionComplete = (mode: 'all' | 'selected', deletedIds: string[]) => {
     if (mode === 'all') {
       handleClearAllData();
       return;
     }
     const now = Date.now();
     for (const id of deletedIds) {
-      if (id) deletedTrackerRef.current.ids.set(id, now);
+      if (id) {
+        cancelBackgroundFormat(id);
+        clearCachedFormattedDocument(id);
+        deletedTrackerRef.current.ids.set(id, now);
+      }
     }
     const idSet = new Set(deletedIds);
     setOrders((prev) => {
@@ -989,7 +1171,7 @@ export default function App() {
               }}
               onBack={() => setIsSettingsPageOpen(false)}
               onClearAllOrders={handleClearAllData}
-              onDeletionComplete={handleSupabaseDeletionComplete}
+              onDeletionComplete={handleDbDeletionComplete}
             />
           ) : isProfileOpen ? (
             <ProfileDrawerModal

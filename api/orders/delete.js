@@ -2,17 +2,13 @@
  * Vercel Serverless Function: /api/orders/delete
  * File: api/orders/delete.js
  *
- * Permanently deletes rows from Primary Supabase `orders` table (and optionally
- * matching `consent_proof_logs` in Second Supabase) while strictly preserving
+ * Permanently deletes rows from Neon PostgreSQL `orders` table (and optionally
+ * matching `consent_proof_logs` in Neon Proof DB) while strictly preserving
  * all tables, columns, and schemas intact so future incoming payloads store cleanly.
  */
 
-import {
-  resolvePrimarySupabaseCandidates,
-  deleteOrdersFromPrimarySupabase
-} from '../_primarySupabase.js';
 import { isNeonMainDocConfigured, deleteMainDocumentOrdersFromNeon } from '../_neonMainDoc.js';
-import { deleteProofsFromSecondSupabase } from '../_consentProof.js';
+import { deleteProofsFromNeonDb } from '../_consentProof.js';
 
 export default async function handler(req, res) {
   const reqOrigin = req.headers['origin'] || '*';
@@ -80,62 +76,46 @@ export default async function handler(req, res) {
     }
 
     const useNeonMainDb = isNeonMainDocConfigured();
-    const { candidates: primarySupaCandidates } = resolvePrimarySupabaseCandidates();
-    const usePrimarySupa = primarySupaCandidates.length > 0;
-
-    const mainTasks = [];
-    if (useNeonMainDb) {
-      mainTasks.push(
-        deleteMainDocumentOrdersFromNeon({ mode, ids: sanitizedMatchIds }).then((r) => ({
-          label: 'Neon PostgreSQL (DATABASE_URL)',
-          ...r
-        }))
-      );
-    }
-    if (usePrimarySupa) {
-      mainTasks.push(
-        deleteOrdersFromPrimarySupabase({ mode, ids: sanitizedMatchIds }).then((r) => ({
-          label: 'Primary Supabase',
-          ...r
-        }))
-      );
-    }
 
     const [mainSettled, proofSettled] = await Promise.all([
-      Promise.allSettled(mainTasks),
+      useNeonMainDb
+        ? deleteMainDocumentOrdersFromNeon({ mode, ids: sanitizedMatchIds })
+            .then((v) => ({ status: 'fulfilled', value: v }))
+            .catch((reason) => ({ status: 'rejected', reason }))
+        : Promise.resolve({
+            status: 'fulfilled',
+            value: { ok: false, configured: false, deletedCount: 0, error: { message: 'DATABASE_URL (Neon PostgreSQL) is not configured.' } }
+          }),
       deleteProofsAlso !== false
-        ? deleteProofsFromSecondSupabase({ mode, ids: sanitizedMatchIds })
+        ? deleteProofsFromNeonDb({ mode, ids: sanitizedMatchIds })
             .then((v) => ({ status: 'fulfilled', value: v }))
             .catch((reason) => ({ status: 'rejected', reason }))
         : Promise.resolve({ status: 'fulfilled', value: { ok: true, configured: false, deletedCount: 0, skipped: true } })
     ]);
 
-    const mainResults = mainSettled.map((s) =>
-      s.status === 'fulfilled'
-        ? s.value
-        : { label: 'Main DB', ok: false, configured: true, deletedCount: 0, error: { message: s.reason?.message || 'Main DB delete failed' } }
-    );
-
-    const primaryConfigured = mainResults.some((r) => r.configured);
-    const primaryDeleted = primaryConfigured ? mainResults.every((r) => !r.configured || r.ok) : true;
-    const deletedOrdersCount = mainResults.reduce((sum, r) => sum + Number(r.deletedCount || 0), 0);
+    const mainRes =
+      mainSettled.status === 'fulfilled'
+        ? mainSettled.value
+        : { ok: false, configured: true, deletedCount: 0, error: { message: mainSettled.reason?.message || 'Neon delete failed' } };
 
     const proofRes =
       proofSettled.status === 'fulfilled'
         ? proofSettled.value
         : { ok: false, configured: true, deletedCount: 0, error: { message: proofSettled.reason?.message || 'Proof delete failed' } };
 
-    const dbLabel = useNeonMainDb ? 'Neon PostgreSQL (DATABASE_URL)' : usePrimarySupa ? 'Primary Supabase' : 'Local Memory Store';
+    const primaryConfigured = Boolean(mainRes.configured);
+    const primaryDeleted = primaryConfigured ? Boolean(mainRes.ok) : true;
+    const deletedOrdersCount = Number(mainRes.deletedCount || 0);
+
+    const dbLabel = useNeonMainDb ? 'Neon PostgreSQL (DATABASE_URL)' : 'Local Memory Store';
     const proofDbLabel = 'Neon PostgreSQL (PROOF_DATABASE_URL)';
     const warnings = [];
 
     let primaryError = null;
-    for (const mr of mainResults) {
-      if (mr.configured && !mr.ok) {
-        const msg = mr.error?.message || 'Delete failed';
-        warnings.push(`${mr.label}: ${msg}`);
-        if (!primaryError) primaryError = mr.error || { message: msg };
-      }
+    if (primaryConfigured && !primaryDeleted) {
+      const msg = mainRes.error?.message || 'Delete failed';
+      warnings.push(`${dbLabel}: ${msg}`);
+      primaryError = mainRes.error || { message: msg };
     }
     if (proofRes.configured && !proofRes.ok && proofRes.error?.message) {
       warnings.push(`${proofDbLabel}: ${proofRes.error.message}`);
@@ -164,4 +144,3 @@ export default async function handler(req, res) {
     });
   }
 }
-

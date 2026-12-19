@@ -23,28 +23,27 @@ import {
 import {
   ConsentProofRecord,
   extractAndSeparateConsentProof,
-  saveConsentProofToSecondSupabase,
-  fetchConsentProofsFromSecondSupabase,
+  saveConsentProofToNeonDb,
+  fetchConsentProofsFromNeonDb,
   filterConsentProofs,
   generateConsentProofPdf,
-  resolveProofSupabaseCredentials,
-  deleteProofsFromSecondSupabase,
+  resolveProofNeonCredentials,
+  deleteProofsFromNeonDb,
   ensureProofTablesReady,
   isNeonProofConfigured
 } from './src/server/consentProofService.ts';
 import { CURRENT_AI_DRAFT_VERSION, structureLegalDraftWithGemini } from './src/server/aiLegalDraftService.ts';
 import { formatLegalDocumentWithGemini } from './api/_formatDocument.js';
+import formatSweepHandler from './api/format-sweep.js';
 import {
   isNeonMainDocConfigured,
   ensureMainDocumentTablesReady,
   upsertMainDocumentOrderToNeon,
   fetchMainDocumentOrdersFromNeon,
   getMainDocumentOrderByIdFromNeon,
-  deleteMainDocumentOrdersFromNeon
+  deleteMainDocumentOrdersFromNeon,
+  updateMainDocumentStampInNeon
 } from './api/_neonMainDoc.js';
-import {
-  deleteOrdersFromPrimarySupabase as deleteOrdersFromPrimarySupabaseRest
-} from './api/_primarySupabase.js';
 import {
   classifyOrderCategoryAndSubCategory,
   classifySubmissionKind
@@ -514,107 +513,7 @@ function decryptSecurePayload(encryptedInput: any, explicitKey?: string): { succ
   return { success: false, error: lastError };
 }
 
-function extractPrimarySupabaseUrl(raw: string | undefined): string {
-  let cleanUrl = String(raw || '').trim();
-  if (!cleanUrl) return '';
-  if ((cleanUrl.startsWith('"') && cleanUrl.endsWith('"')) || (cleanUrl.startsWith("'") && cleanUrl.endsWith("'"))) {
-    cleanUrl = cleanUrl.slice(1, -1).trim();
-  }
-  if (/^postgres(ql)?:\/\//i.test(cleanUrl) || !cleanUrl.startsWith('http')) {
-    const dbMatch = cleanUrl.match(/db\.([a-z0-9-]+)\.supabase\.co/i);
-    if (dbMatch && dbMatch[1]) return `https://${dbMatch[1]}.supabase.co`;
-    const poolerMatch = cleanUrl.match(/postgres\.([a-z0-9]{12,32})[:@]/i);
-    if (poolerMatch && poolerMatch[1]) return `https://${poolerMatch[1]}.supabase.co`;
-    if (/^[a-z0-9-]+\.supabase\.co/i.test(cleanUrl)) cleanUrl = `https://${cleanUrl}`;
-    else if (/^[a-z0-9]{16,28}$/i.test(cleanUrl)) cleanUrl = `https://${cleanUrl}.supabase.co`;
-  }
-  try {
-    const parsed = new URL(cleanUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
-    return parsed.origin.replace(/\/+$/, '');
-  } catch {
-    return '';
-  }
-}
-
-function formatSupabaseNetworkError(err: any) {
-  const cause = err?.cause || {};
-  const code = cause?.code || err?.code || '';
-  const hostname = cause?.hostname || err?.hostname || '';
-  const baseMsg = err?.message || 'Network request failed';
-  const message = [baseMsg, code ? `code=${code}` : '', hostname ? `host=${hostname}` : ''].filter(Boolean).join(' ');
-  const isNetworkError = /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT|ECONNRESET|UND_ERR|fetch failed|TimeoutError|AbortError/i.test(`${baseMsg} ${code}`);
-  return { message, code: code || undefined, hostname: hostname || undefined, isNetworkError };
-}
-
-const PRIMARY_DEAD_HOST_CACHE = new Map<string, { until: number; network: any }>();
-const PRIMARY_DEAD_HOST_TTL_MS = 60_000;
-
-async function safeSupabaseFetch(url: string, options: RequestInit = {}, timeoutMs = 3200): Promise<{ ok: true; response: globalThis.Response } | { ok: false; network: ReturnType<typeof formatSupabaseNetworkError> }> {
-  let origin = '';
-  try {
-    origin = new URL(url).origin;
-    const cached = PRIMARY_DEAD_HOST_CACHE.get(origin);
-    if (cached && Date.now() <= cached.until) {
-      return { ok: false, network: cached.network };
-    }
-    if (cached) PRIMARY_DEAD_HOST_CACHE.delete(origin);
-  } catch {}
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, { ...options, signal: controller.signal });
-    return { ok: true, response };
-  } catch (err: any) {
-    const network = formatSupabaseNetworkError(err);
-    if (origin && /ENOTFOUND|EAI_AGAIN|ECONNREFUSED/i.test(`${network.code || ''} ${network.message || ''}`)) {
-      PRIMARY_DEAD_HOST_CACHE.set(origin, { until: Date.now() + PRIMARY_DEAD_HOST_TTL_MS, network });
-    }
-    return { ok: false, network };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function resolvePrimarySupabaseCandidates(): Array<{ cleanUrl: string; key: string }> {
-  const rawUrls = [
-    process.env.SUPABASE_URL,
-    process.env.NEXT_PUBLIC_SUPABASE_URL,
-    process.env.VITE_SUPABASE_URL,
-    process.env.SUPABASE_PROJECT_URL,
-    process.env.SUPABASE_REST_URL,
-    process.env.SUPABASE_CONNECTION_STRING
-  ];
-  const key =
-    [
-      process.env.SUPABASE_SERVICE_ROLE_KEY,
-      process.env.SUPABASE_SERVICE_KEY,
-      process.env.SUPABASE_ANON_KEY,
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
-      process.env.VITE_SUPABASE_ANON_KEY
-    ]
-      .map((k) => String(k || '').trim())
-      .find((k) => k.length > 0) || '';
-
-  const seen = new Set<string>();
-  const out: Array<{ cleanUrl: string; key: string }> = [];
-  for (const raw of rawUrls) {
-    const cleanUrl = extractPrimarySupabaseUrl(raw);
-    if (!cleanUrl || !key || seen.has(cleanUrl)) continue;
-    seen.add(cleanUrl);
-    out.push({ cleanUrl, key });
-  }
-  return out;
-}
-
-/**
- * Resolve primary Supabase REST base URL from candidate env vars
- */
-function resolveSupabaseUrl(): string | null {
-  const candidates = resolvePrimarySupabaseCandidates();
-  return candidates[0]?.cleanUrl || null;
-}
+// Neon PostgreSQL (DATABASE_URL) is the sole authoritative database for orders.
 
 // In-Memory store: Permanent cache for orders, notifications, consent proofs, and audit trail
 const activeOrdersStore: any[] = [];
@@ -687,34 +586,6 @@ async function handleRenderPdf(req: Request, res: Response) {
   let order = activeOrdersStore.find((o) => o.id === orderId);
   if (!order && orderId && isNeonMainDocConfigured()) {
     order = await getMainDocumentOrderByIdFromNeon(orderId);
-  }
-  if (!order && orderId) {
-    const candidates = resolvePrimarySupabaseCandidates();
-    for (const { cleanUrl, key } of candidates) {
-      const fetchWrap = await safeSupabaseFetch(`${cleanUrl}/rest/v1/orders?id=eq.${encodeURIComponent(orderId)}&select=*`, {
-        headers: { apikey: key, Authorization: `Bearer ${key}` }
-      });
-      if (!fetchWrap.ok || !fetchWrap.response.ok) continue;
-      const rows = await fetchWrap.response.json().catch(() => []);
-      if (Array.isArray(rows) && rows[0]) {
-        const r = rows[0];
-        const p = r.payload || r.order_data || r.raw_payload || r.data || {};
-        order = {
-          id: String(r.docket_id || p.id || r.id),
-          formName: r.form_name || r.doc_type || p.formName || p.docType || p.documentTitle || p.serviceName || p.serviceTitle || 'Legal Document',
-          clientName: r.client_name || p.clientName || 'Client',
-          clientPhone: r.client_phone || p.clientPhone || '',
-          clientEmail: r.client_email || p.clientEmail || '',
-          state: r.state || p.state || 'Delhi',
-          stampDutyValue: Number(r.stamp_duty_value ?? p.stampDutyValue ?? 0),
-          legalData: r.legal_data || p.legalData,
-          registrationData: r.registration_data || p.registrationData,
-          stampData: r.stamp_data || p.stampData,
-          rawPayload: p
-        };
-        break;
-      }
-    }
   }
   if (!order && req.body?.order && typeof req.body.order === 'object') {
     order = req.body.order;
@@ -890,101 +761,20 @@ Identify:
   }
 });
 
-// AI Legal Draft & Format Structuring Endpoint (Gemini 4 Hydrogen via GEMINI_API_KEY)
-app.post('/api/ai/draft-legal', async (req: Request, res: Response) => {
-  if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
-    return res.status(503).json({
-      success: false,
-      errorCode: 'MISSING_API_KEY',
-      error: 'GEMINI_API_KEY is not configured in server environment.'
-    });
-  }
-
-  try {
-    const body = req.body || {};
-    const order = body.order || body;
-    if (!order || typeof order !== 'object') {
-      return res.status(400).json({ success: false, errorCode: 'INVALID_INPUT', error: 'Order payload is required.' });
-    }
-
-    const { category: clsCat } = classifyOrderCategoryAndSubCategory(order);
-    const clsKind = classifySubmissionKind({ ...order, category: clsCat });
-    if (clsKind === 'request' || (clsCat === 'registration' && body.forceRegenerate !== true)) {
-      return res.status(200).json({
-        success: false,
-        skipped: true,
-        errorCode: 'NOT_A_LEGAL_FORM',
-        error: 'A4 AI legal drafting applies only to Legal Document Forms (skipped for Request submissions).'
-      });
-    }
-
-    const result = await structureLegalDraftWithGemini(order, {
-      forceRegenerate: body.forceRegenerate !== false
-    });
-
-    if (!result.aiFormatted) {
-      const status =
-        result.errorCode === 'RATE_LIMITED'
-          ? 429
-          : result.errorCode === 'MISSING_API_KEY'
-          ? 503
-          : result.errorCode === 'TIMEOUT'
-          ? 504
-          : 502;
-      return res.status(status).json({
-        success: false,
-        errorCode: result.errorCode || 'UPSTREAM_ERROR',
-        error: result.error || 'Gemini AI legal drafting failed.'
-      });
-    }
-
-    const targetId = order.id || order.orderId;
-    if (targetId) {
-      let idx = activeOrdersStore.findIndex((o) => o.id === targetId);
-      let baseOrder = idx >= 0 ? activeOrdersStore[idx] : undefined;
-      if (!baseOrder && isNeonMainDocConfigured()) {
-        baseOrder = await getMainDocumentOrderByIdFromNeon(String(targetId)).catch(() => undefined);
-      }
-      const mergedOrder = baseOrder
-        ? {
-            ...baseOrder,
-            legalData: {
-              ...(baseOrder.legalData || {}),
-              ...result.orderData.legalData
-            },
-            updatedAt: new Date().toISOString()
-          }
-        : {
-            ...order,
-            id: targetId,
-            legalData: {
-              ...(order.legalData || {}),
-              ...result.orderData.legalData
-            },
-            updatedAt: new Date().toISOString()
-          };
-      if (idx >= 0) {
-        activeOrdersStore[idx] = mergedOrder;
-      } else {
-        activeOrdersStore.unshift(mergedOrder);
-      }
-      await saveOrderToSupabase(mergedOrder).catch(() => {});
-    }
-
-    return res.json({
-      success: true,
-      model: result.model,
-      legalData: result.orderData.legalData,
-      draftMeta: result.draftMeta
-    });
-  } catch (err: any) {
-    console.error('Gemini legal drafting error:', err);
-    return res.status(500).json({
-      success: false,
-      error: err?.message || 'Failed to format legal draft with Gemini AI'
-    });
-  }
+// Deprecated Legacy AI Legal Draft Endpoint — replaced by POST /api/format-document
+app.post('/api/ai/draft-legal', (_req: Request, res: Response) => {
+  console.warn('[DEPRECATED] Blocked request to legacy /api/ai/draft-legal. Use POST /api/format-document.');
+  return res.status(410).json({
+    success: false,
+    errorCode: 'ENDPOINT_DEPRECATED',
+    deprecated: true,
+    replacement: '/api/format-document',
+    error: 'Legacy /api/ai/draft-legal is deprecated and disabled to prevent bypassing sanitizer and hash rules. Use POST /api/format-document.'
+  });
 });
+
+// Bounded server-side retry sweep for pending_retry orders in Neon PostgreSQL
+app.all('/api/format-sweep', (req: Request, res: Response) => formatSweepHandler(req, res));
 
 // Strict Gemini-only A4 Document Formatter Endpoint (zero silent fallback)
 app.post('/api/format-document', async (req: Request, res: Response) => {
@@ -995,12 +785,20 @@ app.post('/api/format-document', async (req: Request, res: Response) => {
         httpStatus: result.httpStatus,
         errorCode: result.errorCode,
         model: result.model,
+        keyIndex: result.keyIndex ?? null,
+        keysConfigured: result.keysConfigured ?? 0,
+        attempts: result.attempts,
+        retryable: result.retryable,
         error: result.error
       });
       return res.status(result.httpStatus).json({
         success: false,
         errorCode: result.errorCode,
         model: result.model,
+        keyIndex: result.keyIndex ?? null,
+        keysConfigured: result.keysConfigured ?? 0,
+        attempts: result.attempts,
+        retryable: Boolean(result.retryable),
         error: result.error
       });
     }
@@ -1052,7 +850,7 @@ app.post('/api/encrypt', (req: Request, res: Response) => {
 // 2. Decrypts Payload using Environment Private/Master Key (AES-256 / RSA)
 // 3. Extracts & Uploads All Attached Files, PDFs & Images
 // 4. Normalizes Complete Form & Descriptive Data (legalData, registrationData, party1, party2, etc.)
-// 5. Generates Official Legal Agreement PDF & Saves Permanently to Supabase
+// 5. Generates Official Legal Agreement PDF & Saves Permanently to Neon PostgreSQL
 // 6. Broadcasts Instant Operational Alert to Telegram
 // =========================================================================
 
@@ -1169,35 +967,20 @@ function verifyInboundHmac(req: Request, payload: any): { ok: boolean; hmacVerif
   }
 }
 
-async function getOrdersTableColumns(resolvedSupabase: string, supabaseKey: string): Promise<{ columns: Set<string> | null; networkError?: ReturnType<typeof formatSupabaseNetworkError> }> {
-  const fetchWrap = await safeSupabaseFetch(`${resolvedSupabase}/rest/v1/`, {
-    method: 'GET',
-    headers: {
-      apikey: supabaseKey,
-      Authorization: `Bearer ${supabaseKey}`,
-      Accept: 'application/openapi+json'
-    }
-  }, 2200);
-  if (!fetchWrap.ok) {
-    return { columns: null, networkError: fetchWrap.network };
-  }
-  try {
-    if (!fetchWrap.response.ok) return { columns: null };
-    const spec = await fetchWrap.response.json();
-    const props = spec?.definitions?.orders?.properties || spec?.components?.schemas?.orders?.properties;
-    if (props && typeof props === 'object') {
-      return { columns: new Set(Object.keys(props)) };
-    }
-  } catch {}
-  return { columns: null };
-}
-
-async function saveOrderToSupabase(orderRecord: any): Promise<{ saved: boolean; networkError?: boolean; error?: any }> {
+async function saveOrderToNeon(orderRecord: any): Promise<{ saved: boolean; networkError?: boolean; error?: any }> {
   const fullPayloadObj = stripEncryptedGarbageServer({
     ...(orderRecord.rawPayload || orderRecord),
     ...(orderRecord.submissionKind ? { submissionKind: orderRecord.submissionKind } : {}),
     ...(orderRecord.subCategory ? { subCategory: orderRecord.subCategory } : {}),
-    ...(orderRecord.esignStatus ? { esignStatus: orderRecord.esignStatus } : {})
+    ...(orderRecord.esignStatus ? { esignStatus: orderRecord.esignStatus } : {}),
+    ...(orderRecord.dataHash !== undefined ? { dataHash: orderRecord.dataHash } : {}),
+    ...(orderRecord.formatStatus !== undefined ? { formatStatus: orderRecord.formatStatus } : {}),
+    ...(orderRecord.formatError !== undefined ? { formatError: orderRecord.formatError } : {}),
+    ...(orderRecord.formatAttempts !== undefined ? { formatAttempts: orderRecord.formatAttempts } : {}),
+    ...(orderRecord.formatNextRetryAt !== undefined ? { formatNextRetryAt: orderRecord.formatNextRetryAt } : {}),
+    ...(orderRecord.formattedDoc !== undefined ? { formattedDoc: orderRecord.formattedDoc } : {}),
+    ...(orderRecord.canonicalAttachments !== undefined ? { canonicalAttachments: orderRecord.canonicalAttachments } : {}),
+    ...(orderRecord.canonicalEsign !== undefined ? { canonicalEsign: orderRecord.canonicalEsign } : {})
   });
   const fullFieldMap: Record<string, any> = {
     id: orderRecord.id,
@@ -1221,6 +1004,14 @@ async function saveOrderToSupabase(orderRecord: any): Promise<{ saved: boolean; 
       orderRecord.structuredBlocks ||
       orderRecord.rawPayload?.structuredBlocks ||
       null,
+    data_hash: orderRecord.dataHash !== undefined ? orderRecord.dataHash : null,
+    format_status: orderRecord.formatStatus !== undefined ? orderRecord.formatStatus : null,
+    format_error: orderRecord.formatError !== undefined ? orderRecord.formatError : null,
+    format_attempts: orderRecord.formatAttempts !== undefined ? Number(orderRecord.formatAttempts) || 0 : 0,
+    format_next_retry_at: orderRecord.formatNextRetryAt !== undefined ? orderRecord.formatNextRetryAt : null,
+    formatted_doc: orderRecord.formattedDoc !== undefined ? orderRecord.formattedDoc : null,
+    canonical_attachments: orderRecord.canonicalAttachments !== undefined ? orderRecord.canonicalAttachments : null,
+    canonical_esign: orderRecord.canonicalEsign !== undefined ? orderRecord.canonicalEsign : null,
     raw_payload: fullPayloadObj,
     payload: fullPayloadObj,
     order_data: fullPayloadObj,
@@ -1232,195 +1023,37 @@ async function saveOrderToSupabase(orderRecord: any): Promise<{ saved: boolean; 
     source: orderRecord.source
   };
 
-  if (isNeonMainDocConfigured()) {
-    const neonRes = await upsertMainDocumentOrderToNeon(fullFieldMap);
-    return {
-      saved: Boolean(neonRes.ok),
-      networkError: Boolean((neonRes as any).networkError),
-      error: neonRes.ok ? undefined : neonRes.error
-    };
-  }
-
-  const candidates = resolvePrimarySupabaseCandidates();
-
-  if (candidates.length === 0) {
-    const msg = 'Database credentials (DATABASE_URL / NEON_DATABASE_URL or SUPABASE_URL) not configured';
+  if (!isNeonMainDocConfigured()) {
+    const msg = 'Database credentials (DATABASE_URL / NEON_DATABASE_URL) not configured';
     console.warn('DATABASE CONFIG NOTE:', msg);
     return { saved: false, error: { message: msg } };
   }
 
-  let lastFailure: { saved: boolean; networkError?: boolean; error?: any } | null = null;
-
-  for (const { cleanUrl, key } of candidates) {
-    const introspect = await getOrdersTableColumns(cleanUrl, key);
-    if (introspect.networkError) {
-      lastFailure = { saved: false, networkError: true, error: introspect.networkError };
-      console.warn(`[Supabase] Primary DB ${cleanUrl} unreachable during schema check (${introspect.networkError.message})`);
-      continue;
-    }
-
-    const existingCols = introspect.columns;
-    let rowPayload: Record<string, any>;
-    let conflictTarget: string | null = null;
-
-    if (existingCols && existingCols.size > 0) {
-      rowPayload = {};
-      for (const [col, val] of Object.entries(fullFieldMap)) {
-        if (existingCols.has(col) && val !== undefined) {
-          rowPayload[col] = val;
-        }
-      }
-      for (const jsonCol of ['payload', 'order_data', 'raw_payload', 'data']) {
-        if (existingCols.has(jsonCol) && !rowPayload[jsonCol]) {
-          rowPayload[jsonCol] = fullPayloadObj;
-        }
-      }
-      if (existingCols.has('id') && rowPayload.id) conflictTarget = 'id';
-    } else {
-      rowPayload = {
-        id: orderRecord.id,
-        reference_code: orderRecord.referenceCode,
-        client_name: orderRecord.clientName,
-        client_phone: orderRecord.clientPhone,
-        client_email: orderRecord.clientEmail || '',
-        form_type: orderRecord.formType || 'custom_document',
-        form_name: orderRecord.formName,
-        category: orderRecord.category,
-        stamp_duty_value: orderRecord.stampDutyValue,
-        status: orderRecord.status,
-        legal_data: orderRecord.legalData || null,
-        registration_data: orderRecord.registrationData || null,
-        stamp_data: orderRecord.stampData || null,
-        raw_payload: fullPayloadObj,
-        photo_url: orderRecord.photoUrl || null,
-        media_urls: orderRecord.mediaUrls || [],
-        created_at: orderRecord.createdAt,
-        updated_at: orderRecord.updatedAt,
-        source: orderRecord.source
-      };
-      conflictTarget = 'id';
-    }
-
-    const loopDeadline = Date.now() + 4500;
-    let hostNetworkFailed = false;
-    for (let attempt = 0; attempt < 15; attempt++) {
-      if (Date.now() > loopDeadline) {
-        return { saved: false, networkError: true, error: { message: 'Supabase insert deadline exceeded (4.5s)' } };
-      }
-      const endpoint = conflictTarget
-        ? `${cleanUrl}/rest/v1/orders?on_conflict=${encodeURIComponent(conflictTarget)}`
-        : `${cleanUrl}/rest/v1/orders`;
-
-      const fetchWrap = await safeSupabaseFetch(endpoint, {
-        method: 'POST',
-        headers: {
-          apikey: key,
-          Authorization: `Bearer ${key}`,
-          'Content-Type': 'application/json',
-          Prefer: conflictTarget ? 'resolution=merge-duplicates,return=representation' : 'return=representation'
-        },
-        body: JSON.stringify(rowPayload)
-      });
-
-      if (!fetchWrap.ok) {
-        hostNetworkFailed = true;
-        lastFailure = { saved: false, networkError: true, error: fetchWrap.network };
-        break;
-      }
-
-      const supaRes = fetchWrap.response;
-      if (supaRes.ok) {
-        return { saved: true };
-      }
-
-      const errText = await supaRes.text().catch(() => '');
-      let parsedErr: any;
-      try { parsedErr = JSON.parse(errText); } catch { parsedErr = { message: errText, status: supaRes.status }; }
-      const msg = parsedErr?.message || errText;
-
-      const colMatch = msg.match(/Could not find the '([^']+)' column/i) ||
-                       msg.match(/column "([^"]+)" of relation "orders" does not exist/i);
-      if (colMatch && colMatch[1] && colMatch[1] in rowPayload) {
-        const missingCol = colMatch[1];
-        const nextPayload = { ...rowPayload };
-        delete nextPayload[missingCol];
-        rowPayload = nextPayload;
-        if (missingCol === conflictTarget) conflictTarget = null;
-        if (Object.keys(rowPayload).length === 0) {
-          return { saved: false, error: parsedErr };
-        }
-        continue;
-      }
-
-      if ((parsedErr?.code === '22P02' || /invalid input syntax/i.test(msg)) && 'id' in rowPayload) {
-        const nextPayload = { ...rowPayload };
-        delete nextPayload.id;
-        rowPayload = nextPayload;
-        conflictTarget = null;
-        continue;
-      }
-
-      return { saved: false, error: parsedErr };
-    }
-
-    if (hostNetworkFailed) continue;
-  }
-
-  return lastFailure || { saved: false, networkError: true, error: { message: 'Primary Supabase unreachable across all candidates' } };
+  const neonRes = await upsertMainDocumentOrderToNeon(fullFieldMap);
+  return {
+    saved: Boolean(neonRes.ok),
+    networkError: Boolean((neonRes as any).networkError),
+    error: neonRes.ok ? undefined : neonRes.error
+  };
 }
 
-async function deleteOrdersFromPrimarySupabaseServer(params: {
+async function deleteOrdersFromNeonServer(params: {
   mode: 'all' | 'selected';
   ids?: string[];
 }): Promise<{ ok: boolean; configured: boolean; deletedCount: number; error?: any; warnings?: string[] }> {
-  const useNeon = isNeonMainDocConfigured();
-  const supaCandidates = resolvePrimarySupabaseCandidates();
-  const useSupa = supaCandidates.length > 0;
-
-  if (!useNeon && !useSupa) {
-    return { ok: false, configured: false, deletedCount: 0, error: { message: 'Main database credentials not configured.' } };
+  if (!isNeonMainDocConfigured()) {
+    return { ok: false, configured: false, deletedCount: 0, error: { message: 'DATABASE_URL (Neon PostgreSQL) is not configured.' } };
   }
-
-  const tasks: Array<Promise<{ label: string; ok: boolean; configured: boolean; deletedCount: number; error?: any }>> = [];
-  if (useNeon) {
-    tasks.push(
-      deleteMainDocumentOrdersFromNeon({ mode: params.mode, ids: params.ids }).then((r: any) => ({
-        label: 'Neon PostgreSQL (DATABASE_URL)',
-        ok: Boolean(r?.ok),
-        configured: Boolean(r?.configured),
-        deletedCount: Number(r?.deletedCount || 0),
-        error: r?.error
-      }))
-    );
-  }
-  if (useSupa) {
-    tasks.push(
-      deleteOrdersFromPrimarySupabaseRest({ mode: params.mode, ids: (params.ids || []) as any }).then((r: any) => ({
-        label: 'Primary Supabase',
-        ok: Boolean(r?.ok),
-        configured: Boolean(r?.configured),
-        deletedCount: Number(r?.deletedCount || 0),
-        error: r?.error
-      }))
-    );
-  }
-
-  const settled = await Promise.allSettled(tasks);
-  const results = settled.map((s) =>
-    s.status === 'fulfilled'
-      ? s.value
-      : { label: 'Main DB', ok: false, configured: true, deletedCount: 0, error: { message: s.reason?.message || 'Delete failed' } }
-  );
-
-  const configured = results.some((r) => r.configured);
-  const ok = configured ? results.every((r) => !r.configured || r.ok) : true;
-  const deletedCount = results.reduce((sum, r) => sum + Number(r.deletedCount || 0), 0);
-  const firstError = results.find((r) => r.configured && !r.ok)?.error;
-  const warnings = results
-    .filter((r) => r.configured && !r.ok && r.error?.message)
-    .map((r) => `${r.label}: ${r.error.message}`);
-
-  return { ok, configured, deletedCount, error: firstError, warnings };
+  const r: any = await deleteMainDocumentOrdersFromNeon({ mode: params.mode, ids: params.ids });
+  const ok = Boolean(r?.ok);
+  const warnings = !ok && r?.error?.message ? [`Neon PostgreSQL (DATABASE_URL): ${r.error.message}`] : [];
+  return {
+    ok,
+    configured: Boolean(r?.configured ?? true),
+    deletedCount: Number(r?.deletedCount || 0),
+    error: r?.error,
+    warnings
+  };
 }
 
 function extractMainDocumentBlockHints(data: any): Record<string, any> {
@@ -1661,7 +1294,7 @@ async function handleReceiveOrder(req: Request, res: Response) {
       ? structureLegalDraftWithGemini(baseOrderData, { timeoutMs: 8000, singleAttempt: true })
       : Promise.resolve({ aiFormatted: false, orderData: baseOrderData }),
     consentProof
-      ? saveConsentProofToSecondSupabase(consentProof)
+      ? saveConsentProofToNeonDb(consentProof)
       : Promise.resolve({ saved: false }),
     processOrderMedia(baseOrderData, initialOrderId)
   ]);
@@ -2062,7 +1695,7 @@ async function handleReceiveOrder(req: Request, res: Response) {
   }
   broadcastNewOrderSSE(completeOrderRecord);
 
-  // 8 & 9. Save in Primary Supabase & dispatch Telegram Alert IN PARALLEL
+  // 8 & 9. Save in Neon PostgreSQL & dispatch Telegram Alert IN PARALLEL
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
   const tgChatId = process.env.TELEGRAM_CHAT_ID || '@Quadtrix_Ops_Alerts';
   const telegramMessage = `🔔 *नया ऑर्डर आ चुका है!*
@@ -2117,15 +1750,15 @@ async function handleReceiveOrder(req: Request, res: Response) {
     }
   })();
 
-  const [supaSettled] = await Promise.allSettled([
-    saveOrderToSupabase(completeOrderRecord),
+  const [dbSettled] = await Promise.allSettled([
+    saveOrderToNeon(completeOrderRecord),
     sendTgPromise
   ]);
-  const supabaseResult = supaSettled.status === 'fulfilled'
-    ? supaSettled.value
-    : { saved: false, error: supaSettled.reason };
-  if (!supabaseResult.saved && supabaseResult.error) {
-    console.warn('[Supabase] Primary DB save did not succeed; kept in server store & continuing gracefully:', supabaseResult.error);
+  const dbResult = dbSettled.status === 'fulfilled'
+    ? dbSettled.value
+    : { saved: false, error: dbSettled.reason };
+  if (!dbResult.saved && dbResult.error) {
+    console.warn('[Neon PostgreSQL] Primary DB save did not succeed; kept in server store & continuing gracefully:', dbResult.error);
   }
 
   // 10. Record in Audit Trail
@@ -2134,15 +1767,15 @@ async function handleReceiveOrder(req: Request, res: Response) {
     timestamp: new Date().toISOString(),
     orderId,
     type: 'order_received_pipeline',
-    message: `Order ${orderId} received from Website 1 (${clientIp}), HMAC=${hmacCheck.hmacVerified}, decrypted, ${mediaResult.uploadedFiles.length} file(s) uploaded, SupabaseSaved=${supabaseResult.saved}.`,
-    status: supabaseResult.saved ? 'success' : 'warning'
+    message: `Order ${orderId} received from Website 1 (${clientIp}), HMAC=${hmacCheck.hmacVerified}, decrypted, ${mediaResult.uploadedFiles.length} file(s) uploaded, DbSaved=${dbResult.saved}.`,
+    status: dbResult.saved ? 'success' : 'warning'
   };
   systemAuditTrail.unshift(auditEntry);
 
   // 11. Return Success Response
   return res.json({
     success: true,
-    status: supabaseResult.saved ? 'PROCESSED' : 'PROCESSED_DB_UNREACHABLE',
+    status: dbResult.saved ? 'PROCESSED' : 'PROCESSED_DB_UNREACHABLE',
     orderId,
     clientName,
     clientPhone,
@@ -2157,11 +1790,11 @@ async function handleReceiveOrder(req: Request, res: Response) {
     storageProvider: pdfProvider,
     telegramNotification: notificationEntry.status,
     hmacVerified: hmacCheck.hmacVerified,
-    mainDbBackend: isNeonMainDocConfigured() ? 'Neon PostgreSQL (DATABASE_URL)' : 'Primary Supabase',
+    mainDbBackend: 'Neon PostgreSQL (DATABASE_URL)',
     proofDbBackend: 'Neon PostgreSQL (PROOF_DATABASE_URL)',
-    supabaseSaved: supabaseResult.saved,
-    supabaseWarning: !supabaseResult.saved && supabaseResult.error ? (supabaseResult.error.message || 'Main DB unreachable') : null,
-    supabaseError: supabaseResult.error || null,
+    dbSaved: dbResult.saved,
+    dbWarning: !dbResult.saved && dbResult.error ? (dbResult.error.message || 'Main DB unreachable') : null,
+    dbError: dbResult.error || null,
     consentProofDetected: Boolean(consentProof),
     consentProofSaved: consentProofSaveResult.saved,
     consentId: consentProof?.consentId || null,
@@ -2176,11 +1809,10 @@ async function handleReceiveOrder(req: Request, res: Response) {
 app.post('/api/receive-order', handleReceiveOrder);
 app.post('/api/orders/receive', handleReceiveOrder);
 
-// Centralized Orders Retrieval Endpoint for Admin Panel (Fetches from Neon PostgreSQL / Supabase + Active Store)
+// Centralized Orders Retrieval Endpoint for Admin Panel (Neon PostgreSQL + Active Store)
 app.get('/api/orders', async (_req: Request, res: Response) => {
   setNoCacheHeaders(res);
   const useNeonMainDb = isNeonMainDocConfigured();
-  const candidates = resolvePrimarySupabaseCandidates();
   const orderMap = new Map<string, any>();
 
   const upsertIntoMap = (ord: any) => {
@@ -2203,11 +1835,9 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
       return tb - ta;
     });
 
-  // 1. Load active in-memory store orders
   activeOrdersStore.forEach(upsertIntoMap);
 
   let warning: string | null = null;
-
   if (useNeonMainDb) {
     const neonRes = await fetchMainDocumentOrdersFromNeon();
     if (neonRes.ok) {
@@ -2218,147 +1848,41 @@ app.get('/api/orders', async (_req: Request, res: Response) => {
       warning = neonRes.error.message;
       console.warn('[GET /api/orders] Neon PostgreSQL read issue:', warning);
     }
-    const allOrders = sortOrdersDesc(Array.from(orderMap.values())).map((ord) => {
-      if (!ord?.esignStatus?.signedPdfBackupBase64 && !ord?.rawPayload?.esignStatus?.signedPdfBackupBase64) return ord;
-      const cleanEs = ord.esignStatus
-        ? (() => {
-            const { signedPdfBackupBase64: _drop, ...rest } = ord.esignStatus;
+  } else {
+    warning = 'DATABASE_URL (Neon PostgreSQL) is not configured.';
+  }
+
+  const allOrders = sortOrdersDesc(Array.from(orderMap.values())).map((ord) => {
+    if (!ord?.esignStatus?.signedPdfBackupBase64 && !ord?.rawPayload?.esignStatus?.signedPdfBackupBase64) return ord;
+    const cleanEs = ord.esignStatus
+      ? (() => {
+          const { signedPdfBackupBase64: _drop, ...rest } = ord.esignStatus;
+          return rest;
+        })()
+      : ord.esignStatus;
+    const cleanRaw = ord.rawPayload?.esignStatus?.signedPdfBackupBase64
+      ? {
+          ...ord.rawPayload,
+          esignStatus: (() => {
+            const { signedPdfBackupBase64: _drop, ...rest } = ord.rawPayload.esignStatus;
             return rest;
           })()
-        : ord.esignStatus;
-      const cleanRaw = ord.rawPayload?.esignStatus?.signedPdfBackupBase64
-        ? {
-            ...ord.rawPayload,
-            esignStatus: (() => {
-              const { signedPdfBackupBase64: _drop, ...rest } = ord.rawPayload.esignStatus;
-              return rest;
-            })()
-          }
-        : ord.rawPayload;
-      return { ...ord, esignStatus: cleanEs, rawPayload: cleanRaw };
-    });
-    return res.json({
-      success: true,
-      configured: true,
-      storage: 'Neon PostgreSQL',
-      count: allOrders.length,
-      orders: allOrders,
-      ...(warning ? { warning } : {})
-    });
-  }
+        }
+      : ord.rawPayload;
+    return { ...ord, esignStatus: cleanEs, rawPayload: cleanRaw };
+  });
 
-  // 2. Fallback: Query Primary Supabase if Neon not configured
-  for (const { cleanUrl, key } of candidates) {
-    const fetchWrap = await safeSupabaseFetch(`${cleanUrl}/rest/v1/orders?select=*&order=created_at.desc`, {
-      method: 'GET',
-      headers: {
-        apikey: key,
-        Authorization: `Bearer ${key}`,
-        'Content-Type': 'application/json'
-      }
-    });
-
-    if (!fetchWrap.ok) {
-      warning = fetchWrap.network.message;
-      console.warn(`Supabase fetch in /api/orders skipped (${cleanUrl}):`, warning);
-      continue;
-    }
-
-    const supaRes = fetchWrap.response;
-    if (!supaRes.ok) {
-      warning = await supaRes.text().catch(() => `HTTP ${supaRes.status}`);
-      continue;
-    }
-
-    const rows = await supaRes.json().catch(() => []);
-    (Array.isArray(rows) ? rows : []).forEach((r: any) => {
-      const payloadCandidates = [r.payload, r.order_data, r.raw_payload, r.data].filter(
-        (obj) => obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).length > 0
-      );
-      const pRaw =
-        payloadCandidates.find((obj) => obj.qaDocument && Array.isArray(obj.qaDocument.sections)) ||
-        payloadCandidates.find((obj) => obj.originalReceivedPayload && typeof obj.originalReceivedPayload === 'object') ||
-        payloadCandidates[0] ||
-        {};
-      const pClean = stripEncryptedGarbageServer(pRaw);
-      const p = pClean && typeof pClean === 'object' && !Array.isArray(pClean) ? pClean : {};
-      const resolvedId = String(r.docket_id || p.id || p.orderId || r.id);
-      const existing = orderMap.get(resolvedId);
-      const resolvedClientName = r.client_name || r.customer_name || p.clientName || p.party1?.fullName || p.firstParty || existing?.clientName || 'Client';
-      const resolvedFormName = r.form_name || r.doc_type || p.formName || p.docType || p.documentTitle || p.serviceName || p.serviceTitle || p.legalData?.documentTitle || existing?.formName || 'Legal Document';
-      const resolvedState = r.state || r.legal_data?.state || p.state || p.legalData?.state || existing?.state || 'Delhi';
-
-      const rawCatHint = r.category || p.category || existing?.category || (r.registration_data || p.registrationData ? 'registration' : undefined);
-      const { category: classifiedCategory, subCategory: classifiedSubCategory } = classifyOrderCategoryAndSubCategory({
-        category: rawCatHint,
-        subCategory: p.subCategory || existing?.subCategory,
-        formName: resolvedFormName,
-        formType: r.form_type || p.formType || existing?.formType,
-        legalData: stripEncryptedGarbageServer(r.legal_data) || p.legalData || existing?.legalData,
-        registrationData: stripEncryptedGarbageServer(r.registration_data) || p.registrationData || existing?.registrationData,
-        rawPayload: p
-      });
-
-      const mappedOrder: any = {
-        id: resolvedId,
-        referenceCode: r.reference_code || r.docket_id || p.referenceCode || resolvedId,
-        category: classifiedCategory,
-        legalGroup: p.legalGroup || existing?.legalGroup,
-        subCategory: classifiedSubCategory || p.subCategory || existing?.subCategory,
-        stampDutyPaidBy: p.stampDutyPaidBy || p.stamp_duty_paid_by || existing?.stampDutyPaidBy,
-        formType: r.form_type || p.formType || existing?.formType || 'custom_document',
-        formName: resolvedFormName,
-        clientName: resolvedClientName,
-        clientPhone: r.client_phone || p.clientPhone || p.party1?.phone || existing?.clientPhone || '',
-        clientEmail: r.client_email || p.clientEmail || p.party1?.email || existing?.clientEmail || '',
-        state: resolvedState,
-        stampDutyValue: r.stamp_duty_value ?? p.stampDutyValue ?? p.stampDutyAmount ?? existing?.stampDutyValue ?? 0,
-        status: r.status || p.status || existing?.status || 'decrypted',
-        legalData: stripEncryptedGarbageServer(r.legal_data) || p.legalData || existing?.legalData || (p.party1 || p.structuredBlocks ? {
-          documentType: p.formType || 'custom_document',
-          documentTitle: resolvedFormName,
-          stampDutyAmount: r.stamp_duty_value ?? p.stampDutyAmount ?? 0,
-          state: resolvedState,
-          executionDate: p.executionDate || new Date().toISOString().split('T')[0],
-          executionPlace: p.executionPlace || resolvedState,
-          party1: p.party1,
-          party2: p.party2,
-          propertyDetails: p.propertyDetails,
-          clauses: p.clauses,
-          structuredBlocks: p.structuredBlocks || p.documentSections?.['Main Document']?.structuredBlocks
-        } : undefined),
-        registrationData: stripEncryptedGarbageServer(r.registration_data) || p.registrationData || existing?.registrationData,
-        stampData: r.stamp_data || p.stampData || existing?.stampData,
-        esignStatus: p.esignStatus || existing?.esignStatus,
-        photoUrl: r.photo_url || p.photoUrl || existing?.photoUrl || null,
-        mediaUrls: r.media_urls || p.mediaUrls || existing?.mediaUrls || [],
-        uploadedFiles: p.uploadedFiles || existing?.uploadedFiles || [],
-        rawPayload: Object.keys(p).length > 0 ? p : (existing?.rawPayload || stripEncryptedGarbageServer(r)),
-        createdAt: r.created_at || p.createdAt || existing?.createdAt,
-        updatedAt: r.updated_at || r.created_at || existing?.updatedAt,
-        source: r.source || p.source || existing?.source || 'Website A',
-        signatureVerified: existing?.signatureVerified ?? Boolean(p.hmacVerified ?? true)
-      };
-      mappedOrder.submissionKind = classifySubmissionKind({
-        ...mappedOrder,
-        submissionKind: p.submissionKind || existing?.submissionKind
-      });
-      orderMap.set(resolvedId, mappedOrder);
-    });
-    warning = null;
-    break;
-  }
-
-  const allOrders = Array.from(orderMap.values());
   return res.json({
     success: true,
+    configured: useNeonMainDb,
+    storage: 'Neon PostgreSQL',
     count: allOrders.length,
     orders: allOrders,
     ...(warning ? { warning } : {})
   });
 });
 
-// Update / Edit Order Endpoint (persists A-to-Z edits to active store & Neon PostgreSQL / Supabase)
+// Update / Edit Order Endpoint (persists A-to-Z edits to active store & Neon PostgreSQL)
 const handlePutOrder = async (req: Request, res: Response) => {
   const incomingOrder = req.body && typeof req.body === 'object' ? (req.body.order || req.body) : null;
   const rawParamId = req.params.id || req.query?.id || incomingOrder?.id || '';
@@ -2400,7 +1924,7 @@ const handlePutOrder = async (req: Request, res: Response) => {
     activeOrdersStore.unshift(updatedOrder);
   }
 
-  const supaRes = await saveOrderToSupabase(updatedOrder);
+  const dbRes = await saveOrderToNeon(updatedOrder);
   const responseOrder = updatedOrder?.esignStatus?.signedPdfBackupBase64
     ? {
         ...updatedOrder,
@@ -2412,9 +1936,10 @@ const handlePutOrder = async (req: Request, res: Response) => {
     : updatedOrder;
   return res.json({
     success: true,
+    storage: 'Neon PostgreSQL',
     order: responseOrder,
-    supabaseSaved: supaRes.saved,
-    supabaseError: supaRes.error || null
+    dbSaved: dbRes.saved,
+    dbError: dbRes.error || null
   });
 };
 
@@ -2518,9 +2043,9 @@ app.post('/api/orders/delete', async (req: Request, res: Response) => {
     }
 
     const [primarySettled, proofSettled] = await Promise.allSettled([
-      deleteOrdersFromPrimarySupabaseServer({ mode, ids: sanitizedMatchIds }),
+      deleteOrdersFromNeonServer({ mode, ids: sanitizedMatchIds }),
       deleteProofsAlso !== false
-        ? deleteProofsFromSecondSupabase({ mode, ids: sanitizedMatchIds })
+        ? deleteProofsFromNeonDb({ mode, ids: sanitizedMatchIds })
         : Promise.resolve({ ok: true, configured: false, deletedCount: 0, tableName: 'consent_proof_logs' })
     ]);
 
@@ -2610,8 +2135,16 @@ app.post('/api/documents/overlay-stamp', async (req: Request, res: Response) => 
     let stampUrl = '';
     if (stampPaperImageBase64) {
       const uploadRes = await uploadMediaToCloudinary(stampPaperImageBase64, `ctc_stamp_${orderId}`);
-      stampUrl = uploadRes.url;
+      stampUrl = String(uploadRes?.url || '').trim();
     }
+    if (!stampUrl || !/^https?:\/\//i.test(stampUrl)) {
+      return res.status(502).json({
+        success: false,
+        errorCode: 'CLOUDINARY_UPLOAD_FAILED',
+        error: 'Cloudinary upload did not return a persistent HTTPS URL; e-Stamp was not saved.'
+      });
+    }
+    const httpsStampUrl = stampUrl.replace(/^http:\/\//i, 'https://');
 
     const startPct = Math.max(15, Math.min(88, Number(blankStartPercent) || 54));
     const endPct = Math.max(startPct + 8, Math.min(98, Number(blankEndPercent) || 94));
@@ -2637,7 +2170,7 @@ app.post('/api/documents/overlay-stamp', async (req: Request, res: Response) => 
         bottomBlankSpace: computedBottomPt,
         leftBlankSpace: computedLeftPt,
         rightBlankSpace: computedRightPt,
-        stampImageBase64: stampUrl || stampPaperImageBase64
+        stampImageBase64: httpsStampUrl
       }
     );
 
@@ -2645,15 +2178,15 @@ app.post('/api/documents/overlay-stamp', async (req: Request, res: Response) => 
     const hostUrl = req.headers.host ? `${req.protocol}://${req.headers.host}` : '';
     const downloadUrl = uploadResult.url.startsWith('http') ? uploadResult.url : `${hostUrl}${uploadResult.url}`;
 
-    // Update order with overlaid PDF & 4-sided layout offsets
+    // Update order with overlaid PDF & 4-sided layout offsets (without touching dataHash/formattedDoc)
     order.stampData = {
       ...(order.stampData || {}),
       pdfUrl: downloadUrl,
       verified: true,
-      provider: uploadResult.provider,
+      provider: 'Cloudinary Cloud Storage',
       eStampAttachedAt: new Date().toISOString(),
-      scanUrl: stampUrl || stampPaperImageBase64 || order.stampData?.scanUrl,
-      eStampPaperUrl: stampUrl || stampPaperImageBase64 || order.stampData?.eStampPaperUrl,
+      scanUrl: httpsStampUrl,
+      eStampPaperUrl: httpsStampUrl,
       blankStartPercent: startPct,
       blankEndPercent: endPct,
       leftPaddingPercent: leftPct,
@@ -2664,21 +2197,33 @@ app.post('/api/documents/overlay-stamp', async (req: Request, res: Response) => 
       aiDetectedNotice: aiDetectedNotice || order.stampData?.aiDetectedNotice,
       aiAnalyzed: Boolean(aiAnalyzed ?? order.stampData?.aiAnalyzed)
     };
+    order.canonicalAttachments = {
+      ...(order.canonicalAttachments || {}),
+      estampUrl: httpsStampUrl,
+      ...(downloadUrl.startsWith('http') ? { stampedPdfUrl: downloadUrl } : {})
+    };
     order.status = 'confirmed_stamp_attached';
     order.updatedAt = new Date().toISOString();
 
-    await saveOrderToSupabase(order);
+    if (isNeonMainDocConfigured()) {
+      await updateMainDocumentStampInNeon(orderId, order, order.stampData);
+    }
 
     return res.json({
       success: true,
       message: 'e-Stamp continuation PDF successfully created',
       orderId,
       pdfDownloadUrl: downloadUrl,
-      eStampPaperUrl: stampUrl || stampPaperImageBase64,
-      stampData: order.stampData
+      eStampPaperUrl: httpsStampUrl,
+      stampData: order.stampData,
+      canonicalAttachments: order.canonicalAttachments
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
+    return res.status(502).json({
+      success: false,
+      errorCode: 'CLOUDINARY_UPLOAD_FAILED',
+      error: err?.message || 'Failed to upload e-Stamp to Cloudinary'
+    });
   }
 });
 
@@ -2718,7 +2263,7 @@ app.post('/api/webhook/website-a', async (req: Request, res: Response) => {
     consentProof.orderId = orderId;
     if (!consentProof.documentId) consentProof.documentId = orderId;
     consentProofsStore.unshift(consentProof);
-    saveConsentProofToSecondSupabase(consentProof).catch((err) => {
+    saveConsentProofToNeonDb(consentProof).catch((err) => {
       console.error('NEON PROOF POSTGRESQL INSERT ERROR (webhook):', err);
     });
   }
@@ -2767,8 +2312,8 @@ app.post('/api/webhook/website-a', async (req: Request, res: Response) => {
     } catch {}
   }
 
-  // Sync to Supabase using resilient multi-candidate helper
-  saveOrderToSupabase({
+  // Sync to Neon PostgreSQL
+  saveOrderToNeon({
     id: orderId,
     referenceCode: orderData.referenceCode || `WA-REF-${Date.now()}`,
     clientName,
@@ -2802,8 +2347,8 @@ app.post('/api/webhook/website-a', async (req: Request, res: Response) => {
 app.get('/api/proofs', async (req: Request, res: Response) => {
   setNoCacheHeaders(res);
   const q = String(req.query.q || req.query.search || '').trim();
-  const { tableName, configured: proofDbConfigured } = resolveProofSupabaseCredentials();
-  const remote = await fetchConsentProofsFromSecondSupabase();
+  const { tableName, configured: proofDbConfigured } = resolveProofNeonCredentials();
+  const remote = await fetchConsentProofsFromNeonDb();
 
   const mergedMap = new Map<string, ConsentProofRecord>();
   // Put remote DB rows first (authoritative), then merge any local in-memory rows not yet in remote
@@ -2870,14 +2415,13 @@ app.post('/api/proofs', async (req: Request, res: Response) => {
       consentProofsStore.unshift(consentProof);
     }
 
-    const saveRes = await saveConsentProofToSecondSupabase(consentProof);
+    const saveRes = await saveConsentProofToNeonDb(consentProof);
 
     return res.json({
       success: true,
       storage: isNeonProofConfigured() ? 'Neon PostgreSQL (PROOF_DATABASE_URL)' : 'Server Memory Cache',
       proof: consentProof,
       savedToProofDb: saveRes.saved,
-      savedToSecondSupabase: saveRes.saved,
       error: saveRes.error || null
     });
   } catch (err: any) {
@@ -2910,7 +2454,7 @@ async function handleProofPdfRequest(req: Request, res: Response) {
         ) || null;
 
       if (!proofRecord) {
-        const remote = await fetchConsentProofsFromSecondSupabase();
+        const remote = await fetchConsentProofsFromNeonDb();
         proofRecord =
           remote.records.find(
             (r) =>
@@ -3126,7 +2670,7 @@ app.post('/api/esign/prepare', async (req: Request, res: Response) => {
       activeOrdersStore.unshift(updatedOrder);
     }
 
-    await saveOrderToSupabase(updatedOrder).catch(() => {});
+    await saveOrderToNeon(updatedOrder).catch(() => {});
 
     systemAuditTrail.unshift({
       id: `log-${Date.now()}`,
@@ -3171,42 +2715,6 @@ async function findOrderForEsignServer(keys: { orderId?: string; groupId?: strin
     return null;
   }
 
-  const candidates = resolvePrimarySupabaseCandidates();
-  for (const { cleanUrl, key } of candidates) {
-    const fetchWrap = await safeSupabaseFetch(`${cleanUrl}/rest/v1/orders?select=*&order=created_at.desc&limit=300`, {
-      headers: { apikey: key, Authorization: `Bearer ${key}` }
-    });
-    if (!fetchWrap.ok || !fetchWrap.response.ok) continue;
-    const rows = await fetchWrap.response.json().catch(() => []);
-    if (!Array.isArray(rows)) continue;
-    for (const r of rows) {
-      const p = r.payload || r.order_data || r.raw_payload || r.data || {};
-      const candidateOrder = {
-        id: String(r.docket_id || p.id || p.orderId || r.reference_code || r.id),
-        referenceCode: String(r.reference_code || r.docket_id || p.referenceCode || r.id),
-        clientName: r.client_name || r.customer_name || p.clientName || 'Client',
-        clientPhone: r.client_phone || p.clientPhone || '',
-        clientEmail: r.client_email || p.clientEmail || '',
-        formType: r.form_type || p.formType || 'custom_document',
-        formName: r.form_name || r.doc_type || p.formName || 'Legal Document',
-        category: r.category || p.category || 'legal',
-        state: r.state || p.state || 'Delhi',
-        stampDutyValue: Number(r.stamp_duty_value ?? p.stampDutyValue ?? 0),
-        status: r.status || p.status || 'received',
-        legalData: r.legal_data || p.legalData || null,
-        registrationData: r.registration_data || p.registrationData || null,
-        stampData: r.stamp_data || p.stampData || null,
-        esignStatus: p.esignStatus || undefined,
-        rawPayload: p,
-        createdAt: r.created_at || p.createdAt,
-        updatedAt: r.updated_at || r.created_at,
-        source: r.source || p.source || 'Website A'
-      };
-      if (doesOrderMatchEsignKeys(candidateOrder, keys)) {
-        return candidateOrder;
-      }
-    }
-  }
   return null;
 }
 
@@ -3385,7 +2893,7 @@ async function handleSendToEsign(req: Request, res: Response) {
 
     if (updatedOrder && updatedOrder.id) {
       upsertOrderInMemoryStore(updatedOrder);
-      await saveOrderToSupabase(updatedOrder).catch(() => {});
+      await saveOrderToNeon(updatedOrder).catch(() => {});
       broadcastOrderUpdatedSSE(updatedOrder);
       systemAuditTrail.unshift({
         id: `log-${Date.now()}`,
@@ -3518,7 +3026,7 @@ app.post('/api/esign-webhook', async (req: Request, res: Response) => {
     }
 
     upsertOrderInMemoryStore(updatedOrder);
-    await saveOrderToSupabase(updatedOrder).catch(() => {});
+    await saveOrderToNeon(updatedOrder).catch(() => {});
     broadcastOrderUpdatedSSE(updatedOrder);
     systemAuditTrail.unshift({
       id: `log-${Date.now()}`,
@@ -3677,7 +3185,7 @@ async function handleEsignStatus(req: Request, res: Response) {
       };
 
       upsertOrderInMemoryStore(updatedOrder);
-      await saveOrderToSupabase(updatedOrder).catch(() => {});
+      await saveOrderToNeon(updatedOrder).catch(() => {});
       broadcastOrderUpdatedSSE(updatedOrder);
     }
 
@@ -3721,7 +3229,7 @@ async function handleDownloadSignedPdf(req: Request, res: Response) {
     const resolved = await resolveSignedPdfBufferForOrder(order, async (updated: any) => {
       if (updated?.id) {
         upsertOrderInMemoryStore(updated);
-        await saveOrderToSupabase(updated).catch(() => {});
+        await saveOrderToNeon(updated).catch(() => {});
         broadcastOrderUpdatedSSE(updated);
       }
     });
@@ -3818,8 +3326,8 @@ app.get('/api/system/status', (_req: Request, res: Response) => {
     masterKeyHash: MASTER_KEY ? crypto.createHash('sha256').update(MASTER_KEY).digest('hex').substring(0, 16) + '...' : null,
     telegramActive: Boolean(process.env.TELEGRAM_BOT_TOKEN),
     cloudinaryConfigured: Boolean(process.env.CLOUDINARY_CLOUD_NAME || process.env.CLOUDINARY_URL),
-    databaseConfigured: isNeonMainDocConfigured() || Boolean(process.env.SUPABASE_URL),
-    mainDbBackend: isNeonMainDocConfigured() ? 'Neon PostgreSQL (DATABASE_URL)' : 'Primary Supabase',
+    databaseConfigured: isNeonMainDocConfigured(),
+    mainDbBackend: 'Neon PostgreSQL (DATABASE_URL)',
     proofDatabaseConfigured: isNeonProofConfigured(),
     proofDbBackend: isNeonProofConfigured() ? 'Neon PostgreSQL (PROOF_DATABASE_URL)' : 'Not Configured',
     digilockerGateway: 'Active (UIDAI v2.1 Compliant)',

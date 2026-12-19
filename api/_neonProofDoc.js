@@ -40,8 +40,8 @@ function redactConnectionCredentials(text) {
   );
 }
 
-function isDeadSupabaseHost(hostname) {
-  return /bqmkzqpreijgorruudpk\.supabase\.co/i.test(String(hostname || ''));
+function isRetiredHost(hostname) {
+  return /^bqmkzqpreijgorruudpk\./i.test(String(hostname || ''));
 }
 
 export function resolveProofNeonConnectionConfig() {
@@ -62,7 +62,7 @@ export function resolveProofNeonConnectionConfig() {
       if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
         continue;
       }
-      if (isDeadSupabaseHost(parsed.hostname)) {
+      if (isRetiredHost(parsed.hostname)) {
         continue;
       }
       return {

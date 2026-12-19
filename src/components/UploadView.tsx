@@ -10,7 +10,7 @@
  *   1) Top Start Line (blankStartPercent): where legal writing BEGINS below the e-Stamp certificate header
  *   2) Bottom End Line (blankEndPercent): where Page 1 writing ENDS (overflow flows automatically onto Page 2+)
  *   Both can be dragged directly on the e-Stamp preview OR adjusted via crisp sliders.
- * - Uploads cleanly to Cloudinary via /api/documents/overlay-stamp and persists to Supabase.
+ * - Uploads cleanly to Cloudinary via /api/documents/overlay-stamp and persists HTTPS URL to Neon PostgreSQL.
  */
 
 import React, { useRef, useState } from 'react';
@@ -236,21 +236,33 @@ export const UploadView: React.FC<UploadViewProps> = ({
         throw new Error(json?.error || `Upload failed with HTTP ${resp.status}`);
       }
 
+      const uploadedStampUrl = String(json.eStampPaperUrl || json.stampData?.eStampPaperUrl || json.stampData?.scanUrl || '').trim();
+      if (!/^https?:\/\//i.test(uploadedStampUrl)) {
+        throw new Error(
+          'Cloudinary did not return a persistent HTTPS URL for the e-Stamp. Please verify Cloudinary configuration and retry.'
+        );
+      }
+
       const persistedOrder: Order = {
         ...optimisticOrder,
         stampData: {
           ...optimisticOrder.stampData!,
           ...(json.stampData || {}),
-          scanUrl: json.eStampPaperUrl || json.stampData?.scanUrl || optimisticOrder.stampData!.scanUrl,
-          eStampPaperUrl: json.eStampPaperUrl || json.stampData?.eStampPaperUrl || optimisticOrder.stampData!.eStampPaperUrl,
+          scanUrl: uploadedStampUrl,
+          eStampPaperUrl: uploadedStampUrl,
           pdfUrl: json.pdfDownloadUrl || json.stampData?.pdfUrl,
-          provider: json.stampData?.provider || optimisticOrder.stampData!.provider,
+          provider: json.stampData?.provider || 'Cloudinary Cloud Storage',
           blankStartPercent,
           blankEndPercent,
           leftPaddingPercent,
           rightPaddingPercent,
           topOffsetPt,
           verified: true
+        },
+        canonicalAttachments: {
+          ...(activeUploadOrder.canonicalAttachments || {}),
+          ...(json.canonicalAttachments || {}),
+          estampUrl: uploadedStampUrl
         },
         updatedAt: new Date().toISOString()
       };

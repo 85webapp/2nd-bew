@@ -25,8 +25,10 @@ import {
   buildFormatDocumentRequestFromOrder,
   clearCachedFormattedDocument,
   computeFormatPayloadHash,
+  fromFormattedDocSnapshot,
   getCachedFormattedDocument,
-  setCachedFormattedDocument
+  setCachedFormattedDocument,
+  toFormattedDocSnapshot
 } from '../utils/formatDocumentTypes';
 import { 
   ArrowLeft, 
@@ -207,7 +209,10 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
       window.print();
     }
   };
-  const [formattedDoc, setFormattedDoc] = useState<FormattedLegalA4Document | null>(null);
+  const [formattedDoc, setFormattedDoc] = useState<FormattedLegalA4Document | null>(() => {
+    if (order.formattedDoc && order.dataHash && order.formattedDoc.forHash !== order.dataHash) return null;
+    return fromFormattedDocSnapshot(order.formattedDoc);
+  });
   const [isFormattingA4, setIsFormattingA4] = useState(false);
   const [formatError, setFormatError] = useState<{ status?: number; errorCode: string; model?: string; error: string } | null>(null);
   const activeFormatSeqRef = useRef(0);
@@ -228,11 +233,31 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
       if (forceFresh) {
         clearCachedFormattedDocument(order.id);
       } else {
+        // 1. Instant cached view from canonical order.formattedDoc when forHash matches current dataHash
+        const embedded = fromFormattedDocSnapshot(order.formattedDoc);
+        if (embedded && embedded.payloadHash === hash && embedded.source === 'gemini') {
+          if (seq !== activeFormatSeqRef.current) return;
+          setCachedFormattedDocument(order.id, embedded);
+          setFormattedDoc(embedded);
+          setIsFormattingA4(false);
+          return;
+        }
+        // 2. Fallback to localStorage cache tied to exact same payloadHash
         const cached = getCachedFormattedDocument(order.id, hash);
         if (cached && cached.source === 'gemini') {
           if (seq !== activeFormatSeqRef.current) return;
           setFormattedDoc(cached);
           setIsFormattingA4(false);
+          if (onUpdateOrder && order.formattedDoc?.forHash !== hash) {
+            onUpdateOrder({
+              ...order,
+              dataHash: hash,
+              formattedDoc: toFormattedDocSnapshot(cached),
+              formatStatus: 'ready',
+              formatError: undefined,
+              formatNextRetryAt: undefined
+            });
+          }
           return;
         }
       }
@@ -289,6 +314,16 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
       setFormattedDoc(verifiedDoc);
       setFormatError(null);
       setIsFormattingA4(false);
+      if (onUpdateOrder) {
+        onUpdateOrder({
+          ...order,
+          dataHash: hash,
+          formattedDoc: toFormattedDocSnapshot(verifiedDoc),
+          formatStatus: 'ready',
+          formatError: undefined,
+          formatNextRetryAt: undefined
+        });
+      }
     } catch (err: any) {
       if (seq !== activeFormatSeqRef.current) return;
       const errPayload = {
@@ -303,10 +338,20 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
   };
 
   useEffect(() => {
-    setFormattedDoc(null);
+    setFormattedDoc(fromFormattedDocSnapshot(order.formattedDoc));
     setFormatError(null);
     lastRequestedKeyRef.current = '';
   }, [order.id]);
+
+  // Reflect background auto-format completion immediately when order.formattedDoc arrives
+  useEffect(() => {
+    if (!isLegalForm) return;
+    const embedded = fromFormattedDocSnapshot(order.formattedDoc);
+    if (embedded && (!order.dataHash || embedded.payloadHash === order.dataHash)) {
+      setFormattedDoc(embedded);
+      setFormatError(null);
+    }
+  }, [order.formattedDoc, order.dataHash, isLegalForm]);
 
   useEffect(() => {
     if (!isLegalForm) return;
@@ -316,8 +361,23 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
       const reqPayload = buildFormatDocumentRequestFromOrder(order);
       const hash = await computeFormatPayloadHash(reqPayload);
       if (cancelled) return;
+      // Instant render if embedded snapshot already matches current hash
+      const embedded = fromFormattedDocSnapshot(order.formattedDoc);
+      if (embedded && embedded.payloadHash === hash) {
+        setFormattedDoc(embedded);
+        setFormatError(null);
+        return;
+      }
       const cacheKey = `${order.id}::${hash}`;
       if (lastRequestedKeyRef.current === cacheKey && (formattedDoc?.payloadHash === hash || isFormattingA4 || formatError)) {
+        return;
+      }
+      // If background queue already failed/pending_retry, show status & Retry Now instead of spamming API on mount
+      if ((order.formatStatus === 'pending_retry' || order.formatStatus === 'failed') && order.dataHash === hash && order.formatError) {
+        setFormatError({
+          errorCode: order.formatStatus.toUpperCase(),
+          error: order.formatError
+        });
         return;
       }
       await runGeminiFormat(false);
@@ -325,7 +385,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [order, isLegalForm, viewSection]);
+  }, [order.id, order.dataHash, order.formattedDoc?.forHash, order.formatStatus, isLegalForm, viewSection]);
 
   return (
     <div className="space-y-6 pb-24 max-w-5xl mx-auto">
@@ -724,13 +784,17 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
                       className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-700 text-white transition-colors cursor-pointer"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
-                      Retry Gemini Formatting
+                      Retry Now
                     </button>
                   </div>
                 </div>
               ) : formattedDoc && formattedDoc.source === 'gemini' ? (
                 <div className="space-y-2">
-                  <div className="no-print max-w-[794px] mx-auto flex justify-end">
+                  <div className="no-print max-w-[794px] mx-auto flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                      <CheckCircle2 className="w-3 h-3" />
+                      Format Status: {order.formatStatus === 'queued' ? 'Updating...' : 'Ready (Cached)'}
+                    </span>
                     <button
                       type="button"
                       onClick={() => runGeminiFormat(true)}
@@ -790,7 +854,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-700 text-white transition-colors cursor-pointer"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
-                    Retry Gemini Formatting
+                    Retry Now
                   </button>
                 </div>
               </div>

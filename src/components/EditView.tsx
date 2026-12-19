@@ -18,6 +18,12 @@ import {
   applyQaEditsToOrder
 } from '../utils/qaPayloadUtils';
 import {
+  buildFormatDocumentRequestFromOrder,
+  setCachedFormattedDocument,
+  toFormattedDocSnapshot,
+  FormattedLegalA4Document
+} from '../utils/formatDocumentTypes';
+import {
   ArrowLeft,
   Check,
   ChevronDown,
@@ -257,45 +263,44 @@ export const EditView: React.FC<EditViewProps> = ({
                 setIsAiDrafting(true);
                 setAiDraftFeedback(null);
                 try {
-                  const res = await fetch('/api/ai/draft-legal', {
+                  const reqPayload = buildFormatDocumentRequestFromOrder(syncedPreviewOrder);
+                  const res = await fetch('/api/format-document', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      forceRegenerate: true,
-                      order: syncedPreviewOrder,
-                    }),
+                    body: JSON.stringify(reqPayload)
                   });
-                  const data = await res.json();
-                  if (!res.ok || !data.success) {
-                    throw new Error(data.error || 'AI legal format generation failed');
+                  const data = await res.json().catch(() => ({}));
+                  if (!res.ok || !data?.success) {
+                    throw new Error(data?.error || `A4 formatting failed (HTTP ${res.status})`);
                   }
-                  const aiLegal = data.legalData || {};
-                  const aiClauses = Array.isArray(aiLegal.clauses)
-                    ? aiLegal.clauses
-                    : [];
+                  const formatted = data as FormattedLegalA4Document;
+                  setCachedFormattedDocument(syncedPreviewOrder.id, formatted);
+                  const snapshot = toFormattedDocSnapshot(formatted);
 
                   const updatedWithAi: Order = {
                     ...syncedPreviewOrder,
-                    legalData: {
-                      ...(syncedPreviewOrder.legalData || ({} as any)),
-                      ...aiLegal,
-                    },
-                    updatedAt: new Date().toISOString(),
+                    dataHash: formatted.payloadHash,
+                    formattedDoc: snapshot,
+                    formatStatus: 'ready',
+                    formatError: undefined,
+                    formatAttempts: (syncedPreviewOrder.formatAttempts || 0) + 1,
+                    formatNextRetryAt: undefined,
+                    updatedAt: new Date().toISOString()
                   };
                   setActiveEditingOrder(updatedWithAi);
                   onSaveOrder(updatedWithAi);
                   setAiDraftFeedback({
                     type: 'success',
-                    text: `AI structured "${
-                      aiLegal.documentTitle || syncedPreviewOrder.formName
-                    }" (${aiClauses.length} legal clauses • ${
-                      aiLegal.statutoryArticle || 'Indian Legal Format'
-                    }).`,
+                    text: `Formatted "${
+                      formatted.header?.documentTitle || syncedPreviewOrder.formName
+                    }" via Gemini (${formatted.clauses?.length || 0} clause(s) • ${
+                      formatted.model || 'gemini-4-hydrogen'
+                    }).`
                   });
                 } catch (err: any) {
                   setAiDraftFeedback({
                     type: 'error',
-                    text: err?.message || 'Unable to run AI legal format check.',
+                    text: err?.message || 'Unable to run Gemini A4 format check.'
                   });
                 } finally {
                   setIsAiDrafting(false);

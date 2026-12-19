@@ -2,13 +2,12 @@
  * Vercel Serverless Function: /api/documents/overlay-stamp
  * File: api/documents/overlay-stamp.js
  *
- * 1. Uploads the selected e-Stamp paper image/PDF to Cloudinary (supporting CLOUDINARY_URL or explicit keys)
- * 2. Stores blankStartPercent, blankEndPercent, topOffsetPt & verified stampData on Supabase `orders` table
+ * 1. Uploads the selected e-Stamp paper image/PDF to Cloudinary (requires HTTPS URL — no silent base64 fallback!)
+ * 2. Stores blankStartPercent, blankEndPercent, topOffsetPt, verified stampData, and canonicalAttachments.estampUrl in Neon PostgreSQL
  * 3. Returns persistent HTTPS Cloudinary URL & updated stampData immediately to UploadView.tsx
  */
 
 import crypto from 'crypto';
-import { resolvePrimarySupabaseCandidates, safeSupabaseFetch } from '../_primarySupabase.js';
 import { isNeonMainDocConfigured, updateMainDocumentStampInNeon } from '../_neonMainDoc.js';
 
 function getCloudinaryCredentials() {
@@ -29,7 +28,9 @@ function getCloudinaryCredentials() {
 }
 
 async function uploadToCloudinary(dataUriOrUrl, publicIdPrefix) {
-  if (!dataUriOrUrl || typeof dataUriOrUrl !== 'string') return { url: '', provider: 'none' };
+  if (!dataUriOrUrl || typeof dataUriOrUrl !== 'string') {
+    throw new Error('Missing e-Stamp file content for upload.');
+  }
   const trimmed = dataUriOrUrl.trim();
   if (/^https?:\/\//i.test(trimmed)) {
     return { url: trimmed, provider: 'Cloudinary Cloud Storage' };
@@ -37,7 +38,11 @@ async function uploadToCloudinary(dataUriOrUrl, publicIdPrefix) {
 
   const creds = getCloudinaryCredentials();
   if (!creds) {
-    return { url: trimmed, provider: 'Inline Cloud Backup' };
+    const err = new Error(
+      'Cloudinary is not configured in server environment (CLOUDINARY_URL or CLOUDINARY_CLOUD_NAME/API_KEY/API_SECRET required). Refusing to store raw base64 data URI.'
+    );
+    err.code = 'CLOUDINARY_NOT_CONFIGURED';
+    throw err;
   }
 
   const { cloudName, apiKey, apiSecret } = creds;
@@ -61,75 +66,17 @@ async function uploadToCloudinary(dataUriOrUrl, publicIdPrefix) {
     method: 'POST',
     body: formData
   });
-  const json = await res.json();
-  if (json.secure_url || json.url) {
-    return { url: json.secure_url || json.url, provider: 'Cloudinary Cloud Storage' };
+  const json = await res.json().catch(() => ({}));
+  const uploadedUrl = String(json.secure_url || json.url || '').trim();
+  if (!res.ok || !/^https?:\/\//i.test(uploadedUrl)) {
+    const err = new Error(json?.error?.message || `Cloudinary upload failed (HTTP ${res.status})`);
+    err.code = 'CLOUDINARY_UPLOAD_FAILED';
+    throw err;
   }
-  throw new Error(json?.error?.message || 'Cloudinary upload failed');
-}
 
-async function persistStampToSupabase(orderId, orderSnapshot, stampData) {
-  if (isNeonMainDocConfigured()) {
-    return updateMainDocumentStampInNeon(orderId, orderSnapshot, stampData);
-  }
-  const { candidates } = resolvePrimarySupabaseCandidates();
-  if (candidates.length === 0) return { saved: false };
-
-  const basePayload = orderSnapshot?.rawPayload && typeof orderSnapshot.rawPayload === 'object'
-    ? { ...orderSnapshot.rawPayload, stampData, status: 'confirmed_stamp_attached' }
-    : { ...orderSnapshot, stampData, status: 'confirmed_stamp_attached' };
-
-  for (const { cleanUrl, key } of candidates) {
-    let rowPayload = {
-      id: String(orderId),
-      status: 'confirmed_stamp_attached',
-      stamp_data: stampData,
-      raw_payload: basePayload,
-      payload: basePayload,
-      order_data: basePayload,
-      updated_at: new Date().toISOString()
-    };
-
-    let conflictTarget = 'id';
-    let networkFailed = false;
-    for (let attempt = 0; attempt < 10; attempt++) {
-      const endpoint = conflictTarget
-        ? `${cleanUrl}/rest/v1/orders?on_conflict=${encodeURIComponent(conflictTarget)}`
-        : `${cleanUrl}/rest/v1/orders?id=eq.${encodeURIComponent(String(orderId))}`;
-      const fetchWrap = await safeSupabaseFetch(endpoint, {
-        method: conflictTarget ? 'POST' : 'PATCH',
-        headers: {
-          apikey: key,
-          Authorization: `Bearer ${key}`,
-          'Content-Type': 'application/json',
-          Prefer: conflictTarget ? 'resolution=merge-duplicates,return=representation' : 'return=representation'
-        },
-        body: JSON.stringify(rowPayload)
-      });
-
-      if (!fetchWrap.ok) {
-        networkFailed = true;
-        break;
-      }
-
-      const supaRes = fetchWrap.response;
-      if (supaRes.ok) return { saved: true };
-      const errText = await supaRes.text().catch(() => '');
-      const colMatch =
-        errText.match(/Could not find the '([^']+)' column/i) ||
-        errText.match(/column "([^"]+)" of relation "orders" does not exist/i);
-      if (colMatch && colMatch[1] && colMatch[1] in rowPayload) {
-        const next = { ...rowPayload };
-        delete next[colMatch[1]];
-        rowPayload = next;
-        if (colMatch[1] === conflictTarget) conflictTarget = '';
-        continue;
-      }
-      return { saved: false, error: errText };
-    }
-    if (networkFailed) continue;
-  }
-  return { saved: false };
+  // Upgrade http:// to https:// when returned by Cloudinary
+  const httpsUrl = uploadedUrl.replace(/^http:\/\//i, 'https://');
+  return { url: httpsUrl, provider: 'Cloudinary Cloud Storage' };
 }
 
 export default async function handler(req, res) {
@@ -170,9 +117,27 @@ export default async function handler(req, res) {
     const computedLeftPt = Number.isFinite(Number(leftOffset)) ? Number(leftOffset) : Math.round((leftPct / 100) * 595.28);
     const computedRightPt = Number.isFinite(Number(rightOffset)) ? Number(rightOffset) : Math.round((rightPct / 100) * 595.28);
 
-    const cloudRes = await uploadToCloudinary(stampPaperImageBase64, `ctc_stamp_${orderId}`);
-    const nowIso = new Date().toISOString();
+    let cloudRes;
+    try {
+      cloudRes = await uploadToCloudinary(stampPaperImageBase64, `ctc_stamp_${orderId}`);
+    } catch (uploadErr) {
+      console.error('overlay-stamp Cloudinary upload error:', uploadErr);
+      return res.status(502).json({
+        success: false,
+        errorCode: uploadErr?.code || 'CLOUDINARY_UPLOAD_FAILED',
+        error: uploadErr?.message || 'Cloudinary upload failed; e-Stamp was not saved.'
+      });
+    }
 
+    if (!cloudRes?.url || !/^https?:\/\//i.test(cloudRes.url)) {
+      return res.status(502).json({
+        success: false,
+        errorCode: 'CLOUDINARY_UPLOAD_FAILED',
+        error: 'Cloudinary did not return a persistent HTTPS URL; e-Stamp was not saved.'
+      });
+    }
+
+    const nowIso = new Date().toISOString();
     const stampData = {
       ...(order?.stampData || {}),
       verified: true,
@@ -191,16 +156,33 @@ export default async function handler(req, res) {
       aiAnalyzed: false
     };
 
-    const supaRes = await persistStampToSupabase(orderId, order || { id: orderId }, stampData);
+    if (!isNeonMainDocConfigured()) {
+      return res.status(503).json({
+        success: false,
+        errorCode: 'DB_NOT_CONFIGURED',
+        error: 'DATABASE_URL (Neon PostgreSQL) is not configured; cannot persist e-Stamp URL.'
+      });
+    }
+
+    const dbRes = await updateMainDocumentStampInNeon(orderId, order || { id: orderId }, stampData);
+    if (!dbRes.saved) {
+      console.error('overlay-stamp Neon save error:', dbRes.error);
+      return res.status(500).json({
+        success: false,
+        errorCode: 'DB_SAVE_FAILED',
+        error: dbRes.error?.message || 'e-Stamp uploaded to Cloudinary but failed to save to Neon PostgreSQL.'
+      });
+    }
 
     return res.status(200).json({
       success: true,
-      message: 'e-Stamp uploaded and overlaid cleanly',
+      message: 'e-Stamp uploaded to Cloudinary and saved to Neon PostgreSQL',
       orderId,
       eStampPaperUrl: cloudRes.url,
       pdfDownloadUrl: order?.stampData?.pdfUrl || null,
       stampData,
-      supabaseSaved: supaRes.saved
+      canonicalAttachments: dbRes.canonicalAttachments || { estampUrl: cloudRes.url },
+      dbSaved: true
     });
   } catch (err) {
     console.error('overlay-stamp error:', err);

@@ -7,7 +7,7 @@
  */
 
 import {
-  fetchConsentProofsFromSecondSupabase,
+  fetchConsentProofsFromNeonDb,
   generateConsentProofPdf
 } from '../_consentProof.js';
 
@@ -34,7 +34,7 @@ export default async function handler(req, res) {
     }
 
     if (!proofRecord && idQuery) {
-      const { records } = await fetchConsentProofsFromSecondSupabase();
+      const { records } = await fetchConsentProofsFromNeonDb();
       proofRecord = records.find(
         (r) =>
           r.id === idQuery ||

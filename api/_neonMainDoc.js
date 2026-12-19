@@ -64,8 +64,8 @@ function redactConnectionCredentials(text) {
   );
 }
 
-function isDeadSupabaseHost(hostname) {
-  return /bqmkzqpreijgorruudpk\.supabase\.co/i.test(String(hostname || ''));
+function isRetiredHost(hostname) {
+  return /^bqmkzqpreijgorruudpk\./i.test(String(hostname || ''));
 }
 
 export function resolveAllNeonConnectionConfigs() {
@@ -85,8 +85,7 @@ export function resolveAllNeonConnectionConfigs() {
     ['POSTGRES_PRISMA_URL', process.env.POSTGRES_PRISMA_URL],
     ['POSTGRES_URL_NON_POOLING', process.env.POSTGRES_URL_NON_POOLING],
     ['PG_CONNECTION_STRING', process.env.PG_CONNECTION_STRING],
-    ['POSTGRESQL_URL', process.env.POSTGRESQL_URL],
-    ['SUPABASE_CONNECTION_STRING', process.env.SUPABASE_CONNECTION_STRING]
+    ['POSTGRESQL_URL', process.env.POSTGRESQL_URL]
   ];
 
   const resolved = [];
@@ -102,7 +101,7 @@ export function resolveAllNeonConnectionConfigs() {
       if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
         continue;
       }
-      if (isDeadSupabaseHost(parsed.hostname)) {
+      if (isRetiredHost(parsed.hostname)) {
         continue;
       }
       seenUrls.add(clean);
@@ -215,6 +214,14 @@ const DESIRED_ORDER_COLUMNS = [
   ['registration_data', 'JSONB'],
   ['stamp_data', 'JSONB'],
   ['structured_blocks', 'JSONB'],
+  ['data_hash', 'TEXT'],
+  ['format_status', 'TEXT'],
+  ['format_error', 'TEXT'],
+  ['format_attempts', 'INTEGER DEFAULT 0'],
+  ['format_next_retry_at', 'TIMESTAMPTZ'],
+  ['formatted_doc', 'JSONB'],
+  ['canonical_attachments', 'JSONB'],
+  ['canonical_esign', 'JSONB'],
   ['raw_payload', 'JSONB'],
   ['payload', 'JSONB'],
   ['order_data', 'JSONB'],
@@ -1017,6 +1024,20 @@ export function mapNeonOrderRowToOrder(r) {
     rawPayload: p
   });
 
+  const resolvedFormattedDoc = safeJsonParse(r.formatted_doc) ?? safeJsonParse(p.formattedDoc) ?? null;
+  const resolvedCanonicalAttachments = safeJsonParse(r.canonical_attachments) ?? safeJsonParse(p.canonicalAttachments) ?? undefined;
+  const resolvedCanonicalEsign = safeJsonParse(r.canonical_esign) ?? safeJsonParse(p.canonicalEsign) ?? undefined;
+  const resolvedDataHash = r.data_hash || p.dataHash || undefined;
+  const resolvedFormatStatus = r.format_status || p.formatStatus || undefined;
+  const resolvedFormatError = r.format_error !== undefined && r.format_error !== null ? String(r.format_error) : (p.formatError ?? null);
+  const resolvedFormatAttempts =
+    r.format_attempts !== undefined && r.format_attempts !== null
+      ? Number(r.format_attempts) || 0
+      : (p.formatAttempts !== undefined ? Number(p.formatAttempts) || 0 : undefined);
+  const resolvedFormatNextRetryAt = r.format_next_retry_at
+    ? safeToIso(r.format_next_retry_at, null)
+    : (p.formatNextRetryAt ?? null);
+
   const preliminaryOrder = {
     id: String(resolvedId),
     referenceCode: String(r.reference_code || r.docket_id || p.referenceCode || resolvedId),
@@ -1036,6 +1057,14 @@ export function mapNeonOrderRowToOrder(r) {
     registrationData: rReg || pReg || null,
     stampData: rStamp || pStamp || null,
     esignStatus: p.esignStatus || undefined,
+    ...(resolvedDataHash ? { dataHash: String(resolvedDataHash) } : {}),
+    ...(resolvedFormatStatus ? { formatStatus: String(resolvedFormatStatus) } : {}),
+    ...(resolvedFormatError !== null ? { formatError: resolvedFormatError } : { formatError: null }),
+    ...(resolvedFormatAttempts !== undefined ? { formatAttempts: resolvedFormatAttempts } : {}),
+    ...(resolvedFormatNextRetryAt !== null ? { formatNextRetryAt: resolvedFormatNextRetryAt } : { formatNextRetryAt: null }),
+    ...(resolvedFormattedDoc ? { formattedDoc: resolvedFormattedDoc } : { formattedDoc: null }),
+    ...(resolvedCanonicalAttachments ? { canonicalAttachments: resolvedCanonicalAttachments } : {}),
+    ...(resolvedCanonicalEsign ? { canonicalEsign: resolvedCanonicalEsign } : {}),
     ...(resolvedBlocks ? { structuredBlocks: resolvedBlocks } : {}),
     photoUrl: r.photo_url || p.photoUrl || null,
     mediaUrls: Array.isArray(rMedia) ? rMedia : Array.isArray(pMedia) ? pMedia : [],
@@ -1089,7 +1118,10 @@ function adaptValueForPgColumn(rawVal, colMeta, contextValues) {
     return { value: Boolean(rawVal), cast: '' };
   }
   if (isTs) {
-    return { value: rawVal ? safeToIso(rawVal, contextValues.nowIso) : contextValues.nowIso, cast: '::timestamptz' };
+    if (rawVal === null || rawVal === undefined || rawVal === '') {
+      return { value: colMeta.isNullable ? null : contextValues.nowIso, cast: '::timestamptz' };
+    }
+    return { value: safeToIso(rawVal, contextValues.nowIso), cast: '::timestamptz' };
   }
   if (rawVal === null || rawVal === undefined) {
     return { value: null, cast: '' };
@@ -1200,6 +1232,14 @@ export async function upsertMainDocumentOrderToNeon(fieldMap) {
     registration_data: registrationData,
     stamp_data: stampData,
     structured_blocks: structuredBlocks,
+    data_hash: fieldMap.data_hash !== undefined ? (fieldMap.data_hash ? String(fieldMap.data_hash) : null) : (payload?.dataHash || null),
+    format_status: fieldMap.format_status !== undefined ? (fieldMap.format_status ? String(fieldMap.format_status) : null) : (payload?.formatStatus || null),
+    format_error: fieldMap.format_error !== undefined ? (fieldMap.format_error ? String(fieldMap.format_error) : null) : (payload?.formatError ?? null),
+    format_attempts: fieldMap.format_attempts !== undefined ? (Number(fieldMap.format_attempts) || 0) : (Number(payload?.formatAttempts) || 0),
+    format_next_retry_at: fieldMap.format_next_retry_at !== undefined ? (fieldMap.format_next_retry_at || null) : (payload?.formatNextRetryAt || null),
+    formatted_doc: fieldMap.formatted_doc !== undefined ? (fieldMap.formatted_doc || null) : (payload?.formattedDoc || null),
+    canonical_attachments: fieldMap.canonical_attachments !== undefined ? (fieldMap.canonical_attachments || null) : (payload?.canonicalAttachments || null),
+    canonical_esign: fieldMap.canonical_esign !== undefined ? (fieldMap.canonical_esign || null) : (payload?.canonicalEsign || null),
     raw_payload: rawPayload,
     payload,
     order_data: orderData,
@@ -1283,9 +1323,11 @@ export async function upsertMainDocumentOrderToNeon(fieldMap) {
       for (const entry of updateEntries) {
         params.push(entry.value);
         const idx = params.length;
-        if (['photo_url', 'legal_data', 'registration_data', 'stamp_data', 'structured_blocks'].includes(entry.colName)) {
+        if (['photo_url', 'legal_data', 'registration_data', 'stamp_data', 'structured_blocks', 'canonical_attachments', 'canonical_esign'].includes(entry.colName)) {
           setParts.push(`${entry.colName} = COALESCE($${idx}${entry.cast}, public.orders.${entry.colName})`);
         } else {
+          // NOTE: formatted_doc, format_status, format_error, format_next_retry_at, data_hash are intentionally NOT coalesced
+          // so Edit+Save can explicitly clear stale formatted_doc / format_error to NULL.
           setParts.push(`${entry.colName} = $${idx}${entry.cast}`);
         }
       }
@@ -1315,7 +1357,7 @@ export async function upsertMainDocumentOrderToNeon(fieldMap) {
       const updateClauses = entries
         .filter((e) => e.colName !== 'id' && e.colName !== 'created_at')
         .map((e) => {
-          if (['photo_url', 'legal_data', 'registration_data', 'stamp_data', 'structured_blocks'].includes(e.colName)) {
+          if (['photo_url', 'legal_data', 'registration_data', 'stamp_data', 'structured_blocks', 'canonical_attachments', 'canonical_esign'].includes(e.colName)) {
             return `${e.colName} = COALESCE(EXCLUDED.${e.colName}, public.orders.${e.colName})`;
           }
           return `${e.colName} = EXCLUDED.${e.colName}`;
@@ -1442,10 +1484,41 @@ export async function updateMainDocumentStampInNeon(orderId, orderSnapshot, stam
   if (!poolBundle) return { saved: false, configured: false };
 
   const cleanId = String(orderId).trim();
+  const stampUrl =
+    (typeof stampData?.eStampPaperUrl === 'string' && /^https?:\/\//i.test(stampData.eStampPaperUrl.trim())
+      ? stampData.eStampPaperUrl.trim()
+      : '') ||
+    (typeof stampData?.scanUrl === 'string' && /^https?:\/\//i.test(stampData.scanUrl.trim())
+      ? stampData.scanUrl.trim()
+      : '');
+  const existingCanonical =
+    (orderSnapshot?.canonicalAttachments && typeof orderSnapshot.canonicalAttachments === 'object'
+      ? orderSnapshot.canonicalAttachments
+      : null) ||
+    (orderSnapshot?.rawPayload?.canonicalAttachments && typeof orderSnapshot.rawPayload.canonicalAttachments === 'object'
+      ? orderSnapshot.rawPayload.canonicalAttachments
+      : {});
+  const nextCanonicalAttachments = {
+    ...existingCanonical,
+    ...(stampUrl ? { estampUrl: stampUrl } : {}),
+    ...(typeof stampData?.pdfUrl === 'string' && /^https?:\/\//i.test(stampData.pdfUrl.trim())
+      ? { stampedPdfUrl: stampData.pdfUrl.trim() }
+      : {})
+  };
   const baseRaw =
     orderSnapshot?.rawPayload && typeof orderSnapshot.rawPayload === 'object'
-      ? { ...orderSnapshot.rawPayload, stampData, status: 'confirmed_stamp_attached' }
-      : { ...(orderSnapshot || { id: cleanId }), stampData, status: 'confirmed_stamp_attached' };
+      ? {
+          ...orderSnapshot.rawPayload,
+          stampData,
+          canonicalAttachments: nextCanonicalAttachments,
+          status: 'confirmed_stamp_attached'
+        }
+      : {
+          ...(orderSnapshot || { id: cleanId }),
+          stampData,
+          canonicalAttachments: nextCanonicalAttachments,
+          status: 'confirmed_stamp_attached'
+        };
   const cleanPayload = stripConsentKeysForMainDoc(baseRaw);
   const nowIso = new Date().toISOString();
 
@@ -1462,6 +1535,7 @@ export async function updateMainDocumentStampInNeon(orderId, orderSnapshot, stam
 
     addSet('status', 'confirmed_stamp_attached');
     addSet('stamp_data', toJsonParam(stampData), '::jsonb');
+    addSet('canonical_attachments', toJsonParam(nextCanonicalAttachments), '::jsonb');
     addSet('raw_payload', toJsonParam(cleanPayload, {}), '::jsonb');
     addSet('payload', toJsonParam(cleanPayload, {}), '::jsonb');
     addSet('order_data', toJsonParam(cleanPayload, {}), '::jsonb');
@@ -1479,7 +1553,7 @@ export async function updateMainDocumentStampInNeon(orderId, orderSnapshot, stam
         params
       );
       if (updRes.rowCount && updRes.rowCount > 0) {
-        return { saved: true, configured: true, storage: 'Neon PostgreSQL' };
+        return { saved: true, configured: true, storage: 'Neon PostgreSQL', canonicalAttachments: nextCanonicalAttachments };
       }
     }
 
@@ -1496,14 +1570,21 @@ export async function updateMainDocumentStampInNeon(orderId, orderSnapshot, stam
       stamp_duty_value: Number(orderSnapshot?.stampDutyValue || 0),
       status: 'confirmed_stamp_attached',
       stamp_data: stampData,
+      canonical_attachments: nextCanonicalAttachments,
       legal_data: orderSnapshot?.legalData || null,
       registration_data: orderSnapshot?.registrationData || null,
+      data_hash: orderSnapshot?.dataHash ?? null,
+      format_status: orderSnapshot?.formatStatus ?? null,
+      format_error: orderSnapshot?.formatError ?? null,
+      format_attempts: orderSnapshot?.formatAttempts ?? 0,
+      format_next_retry_at: orderSnapshot?.formatNextRetryAt ?? null,
+      formatted_doc: orderSnapshot?.formattedDoc ?? null,
       raw_payload: cleanPayload,
       payload: cleanPayload,
       order_data: cleanPayload,
       updated_at: nowIso
     });
-    return { saved: Boolean(upsertRes.ok), configured: true, error: upsertRes.error };
+    return { saved: Boolean(upsertRes.ok), configured: true, canonicalAttachments: nextCanonicalAttachments, error: upsertRes.error };
   } catch (err) {
     return {
       saved: false,
@@ -1635,4 +1716,116 @@ export async function deleteMainDocumentOrdersFromNeon({ mode, ids = [] }) {
     error: lastError || { message: 'Neon PostgreSQL delete failed across configured hosts.' }
   };
 }
+
+/**
+ * Fetches a bounded batch of orders whose background Gemini formatting is due for retry.
+ * Used by /api/format-sweep so tab closes/refreshes do not strand pending_retry orders.
+ */
+export async function fetchPendingRetryOrdersFromNeon(limit = 5) {
+  const ready = await ensureMainDocumentTablesReady();
+  if (!ready.ok) {
+    return { ok: false, configured: ready.configured, orders: [], error: ready.error };
+  }
+  const { poolBundle, schemaInfo } = ready;
+  if (!poolBundle || !schemaInfo?.columnsMap?.has('format_status')) {
+    return { ok: true, configured: Boolean(poolBundle), orders: [] };
+  }
+
+  const safeLimit = Math.max(1, Math.min(10, Number(limit) || 5));
+  try {
+    const res = await poolBundle.pool.query(
+      `SELECT *
+       FROM public.orders
+       WHERE format_status = 'pending_retry'
+         AND (format_next_retry_at IS NULL OR format_next_retry_at <= NOW())
+       ORDER BY format_next_retry_at ASC NULLS FIRST, updated_at ASC
+       LIMIT $1;`,
+      [safeLimit]
+    );
+    const orders = (res.rows || []).map((row) => {
+      try {
+        return mapNeonOrderRowToOrder(row);
+      } catch {
+        return null;
+      }
+    }).filter(Boolean);
+    return { ok: true, configured: true, orders };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: true,
+      orders: [],
+      error: { message: redactConnectionCredentials(err?.message || 'Pending retry query failed') }
+    };
+  }
+}
+
+/**
+ * Updates only the formatting state columns + payload mirror without overwriting e-Stamp, e-Sign, or order content.
+ */
+export async function updateOrderFormatStateInNeon(orderId, patch) {
+  const ready = await ensureMainDocumentTablesReady();
+  if (!ready.ok) return { ok: false, configured: ready.configured, error: ready.error };
+  const { poolBundle, schemaInfo } = ready;
+  if (!poolBundle) return { ok: false, configured: false };
+
+  const cleanId = String(orderId || '').trim();
+  if (!cleanId) return { ok: false, configured: true, error: { message: 'orderId required' } };
+
+  const nowIso = new Date().toISOString();
+  const payloadPatch = {
+    ...(patch.dataHash !== undefined ? { dataHash: patch.dataHash } : {}),
+    ...(patch.formatStatus !== undefined ? { formatStatus: patch.formatStatus } : {}),
+    ...(patch.formatError !== undefined ? { formatError: patch.formatError } : {}),
+    ...(patch.formatAttempts !== undefined ? { formatAttempts: patch.formatAttempts } : {}),
+    ...(patch.formatNextRetryAt !== undefined ? { formatNextRetryAt: patch.formatNextRetryAt } : {}),
+    ...(patch.formattedDoc !== undefined ? { formattedDoc: patch.formattedDoc } : {})
+  };
+
+  try {
+    const params = [cleanId];
+    const setClauses = [];
+    const addCol = (col, val, cast = '') => {
+      if (schemaInfo?.columnsMap?.has(col)) {
+        params.push(val);
+        setClauses.push(`${col} = $${params.length}${cast}`);
+      }
+    };
+    if (patch.dataHash !== undefined) addCol('data_hash', patch.dataHash || null);
+    if (patch.formatStatus !== undefined) addCol('format_status', patch.formatStatus || null);
+    if (patch.formatError !== undefined) addCol('format_error', patch.formatError || null);
+    if (patch.formatAttempts !== undefined) addCol('format_attempts', Math.max(0, Number(patch.formatAttempts) || 0));
+    if (patch.formatNextRetryAt !== undefined) addCol('format_next_retry_at', patch.formatNextRetryAt || null, '::timestamptz');
+    if (patch.formattedDoc !== undefined) addCol('formatted_doc', toJsonParam(patch.formattedDoc, null), '::jsonb');
+    addCol('updated_at', nowIso, '::timestamptz');
+
+    if (Object.keys(payloadPatch).length > 0 && schemaInfo?.columnsMap?.has('payload')) {
+      params.push(JSON.stringify(payloadPatch));
+      const idx = params.length;
+      setClauses.push(`payload = COALESCE(payload, '{}'::jsonb) || $${idx}::jsonb`);
+    }
+
+    const whereClauses = [];
+    if (!schemaInfo || schemaInfo.columnsMap.has('id')) whereClauses.push('id::text = $1');
+    if (!schemaInfo || schemaInfo.columnsMap.has('docket_id')) whereClauses.push('docket_id = $1');
+    if (!schemaInfo || schemaInfo.columnsMap.has('reference_code')) whereClauses.push('reference_code = $1');
+
+    if (setClauses.length === 0 || whereClauses.length === 0) {
+      return { ok: false, configured: true, error: { message: 'No updatable columns found on public.orders' } };
+    }
+
+    await poolBundle.pool.query(
+      `UPDATE public.orders SET ${setClauses.join(', ')} WHERE ${whereClauses.join(' OR ')};`,
+      params
+    );
+    return { ok: true, configured: true };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: true,
+      error: { message: redactConnectionCredentials(err?.message || 'Format state update failed') }
+    };
+  }
+}
+
 

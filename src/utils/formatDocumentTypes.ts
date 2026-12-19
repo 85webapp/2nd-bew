@@ -611,3 +611,142 @@ export function clearCachedFormattedDocument(orderId: string): void {
     // Ignore storage issues
   }
 }
+
+/**
+ * Bounded exponential backoff schedule for background auto-format retries
+ * (never an infinite loop). Max 5 retry attempts: 2s, 4s, 8s, 15s, 30s.
+ */
+export const BACKGROUND_RETRY_DELAYS_MS = [2000, 4000, 8000, 15000, 30000] as const;
+
+export function toFormattedDocSnapshot(doc: FormattedLegalA4Document): NonNullable<Order['formattedDoc']> {
+  return {
+    forHash: doc.payloadHash,
+    source: 'gemini',
+    model: doc.model,
+    formattedAt: doc.formattedAt,
+    sections: {
+      header: doc.header,
+      partyBlocks: doc.partyBlocks,
+      clauses: doc.clauses,
+      scheduleItems: doc.scheduleItems,
+      executionBlocks: doc.executionBlocks
+    }
+  };
+}
+
+export function fromFormattedDocSnapshot(snapshot: Order['formattedDoc']): FormattedLegalA4Document | null {
+  if (!snapshot || snapshot.source !== 'gemini' || !snapshot.forHash || !snapshot.sections) return null;
+  const s = snapshot.sections;
+  if (!s.header || !Array.isArray(s.clauses) || !Array.isArray(s.partyBlocks) || !s.executionBlocks) {
+    return null;
+  }
+  return {
+    success: true,
+    source: 'gemini',
+    model: snapshot.model || 'gemini-4-hydrogen',
+    payloadHash: snapshot.forHash,
+    formattedAt: snapshot.formattedAt || new Date().toISOString(),
+    header: s.header,
+    partyBlocks: s.partyBlocks,
+    clauses: s.clauses,
+    scheduleItems: Array.isArray(s.scheduleItems) ? s.scheduleItems : [],
+    executionBlocks: s.executionBlocks
+  };
+}
+
+function stripRawBase64Uri(val?: string): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('data:') && trimmed.length > 64_000) return undefined;
+  return trimmed;
+}
+
+export function buildCanonicalAttachmentsAndEsign(order: Order): {
+  canonicalAttachments: NonNullable<Order['canonicalAttachments']>;
+  canonicalEsign?: NonNullable<Order['canonicalEsign']>;
+} {
+  const estampUrl =
+    stripRawBase64Uri(order.stampData?.scanUrl) ||
+    stripRawBase64Uri(order.stampData?.eStampPaperUrl) ||
+    stripRawBase64Uri(order.stampData?.pdfUrl);
+  const signedPdfUrl =
+    stripRawBase64Uri(order.esignStatus?.signedPdfArchivedUrl) ||
+    stripRawBase64Uri(order.esignStatus?.signedPdfUrl);
+  const files = Array.isArray(order.uploadedFiles)
+    ? order.uploadedFiles
+        .filter((f) => f && typeof f.url === 'string' && !f.url.startsWith('data:'))
+        .map((f) => ({
+          name: f.name,
+          url: f.url,
+          kind: f.kind,
+          ...(f.mimeType ? { mimeType: f.mimeType } : {})
+        }))
+    : undefined;
+
+  const canonicalAttachments: NonNullable<Order['canonicalAttachments']> = {
+    ...(estampUrl ? { estampUrl } : {}),
+    ...(signedPdfUrl ? { signedPdfUrl } : {}),
+    ...(files && files.length > 0 ? { files } : {})
+  };
+
+  const canonicalEsign = order.esignStatus
+    ? {
+        ...(order.esignStatus.status ? { status: order.esignStatus.status } : {}),
+        ...(order.esignStatus.requestId || order.esignStatus.transactionId
+          ? { referenceId: order.esignStatus.requestId || order.esignStatus.transactionId }
+          : {}),
+        ...(order.esignStatus.completedAt ? { completedAt: order.esignStatus.completedAt } : {})
+      }
+    : undefined;
+
+  return { canonicalAttachments, ...(canonicalEsign ? { canonicalEsign } : {}) };
+}
+
+/**
+ * Strips raw base64 PDF/image blobs and encrypted ciphertext from order JSON
+ * before persisting to DB or localStorage. Fixes the previous no-op fallback
+ * (`stripBigUri(val) || val`).
+ */
+export function sanitizeOrderForStorage(order: Order): Order {
+  const { canonicalAttachments, canonicalEsign } = buildCanonicalAttachmentsAndEsign(order);
+  const cleanEsign = order.esignStatus
+    ? (() => {
+        const { signedPdfBackupBase64: _dropB64, ...restEsign } = order.esignStatus;
+        return restEsign;
+      })()
+    : order.esignStatus;
+
+  const cleanStamp = order.stampData
+    ? {
+        ...order.stampData,
+        ...(order.stampData.scanUrl !== undefined ? { scanUrl: stripRawBase64Uri(order.stampData.scanUrl) } : {}),
+        ...(order.stampData.eStampPaperUrl !== undefined ? { eStampPaperUrl: stripRawBase64Uri(order.stampData.eStampPaperUrl) } : {}),
+        ...(order.stampData.pdfUrl !== undefined ? { pdfUrl: stripRawBase64Uri(order.stampData.pdfUrl) } : {})
+      }
+    : order.stampData;
+
+  const cleanRawPayload =
+    order.rawPayload && typeof order.rawPayload === 'object'
+      ? (() => {
+          const { originalReceivedPayload: _dropDup, ...restRaw } = order.rawPayload;
+          return restRaw;
+        })()
+      : order.rawPayload;
+
+  const cleanOrder: Order = {
+    ...order,
+    ...(cleanEsign !== undefined ? { esignStatus: cleanEsign } : {}),
+    ...(cleanStamp !== undefined ? { stampData: cleanStamp } : {}),
+    ...(cleanRawPayload !== undefined ? { rawPayload: cleanRawPayload } : {}),
+    canonicalAttachments,
+    ...(canonicalEsign ? { canonicalEsign } : {})
+  };
+
+  if (order.status !== 'pending_decryption' && cleanOrder.encryptedPayload) {
+    delete cleanOrder.encryptedPayload;
+  }
+
+  return cleanOrder;
+}
+

@@ -8,8 +8,8 @@
 
 import {
   extractAndSeparateConsentProof,
-  saveConsentProofToSecondSupabase,
-  fetchConsentProofsFromSecondSupabase,
+  saveConsentProofToNeonDb,
+  fetchConsentProofsFromNeonDb,
   filterConsentProofs,
   isNeonProofConfigured
 } from './_consentProof.js';
@@ -31,7 +31,7 @@ export default async function handler(req, res) {
   if (req.method === 'GET') {
     const q = String(req.query?.q || req.query?.search || '').trim();
     const neonProofReady = isNeonProofConfigured();
-    const { records, configured, error } = await fetchConsentProofsFromSecondSupabase();
+    const { records, configured, error } = await fetchConsentProofsFromNeonDb();
     const filtered = filterConsentProofs(records, q);
 
     return res.status(200).json({
@@ -58,13 +58,12 @@ export default async function handler(req, res) {
         return res.status(400).json({ success: false, error: 'Valid consentProof data is required' });
       }
 
-      const saveRes = await saveConsentProofToSecondSupabase(consentProof);
+      const saveRes = await saveConsentProofToNeonDb(consentProof);
       return res.status(200).json({
         success: true,
         storage: 'Neon PostgreSQL (PROOF_DATABASE_URL)',
         proof: consentProof,
         savedToProofDb: saveRes.saved,
-        savedToSecondSupabase: saveRes.saved,
         recordHash: saveRes.recordHash || consentProof.recordHash,
         error: saveRes.error || null
       });

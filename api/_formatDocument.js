@@ -5,29 +5,50 @@
  * - Express dev/prod server: /server.ts
  *
  * Prefix `_` prevents Vercel from exposing this module as a public route.
- * - Strictly reads process.env.GEMINI_API_KEY on the server
+ * - Strictly reads process.env.GEMINI_API_KEY (key 1), GEMINI_API_KEY_2 (key 2), and GEMINI_API_KEY_3 (key 3) on the server
  * - Uses @google/genai Interactions API (ai.interactions.create) with gemini-4-hydrogen
- * - Returns structured JSON: { success: true, source: "gemini", model, payloadHash, formattedAt, header, partyBlocks, clauses, scheduleItems, executionBlocks }
- * - ZERO silent fallback: returns clear non-200 error codes with model name on any failure
+ * - Returns structured JSON: { success: true, source: "gemini", model, keyIndex, keysConfigured, attempts, payloadHash, formattedAt, header, partyBlocks, clauses, scheduleItems, executionBlocks }
+ * - ZERO silent fallback: returns clear non-200 error codes with model name & keyIndex on any failure
  */
 
 import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 
 export const FORMAT_MODEL_NAME = 'gemini-4-hydrogen';
-const REQUEST_TIMEOUT_MS = 35000;
+const MAX_TOTAL_ATTEMPTS = 3;
+const TOTAL_DEADLINE_MS = 45000;
+const PER_ATTEMPT_TIMEOUT_MS = 18000;
+const MIN_ATTEMPT_BUDGET_MS = 4000;
 const MAX_PAYLOAD_BYTES = 250 * 1024;
 const HASH_SCHEMA_VERSION = 2;
 
-let cachedAi = null;
-let cachedApiKey = '';
+// Keyed by API key string in memory only; never logged or exposed in responses.
+const cachedClients = new Map();
 
-function getServerGeminiClient() {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey) return null;
-  if (!cachedAi || cachedApiKey !== apiKey) {
-    cachedApiKey = apiKey;
-    cachedAi = new GoogleGenAI({
+function resolveConfiguredGeminiKeys() {
+  const candidates = [
+    { keyIndex: 1, apiKey: (process.env.GEMINI_API_KEY || '').trim() },
+    { keyIndex: 2, apiKey: (process.env.GEMINI_API_KEY_2 || '').trim() },
+    { keyIndex: 3, apiKey: (process.env.GEMINI_API_KEY_3 || '').trim() }
+  ];
+  const seen = new Set();
+  const configured = [];
+  for (const entry of candidates) {
+    if (!entry.apiKey || seen.has(entry.apiKey)) continue;
+    seen.add(entry.apiKey);
+    configured.push(entry);
+  }
+  return configured;
+}
+
+export function getConfiguredGeminiKeyCount() {
+  return resolveConfiguredGeminiKeys().length;
+}
+
+function getGeminiClientForKey(apiKey) {
+  let client = cachedClients.get(apiKey);
+  if (!client) {
+    client = new GoogleGenAI({
       apiKey,
       httpOptions: {
         headers: {
@@ -35,8 +56,9 @@ function getServerGeminiClient() {
         }
       }
     });
+    cachedClients.set(apiKey, client);
   }
-  return cachedAi;
+  return client;
 }
 
 /**
@@ -464,15 +486,80 @@ export function validateAndSanitizeFormattedOutput(parsed, input) {
   };
 }
 
+const SERVER_RETRY_DELAYS_MS = [1000, 2000]; // Max 2 retries (3 total attempts) on 503/429/transient errors
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function classifyGeminiError(err) {
+  const msg = String(err?.message || 'Gemini API call failed.');
+  const statusNum = Number(err?.status || err?.statusCode || 0);
+  if (err?.code === 'TIMEOUT' || /timed?\s*out/i.test(msg)) {
+    return { httpStatus: 504, errorCode: 'TIMEOUT', retryable: true, error: msg };
+  }
+  if (statusNum === 503 || /UNAVAILABLE|overloaded|high demand|service unavailable/i.test(msg)) {
+    return {
+      httpStatus: 503,
+      errorCode: 'SERVICE_OVERLOADED',
+      retryable: true,
+      error: `Gemini (${FORMAT_MODEL_NAME}) overloaded / unavailable (HTTP ${statusNum || 503}): ${msg}`
+    };
+  }
+  if (statusNum === 429 || /RESOURCE_EXHAUSTED|quota|rate\s*limit/i.test(msg)) {
+    return {
+      httpStatus: 429,
+      errorCode: 'RATE_LIMITED',
+      retryable: true,
+      error: `Gemini (${FORMAT_MODEL_NAME}) rate limit / quota exceeded (HTTP ${statusNum || 429}): ${msg}`
+    };
+  }
+  if (statusNum === 404 || /MODEL_NOT_FOUND|not found/i.test(msg)) {
+    return {
+      httpStatus: 502,
+      errorCode: 'MODEL_NOT_FOUND',
+      retryable: false,
+      error: `Gemini model "${FORMAT_MODEL_NAME}" was rejected/not found upstream (HTTP ${statusNum || 404}): ${msg}`
+    };
+  }
+  if (statusNum === 401 || statusNum === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(msg)) {
+    return {
+      httpStatus: 502,
+      errorCode: 'AUTH_ERROR',
+      retryable: false,
+      error: `Gemini API key rejected upstream for model "${FORMAT_MODEL_NAME}" (HTTP ${statusNum || 401}): ${msg}`
+    };
+  }
+  if (statusNum === 400 || /INVALID_ARGUMENT/i.test(msg)) {
+    return {
+      httpStatus: 400,
+      errorCode: 'BAD_REQUEST',
+      retryable: false,
+      error: `Gemini (${FORMAT_MODEL_NAME}) rejected request (HTTP ${statusNum || 400}): ${msg}`
+    };
+  }
+  const isNetworkTransient = /ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|network/i.test(msg) || statusNum === 502 || statusNum === 504;
+  return {
+    httpStatus: statusNum >= 400 && statusNum < 600 ? statusNum : 502,
+    errorCode: 'UPSTREAM_ERROR',
+    retryable: isNetworkTransient,
+    error: `Gemini (${FORMAT_MODEL_NAME}) upstream error${statusNum ? ` (HTTP ${statusNum})` : ''}: ${msg}`
+  };
+}
+
 export async function formatLegalDocumentWithGemini(rawInput) {
-  const ai = getServerGeminiClient();
-  if (!ai) {
+  const configuredKeys = resolveConfiguredGeminiKeys();
+  if (configuredKeys.length === 0) {
     return {
       ok: false,
       httpStatus: 503,
       errorCode: 'MISSING_API_KEY',
       model: FORMAT_MODEL_NAME,
-      error: 'GEMINI_API_KEY is not configured in the server environment.'
+      keyIndex: null,
+      keysConfigured: 0,
+      attempts: 0,
+      retryable: false,
+      error: 'No Gemini API key configured (expected GEMINI_API_KEY, and optional GEMINI_API_KEY_2 / GEMINI_API_KEY_3).'
     };
   }
 
@@ -482,6 +569,8 @@ export async function formatLegalDocumentWithGemini(rawInput) {
       httpStatus: 400,
       errorCode: 'INVALID_INPUT',
       model: FORMAT_MODEL_NAME,
+      attempts: 0,
+      retryable: false,
       error: 'Request body must be a JSON object containing decrypted form data.'
     };
   }
@@ -493,6 +582,8 @@ export async function formatLegalDocumentWithGemini(rawInput) {
       httpStatus: 413,
       errorCode: 'PAYLOAD_TOO_LARGE',
       model: FORMAT_MODEL_NAME,
+      attempts: 0,
+      retryable: false,
       error: `Payload exceeds maximum supported size (${Math.round(MAX_PAYLOAD_BYTES / 1024)} KB).`
     };
   }
@@ -504,6 +595,8 @@ export async function formatLegalDocumentWithGemini(rawInput) {
       httpStatus: 400,
       errorCode: 'INVALID_INPUT',
       model: FORMAT_MODEL_NAME,
+      attempts: 0,
+      retryable: false,
       error: 'At least docType and non-empty parties, fields, or customNotes are required.'
     };
   }
@@ -516,70 +609,132 @@ export async function formatLegalDocumentWithGemini(rawInput) {
 
   const userPrompt = `Format the following decrypted legal submission into a complete, error-free, court-ready Indian A4 legal document JSON payload.\n\nDecrypted Submission Data:\n${JSON.stringify(sanitized, null, 2)}`;
 
-  let timer;
-  let interaction;
-  try {
-    const apiPromise = ai.interactions.create({
-      model: FORMAT_MODEL_NAME,
-      input: userPrompt,
-      system_instruction: ADVOCATE_SYSTEM_INSTRUCTION,
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: RESPONSE_SCHEMA
+  const maxAttempts = MAX_TOTAL_ATTEMPTS; // Strictly bounded: at most 3 attempts total across configured keys
+  const deadlineAt = Date.now() + TOTAL_DEADLINE_MS;
+  const quotaExhaustedKeyIndexes = new Set();
+  let interaction = null;
+  let attemptsUsed = 0;
+  let keyCursor = 0;
+  let lastKeyIndex = configuredKeys[0].keyIndex;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const activeKey = configuredKeys[keyCursor];
+    lastKeyIndex = activeKey.keyIndex;
+    const ai = getGeminiClientForKey(activeKey.apiKey);
+
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs < MIN_ATTEMPT_BUDGET_MS) {
+      return {
+        ok: false,
+        httpStatus: 504,
+        errorCode: 'TIMEOUT',
+        model: FORMAT_MODEL_NAME,
+        keyIndex: lastKeyIndex,
+        keysConfigured: configuredKeys.length,
+        attempts: attemptsUsed,
+        retryable: true,
+        error: `Gemini (${FORMAT_MODEL_NAME}) exceeded server deadline budget (${TOTAL_DEADLINE_MS}ms) before attempt ${attempt} (key ${lastKeyIndex}).`
+      };
+    }
+
+    const attemptTimeoutMs = Math.max(MIN_ATTEMPT_BUDGET_MS, Math.min(PER_ATTEMPT_TIMEOUT_MS, remainingMs - 1000));
+    attemptsUsed = attempt;
+    let timer;
+    try {
+      const apiPromise = ai.interactions.create({
+        model: FORMAT_MODEL_NAME,
+        input: userPrompt,
+        system_instruction: ADVOCATE_SYSTEM_INSTRUCTION,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: RESPONSE_SCHEMA
+        }
+      });
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(`Gemini request (${FORMAT_MODEL_NAME}) timed out after ${attemptTimeoutMs}ms on attempt ${attempt} (key ${activeKey.keyIndex}).`);
+          err.code = 'TIMEOUT';
+          reject(err);
+        }, attemptTimeoutMs);
+      });
+      interaction = await Promise.race([apiPromise, timeoutPromise]);
+      console.log('[POST /api/format-document] Success:', {
+        attempt,
+        maxAttempts,
+        keyIndex: activeKey.keyIndex,
+        keysConfigured: configuredKeys.length,
+        model: FORMAT_MODEL_NAME
+      });
+      break; // Succeeded!
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      const isQuotaOrOverload = classified.httpStatus === 429 || classified.httpStatus === 503;
+      const isRetryableError = isQuotaOrOverload || classified.retryable;
+
+      if (classified.httpStatus === 429) {
+        quotaExhaustedKeyIndexes.add(activeKey.keyIndex);
       }
-    });
-    const timeoutPromise = new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        const err = new Error(`Gemini request (${FORMAT_MODEL_NAME}) timed out after ${REQUEST_TIMEOUT_MS}ms.`);
-        err.code = 'TIMEOUT';
-        reject(err);
-      }, REQUEST_TIMEOUT_MS);
-    });
-    interaction = await Promise.race([apiPromise, timeoutPromise]);
-  } catch (err) {
-    const msg = String(err?.message || 'Gemini API call failed.');
-    const statusNum = Number(err?.status || err?.statusCode || 0);
-    if (err?.code === 'TIMEOUT' || /timed?\s*out/i.test(msg)) {
-      return { ok: false, httpStatus: 504, errorCode: 'TIMEOUT', model: FORMAT_MODEL_NAME, error: msg };
-    }
-    if (statusNum === 429 || /RESOURCE_EXHAUSTED|quota|rate\s*limit/i.test(msg)) {
-      return {
-        ok: false,
-        httpStatus: 429,
-        errorCode: 'RATE_LIMITED',
+
+      // Select next configured key (preferring keys not already known to be quota-exhausted).
+      let nextCursor = -1;
+      if (configuredKeys.length > 1) {
+        for (let offset = 1; offset < configuredKeys.length; offset++) {
+          const candidateIdx = (keyCursor + offset) % configuredKeys.length;
+          if (!quotaExhaustedKeyIndexes.has(configuredKeys[candidateIdx].keyIndex)) {
+            nextCursor = candidateIdx;
+            break;
+          }
+        }
+      } else if (!quotaExhaustedKeyIndexes.has(activeKey.keyIndex) || attempt === 1) {
+        // Single key mode: allow bounded transient retry (max 3 total attempts)
+        nextCursor = 0;
+      }
+
+      const retryDelayMs = SERVER_RETRY_DELAYS_MS[attempt - 1] ?? 0;
+      const budgetLeftAfterWait = deadlineAt - Date.now() - retryDelayMs;
+      const canRetryWithinBudget = budgetLeftAfterWait >= MIN_ATTEMPT_BUDGET_MS;
+      const shouldRetry =
+        attempt < maxAttempts &&
+        nextCursor !== -1 &&
+        canRetryWithinBudget &&
+        isRetryableError;
+
+      console.warn('[POST /api/format-document] Attempt failed:', {
+        attempt,
+        maxAttempts,
+        keyIndex: activeKey.keyIndex,
+        nextKeyIndex: shouldRetry ? configuredKeys[nextCursor].keyIndex : null,
+        keysConfigured: configuredKeys.length,
+        attemptTimeoutMs,
+        remainingMs: Math.max(0, deadlineAt - Date.now()),
+        willRetry: shouldRetry,
         model: FORMAT_MODEL_NAME,
-        error: `Gemini (${FORMAT_MODEL_NAME}) rate limit / quota exceeded: ${msg}`
-      };
+        httpStatus: classified.httpStatus,
+        errorCode: classified.errorCode,
+        error: classified.error
+      });
+
+      if (!shouldRetry) {
+        return {
+          ok: false,
+          httpStatus: classified.httpStatus,
+          errorCode: classified.errorCode,
+          model: FORMAT_MODEL_NAME,
+          keyIndex: activeKey.keyIndex,
+          keysConfigured: configuredKeys.length,
+          attempts: attemptsUsed,
+          retryable: classified.retryable,
+          error: classified.error
+        };
+      }
+
+      keyCursor = nextCursor;
+      await sleep(retryDelayMs);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    if (statusNum === 404 || /MODEL_NOT_FOUND|not found/i.test(msg)) {
-      return {
-        ok: false,
-        httpStatus: 502,
-        errorCode: 'MODEL_NOT_FOUND',
-        model: FORMAT_MODEL_NAME,
-        error: `Gemini model "${FORMAT_MODEL_NAME}" was rejected/not found upstream (HTTP ${statusNum || 404}): ${msg}`
-      };
-    }
-    if (statusNum === 401 || statusNum === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(msg)) {
-      return {
-        ok: false,
-        httpStatus: 502,
-        errorCode: 'AUTH_ERROR',
-        model: FORMAT_MODEL_NAME,
-        error: `Gemini API key rejected upstream for model "${FORMAT_MODEL_NAME}": ${msg}`
-      };
-    }
-    return {
-      ok: false,
-      httpStatus: 502,
-      errorCode: 'UPSTREAM_ERROR',
-      model: FORMAT_MODEL_NAME,
-      error: `Gemini (${FORMAT_MODEL_NAME}) upstream error${statusNum ? ` (HTTP ${statusNum})` : ''}: ${msg}`
-    };
-  } finally {
-    if (timer) clearTimeout(timer);
   }
 
   const rawText = String(interaction?.output_text ?? '').trim();
@@ -589,6 +744,10 @@ export async function formatLegalDocumentWithGemini(rawInput) {
       httpStatus: 502,
       errorCode: 'INVALID_AI_RESPONSE',
       model: FORMAT_MODEL_NAME,
+      keyIndex: lastKeyIndex,
+      keysConfigured: configuredKeys.length,
+      attempts: attemptsUsed,
+      retryable: true,
       error: `Gemini (${FORMAT_MODEL_NAME}) returned an empty response body.`
     };
   }
@@ -606,6 +765,10 @@ export async function formatLegalDocumentWithGemini(rawInput) {
       httpStatus: 502,
       errorCode: 'INVALID_AI_RESPONSE',
       model: FORMAT_MODEL_NAME,
+      keyIndex: lastKeyIndex,
+      keysConfigured: configuredKeys.length,
+      attempts: attemptsUsed,
+      retryable: true,
       error: `Gemini (${FORMAT_MODEL_NAME}) returned invalid JSON: ${parseErr?.message || 'parse error'}`
     };
   }
@@ -617,6 +780,10 @@ export async function formatLegalDocumentWithGemini(rawInput) {
       httpStatus: 502,
       errorCode: 'INVALID_AI_RESPONSE',
       model: FORMAT_MODEL_NAME,
+      keyIndex: lastKeyIndex,
+      keysConfigured: configuredKeys.length,
+      attempts: attemptsUsed,
+      retryable: true,
       error: validated.error
     };
   }
@@ -628,6 +795,9 @@ export async function formatLegalDocumentWithGemini(rawInput) {
       success: true,
       source: 'gemini',
       model: FORMAT_MODEL_NAME,
+      keyIndex: lastKeyIndex,
+      keysConfigured: configuredKeys.length,
+      attempts: attemptsUsed,
       payloadHash,
       formattedAt: new Date().toISOString(),
       ...validated.data

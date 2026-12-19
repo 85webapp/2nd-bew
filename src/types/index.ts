@@ -280,6 +280,41 @@ export interface Order {
   state?: string;
   rawPayload?: any;
 
+  // Canonical single-record lifecycle fields (optional for backward compatibility)
+  dataHash?: string;
+  formatStatus?: 'queued' | 'ready' | 'pending_retry' | 'failed';
+  formatError?: string;
+  formatAttempts?: number;
+  formatNextRetryAt?: string;
+  formattedDoc?: {
+    forHash: string;
+    source: 'gemini';
+    model: string;
+    formattedAt: string;
+    sections: {
+      header: any;
+      partyBlocks: any[];
+      clauses: any[];
+      scheduleItems: any[];
+      executionBlocks: any;
+    };
+  } | null;
+  canonicalAttachments?: {
+    estampUrl?: string;
+    signedPdfUrl?: string;
+    files?: Array<{
+      name: string;
+      url: string;
+      mimeType?: string;
+      kind: 'pdf' | 'image' | 'file';
+    }>;
+  };
+  canonicalEsign?: {
+    status?: string;
+    referenceId?: string;
+    completedAt?: string;
+  };
+
   // Webhook / Ingestion metadata
   source: 'Website A' | 'API Direct' | 'URL Parameter' | 'Manual Ingestion' | string;
   signatureVerified: boolean;

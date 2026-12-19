@@ -33,12 +33,20 @@ export default async function handler(req, res) {
         httpStatus: result.httpStatus,
         errorCode: result.errorCode,
         model: result.model,
+        keyIndex: result.keyIndex ?? null,
+        keysConfigured: result.keysConfigured ?? 0,
+        attempts: result.attempts,
+        retryable: result.retryable,
         error: result.error
       });
       return res.status(result.httpStatus).json({
         success: false,
         errorCode: result.errorCode,
         model: result.model,
+        keyIndex: result.keyIndex ?? null,
+        keysConfigured: result.keysConfigured ?? 0,
+        attempts: result.attempts,
+        retryable: Boolean(result.retryable),
         error: result.error
       });
     }

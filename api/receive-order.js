@@ -6,20 +6,16 @@
  * 2. HMAC verification (WEBSITE_SECRET_KEY / SUBMISSION_HMAC_SECRET)
  * 3. Decryption via PRIVATE_KEY / PRIVATE_DECRYPTION_KEY / MASTER_ENCRYPTION_KEY (RSA & AES-256)
  * 4. Logs full decrypted payload to console
- * 5. Introspects Supabase `orders` table schema & inserts without column mismatch errors
- *    (falls back to flexible JSONB `payload` / `order_data` / `raw_payload` and NEVER swallows errors)
+ * 5. Persists Main Document order exclusively to Neon PostgreSQL `public.orders` (never swallows errors)
  * 6. Awaits Telegram notification inside try-catch with console.error logging
  */
 
 import crypto from 'crypto';
 import {
   extractAndSeparateConsentProof,
-  saveConsentProofToSecondSupabase,
+  saveConsentProofToNeonDb,
   isNeonProofConfigured
 } from './_consentProof.js';
-import {
-  insertIntoPrimarySupabaseOrders
-} from './_primarySupabase.js';
 import {
   isNeonMainDocConfigured,
   upsertMainDocumentOrderToNeon
@@ -1026,9 +1022,9 @@ export default async function handler(req, res) {
     const [initialMainDbSettled, proofSettled, aiSettled, photoSettled, filesSettled, tgSettled] = await Promise.allSettled([
       useNeonMainDb
         ? upsertMainDocumentOrderToNeon(initialNormalized.fullFieldMap)
-        : insertIntoPrimarySupabaseOrders(initialNormalized.fullFieldMap, initialNormalized.fallbackFlexibleMap),
+        : Promise.resolve({ ok: false, configured: false, error: { message: 'DATABASE_URL (Neon PostgreSQL) is not configured.' } }),
       consentProof
-        ? saveConsentProofToSecondSupabase(consentProof)
+        ? saveConsentProofToNeonDb(consentProof)
         : Promise.resolve({ saved: false, error: null }),
       isInitialLegalForm && process.env.GEMINI_API_KEY?.trim()
         ? structureLegalDraftWithGemini(decryptedData, { timeoutMs: 5500, singleAttempt: true })
@@ -1106,7 +1102,7 @@ export default async function handler(req, res) {
       try {
         const updateRes = useNeonMainDb
           ? await upsertMainDocumentOrderToNeon(finalNormalized.fullFieldMap)
-          : await insertIntoPrimarySupabaseOrders(finalNormalized.fullFieldMap, finalNormalized.fallbackFlexibleMap);
+          : { ok: false, configured: false, error: { message: 'DATABASE_URL (Neon PostgreSQL) is not configured.' } };
         if (updateRes.ok || !dbResult.ok) {
           dbResult = updateRes;
         }
@@ -1121,15 +1117,15 @@ export default async function handler(req, res) {
 
     const telegramStatus = tgSettled.status === 'fulfilled' ? tgSettled.value : 'Error';
     const mainDbSaved = Boolean(dbResult.ok);
-    const dbBackend = useNeonMainDb ? 'Neon PostgreSQL' : 'Primary Supabase';
-    let supabaseError = null;
+    const dbBackend = 'Neon PostgreSQL';
+    let dbError = null;
 
     if (!dbResult.ok) {
-      supabaseError = dbResult.error || { message: `${dbBackend} insert failed` };
+      dbError = dbResult.error || { message: `${dbBackend} insert failed` };
       if (dbResult.networkError || !dbResult.configured) {
-        console.warn(`[${dbBackend}] Main DB unreachable or unconfigured; returning graceful response:`, supabaseError);
+        console.warn(`[${dbBackend}] Main DB unreachable or unconfigured; returning graceful response:`, dbError);
       } else {
-        console.error(`[${dbBackend}] Main DB insert returned error; returning graceful response:`, supabaseError);
+        console.error(`[${dbBackend}] Main DB insert returned error; returning graceful response:`, dbError);
       }
     } else {
       console.log(`[${dbBackend}] Main Document order saved successfully:`, finalNormalized.orderId);
@@ -1149,9 +1145,9 @@ export default async function handler(req, res) {
       mainDbBackend: dbBackend,
       mainDbSaved,
       rawPayloadSaved: mainDbSaved,
-      supabaseSaved: mainDbSaved,
-      supabaseWarning: !mainDbSaved ? (supabaseError?.message || `${dbBackend} unreachable`) : null,
-      supabaseError,
+      dbSaved: mainDbSaved,
+      dbWarning: !mainDbSaved ? (dbError?.message || `${dbBackend} unreachable`) : null,
+      dbError,
       pdfStored: false,
       telegramNotification: telegramStatus,
       hmacVerified,
