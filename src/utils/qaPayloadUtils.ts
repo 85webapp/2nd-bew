@@ -136,8 +136,18 @@ const STRICT_BUILDER_META_KEYS = new Set([
   'mandatoryfields',
   'completedsteps',
   'currentstep',
-  'stepstatus'
+  'stepstatus',
+  'showstatus',
+  'showstatusbox'
 ]);
+
+function isInternalShowStatusToken(val: unknown): boolean {
+  const s = String(val ?? '').trim();
+  if (!s) return false;
+  const nk = normKey(s);
+  if (nk === 'showstatus' || nk === 'showstatusbox') return true;
+  return /^show\s*status(?:\s*box)?$/i.test(s);
+}
 
 // Metadata keys suppressed ONLY inside recognized field descriptor / section header objects
 const DESCRIPTOR_ONLY_META_KEYS = new Set([
@@ -239,7 +249,9 @@ const SYSTEM_TRANSPORT_KEYS = new Set([
   'mandatoryfields',
   'completedsteps',
   'currentstep',
-  'stepstatus'
+  'stepstatus',
+  'showstatus',
+  'showstatusbox'
 ]);
 
 const PROOF_CONTAINER_KEYS = new Set([
@@ -1291,7 +1303,9 @@ const QA_ORDER_DETAILS_VIEW_REMOVE_KEYS = new Set([
   'subcategory',
   'maincategory',
   'source',
-  'requesttype'
+  'requesttype',
+  'showstatus',
+  'showstatusbox'
 ]);
 
 const QA_RAW_FLAG_KEYS = new Set([
@@ -1729,6 +1743,7 @@ export function normalizeQaDocumentSystematic(
     const isSubmissionOverview = pageNum === null && subNormKey === 'submissionoverview';
     const isTermsSection = subNormKey === 'leasetermsconditions';
     const isSyntheticMirrorSec = hasExplicitPages && pageNum === null && MIRROR_WRAPPER_SUB_KEYS.has(subNormKey);
+    if (isInternalShowStatusToken(sec.title) || isInternalShowStatusToken(normSub)) continue;
 
     let effectiveBucketKey = '__order_details__';
     let effectivePageNum: number | null = pageNum;
@@ -1778,6 +1793,7 @@ export function normalizeQaDocumentSystematic(
       const qNorm = normKey(cleanedQ);
       if (!cleanedQ) continue;
 
+      if (isInternalShowStatusToken(rawKey) || isInternalShowStatusToken(cleanedQ)) continue;
       if (isQaRawFlagQuestion(rawKey, cleanedQ)) continue;
 
       if ((isOrderDetails || isSyntheticMirrorSec) && mode === 'view') {
@@ -2074,21 +2090,29 @@ export function extractOrderQaDocument(
       const savedDoc: QaDocument = {
         title: String(raw.qaDocument.title ?? order.formName ?? ''),
         extractorVersion: savedVersion,
-        sections: raw.qaDocument.sections.map((sec: any, sIdx: number) => ({
-          id: String(sec.id || `section_${sIdx + 1}`),
-          title: String(sec.title ?? ''),
-          items: Array.isArray(sec.items)
-            ? sec.items
-                .filter((it: any) => !isEncryptedStringValue(it?.answer))
-                .map((it: any, iIdx: number) => ({
-                  id: String(it.id || `section_${sIdx + 1}_item_${iIdx + 1}`),
-                  key: it.key !== undefined ? String(it.key) : undefined,
-                  question: String(it.question ?? ''),
-                  answer: String(it.answer ?? ''),
-                  ...(typeof it.isOptional === 'boolean' ? { isOptional: it.isOptional } : {})
-                }))
-            : []
-        }))
+        sections: raw.qaDocument.sections
+          .filter((sec: any) => !isInternalShowStatusToken(sec?.title))
+          .map((sec: any, sIdx: number) => ({
+            id: String(sec.id || `section_${sIdx + 1}`),
+            title: String(sec.title ?? ''),
+            items: Array.isArray(sec.items)
+              ? sec.items
+                  .filter(
+                    (it: any) =>
+                      !isEncryptedStringValue(it?.answer) &&
+                      !isInternalShowStatusToken(it?.key) &&
+                      !isInternalShowStatusToken(it?.question)
+                  )
+                  .map((it: any, iIdx: number) => ({
+                    id: String(it.id || `section_${sIdx + 1}_item_${iIdx + 1}`),
+                    key: it.key !== undefined ? String(it.key) : undefined,
+                    question: String(it.question ?? ''),
+                    answer: String(it.answer ?? ''),
+                    ...(typeof it.isOptional === 'boolean' ? { isOptional: it.isOptional } : {})
+                  }))
+              : []
+          }))
+          .filter((sec: QaSection) => sec.items.length > 0)
       };
       if (mode === 'view') {
         return {
@@ -2184,6 +2208,7 @@ export function buildDirectDataLines(source: any): DirectDataLine[] {
   };
 
   const emitPairOrParagraph = (label: string, val: any, depth: number) => {
+    if (isInternalShowStatusToken(label)) return;
     if (isEncryptedStringValue(val)) return;
     const str = toVerbatimDisplay(val);
     if (str.includes('\n') || str.length > 120) {
@@ -2229,6 +2254,9 @@ export function buildDirectDataLines(source: any): DirectDataLine[] {
         if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
           if (isFieldDescriptorObject(item) || isPureFieldValueWrapper(item)) {
             const { question, answerVal, extraMeaningfulKeys } = pickFieldQuestionAndAnswer(item);
+            if (isInternalShowStatusToken(question) || isInternalShowStatusToken(item.key) || isInternalShowStatusToken(item.name)) {
+              return;
+            }
             const effQ = question || `Item ${idx + 1}`;
             const parsedAns = tryParseJson(answerVal);
             if (parsedAns === null || typeof parsedAns !== 'object') {
@@ -2265,6 +2293,7 @@ export function buildDirectDataLines(source: any): DirectDataLine[] {
             }
           }
           if (itemHeading) {
+            if (isInternalShowStatusToken(itemHeading)) return;
             lines.push({
               type: 'heading',
               text: String(itemHeading),
@@ -2291,6 +2320,14 @@ export function buildDirectDataLines(source: any): DirectDataLine[] {
     if (typeof parsedNode === 'object') {
       if (isFieldDescriptorObject(parsedNode) || isPureFieldValueWrapper(parsedNode)) {
         const { question, answerVal, extraMeaningfulKeys } = pickFieldQuestionAndAnswer(parsedNode as Record<string, any>);
+        if (
+          isInternalShowStatusToken(question) ||
+          isInternalShowStatusToken((parsedNode as Record<string, any>).key) ||
+          isInternalShowStatusToken((parsedNode as Record<string, any>).name) ||
+          isInternalShowStatusToken(labelHint)
+        ) {
+          return;
+        }
         const effectiveLabel = question || labelHint || 'Value';
         const parsedA = tryParseJson(answerVal);
         if (parsedA !== null && typeof parsedA === 'object') {
@@ -2316,6 +2353,7 @@ export function buildDirectDataLines(source: any): DirectDataLine[] {
       for (const [k, rawV] of entries) {
         const nk = normKey(k);
         if (ENCRYPTED_KEY_RE.test(k) || SYSTEM_TRANSPORT_KEYS.has(nk) || STRICT_BUILDER_META_KEYS.has(nk)) continue;
+        if (isInternalShowStatusToken(k)) continue;
         if (nk === 'rawproof') continue;
 
         const v = tryParseJson(rawV);

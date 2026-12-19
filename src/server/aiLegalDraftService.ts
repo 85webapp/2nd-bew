@@ -155,7 +155,8 @@ const AI_SKIP_KEYS = new Set([
   'submittedtimestampiso', 'submittedtimestampist', 'isabove18', 'above18',
   'filled', 'confirmed', 'ticked', 'checked', 'selected', 'optionalfields',
   'requiredfields', 'mandatoryfields', 'fieldschema', 'fieldsmetadata', 'uischema',
-  'qadocument', 'originalreceivedpayload', 'uploadedfiles', 'mediaurls'
+  'qadocument', 'originalreceivedpayload', 'uploadedfiles', 'mediaurls',
+  'showstatus', 'showstatusbox'
 ].map(normKey));
 
 const AI_ROOT_CONSENT_BOX_KEYS = new Set(['checkbox1', 'checkbox2', 'checkbox3', 'checkbox4', 'checkbox5']);

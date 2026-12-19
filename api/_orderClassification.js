@@ -218,6 +218,10 @@ const BASIC_REQUEST_KEYS = new Set(
     'submission_mode',
     'submissionoverview',
     'submission_overview',
+    'showstatus',
+    'show_status',
+    'showstatusbox',
+    'show_status_box',
     'requesttype',
     'request_type',
     'entrytype',
@@ -460,7 +464,7 @@ export function normalizeRegistrationSubCategory(rawSub, textHint = '') {
 }
 
 const EXPLICIT_REG_CATEGORY_RE =
-  /^(registrations?|compliance|filings?(?:\s*(?:&|and)\s*notices?)?|notices?|vehicle\s*insurance|insurance|bank\s*(?:&|and)\s*loans?|website(?:\s*(?:&|and)\s*(?:design|branding))?|tax(?:\s*filings?)?|licenses?)$/i;
+  /^(registrations?(?:\s*(?:&|and)\s*compliance(?:\s*lead)?)?|compliance(?:\s*lead)?|filings?(?:\s*(?:&|and)\s*notices?)?|notices?|vehicle\s*insurance|insurance|bank\s*(?:&|and)\s*loans?|website(?:\s*(?:&|and)\s*(?:design|branding))?|tax(?:\s*filings?)?|licenses?)$/i;
 const EXPLICIT_LEGAL_CATEGORY_RE =
   /^(legal|agreements?(?:\s*(?:&|and)\s*affidavits?)?|affidavits?(?:\s*(?:&|and)\s*legal\s*formats?)?|rent\s*(?:&|and)\s*property|personal\s*(?:&|and)\s*student|student\s*affidavits?|business\s*agreements?|creator\s*(?:&|and)\s*digital|noc)$/i;
 
@@ -560,7 +564,11 @@ export function classifyOrderCategoryAndSubCategory(source = {}) {
     .filter((v) => typeof v === 'string' && v.trim())
     .map((v) => v.trim());
 
-  const hasExplicitRegCategory = payloadCategoryCandidates.some((c) => EXPLICIT_REG_CATEGORY_RE.test(c));
+  const showStatusVal = extractShowStatus(source);
+  const showStatusIsReg = /registration|compliance\s*lead/i.test(showStatusVal);
+
+  const hasExplicitRegCategory =
+    payloadCategoryCandidates.some((c) => EXPLICIT_REG_CATEGORY_RE.test(c)) || showStatusIsReg;
   const hasExplicitLegalCategory = payloadCategoryCandidates.some((c) => EXPLICIT_LEGAL_CATEGORY_RE.test(c));
 
   const requestTypeIsReg =
@@ -696,12 +704,209 @@ function isCallbackRequestLike(order, raw, orig) {
   return false;
 }
 
+const RENT_AGREEMENT_FORCE_FORM_RE = /11(?:th)?\s*month\s*rent|rent(?:al)?\s*agreement/i;
+
+function isShowStatusKey(key) {
+  const nk = normKey(key);
+  return nk === 'showstatus' || nk === 'showstatusbox';
+}
+
+function cleanShowStatusValue(val) {
+  if (typeof val === 'string') {
+    const t = val.trim();
+    if (!t || /^(n\/a|na|none|null|undefined|-+|_+)$/i.test(t)) return '';
+    return t;
+  }
+  if (val && typeof val === 'object' && !Array.isArray(val)) {
+    const inner = val.value ?? val.answer ?? val.text ?? val.status ?? val.label;
+    if (typeof inner === 'string') return cleanShowStatusValue(inner);
+  }
+  return '';
+}
+
+function extractShowStatusFromContainer(node, depth = 0) {
+  if (!node || depth > 2) return '';
+  if (typeof node === 'string') return '';
+
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      if (!item || typeof item !== 'object') continue;
+      const itemKey = item.key ?? item.name ?? item.label ?? item.question ?? item.field ?? item.title ?? item.heading;
+      if (isShowStatusKey(itemKey)) {
+        const directVal = cleanShowStatusValue(item.value ?? item.answer ?? item.text ?? item.status ?? item.content);
+        if (directVal) return directVal;
+      }
+      const nestedVal = extractShowStatusFromContainer(item, depth + 1);
+      if (nestedVal) return nestedVal;
+    }
+    return '';
+  }
+
+  if (typeof node === 'object') {
+    // Direct key lookup first
+    for (const [k, v] of Object.entries(node)) {
+      if (isShowStatusKey(k)) {
+        const directVal = cleanShowStatusValue(v);
+        if (directVal) return directVal;
+      }
+    }
+    // Check descriptive pair shape { key/label/question: 'Show Status', value/answer/text: '...' }
+    const selfKey = node.key ?? node.name ?? node.label ?? node.question ?? node.field ?? node.title ?? node.heading;
+    if (isShowStatusKey(selfKey)) {
+      const directVal = cleanShowStatusValue(node.value ?? node.answer ?? node.text ?? node.status ?? node.content);
+      if (directVal) return directVal;
+    }
+    // Inspect common item arrays within a section / overview / box
+    for (const listKey of ['items', 'fields', 'rows', 'questions', 'entries']) {
+      if (Array.isArray(node[listKey])) {
+        const listVal = extractShowStatusFromContainer(node[listKey], depth + 1);
+        if (listVal) return listVal;
+      }
+    }
+  }
+  return '';
+}
+
+/**
+ * Extracts the internal `showStatus` routing marker sent by Website 1 across:
+ * - top-level (`order`, `rawPayload`, `originalReceivedPayload`)
+ * - `submissionOverview`
+ * - `legalData`
+ * - `Main Document` first section / block (and first section of `sections` / `qaDocument.sections`)
+ */
+export function extractShowStatus(source = {}) {
+  if (!source || typeof source !== 'object') return '';
+  const raw = source?.rawPayload && typeof source.rawPayload === 'object' ? source.rawPayload : {};
+  const orig = raw?.originalReceivedPayload && typeof raw.originalReceivedPayload === 'object'
+    ? raw.originalReceivedPayload
+    : (source?.originalReceivedPayload && typeof source.originalReceivedPayload === 'object' ? source.originalReceivedPayload : {});
+
+  const directSources = [source, raw, orig];
+
+  // 1. Top-level direct properties
+  for (const obj of directSources) {
+    for (const [k, v] of Object.entries(obj)) {
+      if (isShowStatusKey(k)) {
+        const found = cleanShowStatusValue(v);
+        if (found) return found;
+      }
+    }
+  }
+
+  // 2. submissionOverview & legalData
+  for (const obj of directSources) {
+    const overview = obj.submissionOverview || obj.submission_overview;
+    if (overview) {
+      const found = extractShowStatusFromContainer(overview);
+      if (found) return found;
+    }
+    const legal = obj.legalData || obj.legal_data;
+    if (legal) {
+      const found = extractShowStatusFromContainer(legal);
+      if (found) return found;
+    }
+  }
+
+  // 3. Main Document first section / block
+  for (const obj of directSources) {
+    const docSections = obj.documentSections;
+    const mainDoc =
+      docSections?.['Main Document'] ||
+      docSections?.mainDocument ||
+      docSections?.['main document'] ||
+      obj.mainDocument ||
+      obj['Main Document'];
+    if (mainDoc && typeof mainDoc === 'object') {
+      const directMain = extractShowStatusFromContainer(mainDoc);
+      if (directMain) return directMain;
+
+      const firstCandidates = [
+        Array.isArray(mainDoc.sections) ? mainDoc.sections[0] : null,
+        Array.isArray(mainDoc.pages) ? mainDoc.pages[0] : null,
+        Array.isArray(mainDoc.structuredBlocks) ? mainDoc.structuredBlocks[0] : null,
+        mainDoc.Blocks && typeof mainDoc.Blocks === 'object' ? Object.values(mainDoc.Blocks)[0] : null,
+        mainDoc.blocks && typeof mainDoc.blocks === 'object' ? Object.values(mainDoc.blocks)[0] : null
+      ].filter(Boolean);
+      for (const first of firstCandidates) {
+        const found = extractShowStatusFromContainer(first);
+        if (found) return found;
+      }
+    }
+
+    const firstSectionCandidates = [
+      Array.isArray(obj.sections) ? obj.sections[0] : null,
+      Array.isArray(obj.qaDocument?.sections) ? obj.qaDocument.sections[0] : null,
+      Array.isArray(obj.structuredBlocks) ? obj.structuredBlocks[0] : null,
+      obj.Blocks && typeof obj.Blocks === 'object' ? Object.values(obj.Blocks)[0] : null,
+      obj.blocks && typeof obj.blocks === 'object' ? Object.values(obj.blocks)[0] : null
+    ].filter(Boolean);
+    for (const first of firstSectionCandidates) {
+      const found = extractShowStatusFromContainer(first);
+      if (found) return found;
+    }
+  }
+
+  return '';
+}
+
 export function classifySubmissionKind(order = {}) {
   const raw = order?.rawPayload || {};
   const orig = raw?.originalReceivedPayload || {};
+  const overview = order.submissionOverview || raw.submissionOverview || orig.submissionOverview || {};
 
   const legalData = order.legalData || {};
   const regData = order.registrationData || {};
+
+  const submissionTitleText = [
+    order.formName,
+    order.docType,
+    order.documentType,
+    order.documentTitle,
+    order.serviceName,
+    order.serviceTitle,
+    order.selectedForm,
+    order.selectedAgreement,
+    order.agreementName,
+    order.title,
+    legalData.documentTitle,
+    legalData.documentType,
+    overview.documentTitle,
+    overview.subCategory,
+    raw.formName,
+    raw.docType,
+    raw.documentType,
+    raw.documentTitle,
+    raw.serviceName,
+    raw.serviceTitle,
+    raw.selectedForm,
+    raw.selectedAgreement,
+    raw.agreementName,
+    raw.title,
+    orig.formName,
+    orig.docType,
+    orig.documentType,
+    orig.documentTitle,
+    orig.serviceName,
+    orig.selectedForm
+  ]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .join(' ');
+
+  // Priority 0: 11th Month Rent Agreement / Rent Agreement ALWAYS routes to Forms
+  if (RENT_AGREEMENT_FORCE_FORM_RE.test(submissionTitleText)) {
+    return 'form';
+  }
+
+  // Priority 1: Explicit internal `showStatus` sent by Website 1
+  const showStatusVal = extractShowStatus(order);
+  if (showStatusVal) {
+    if (/1[\s-]*hour|callback|call\s*back|quick[\s-]*request|^request$/i.test(showStatusVal)) {
+      return 'request';
+    }
+    if (/^form$|full[\s-]*form|complete[\s-]*form|detailed[\s-]*form/i.test(showStatusVal)) {
+      return 'form';
+    }
+  }
 
   // Structural evidence of a Full Form submission ("data jada = form")
   const hasFullFormExplicitFlag =
@@ -805,23 +1010,6 @@ export function classifySubmissionKind(order = {}) {
     (p2 && typeof p2 === 'object' && isFilledVal(p2)) ||
       isFilledVal(raw.buyerName || raw.buyerFullName || raw.purchaserName || raw.secondPartyName || raw.secondParty || raw.tenantName || raw.lesseeName || orig.buyerName || orig.secondPartyName)
   );
-
-  const submissionTitleText = [
-    order.formName,
-    order.documentTitle,
-    order.serviceName,
-    order.title,
-    legalData.documentTitle,
-    raw.formName,
-    raw.documentTitle,
-    raw.serviceName,
-    raw.title,
-    orig.formName,
-    orig.documentTitle,
-    orig.serviceName
-  ]
-    .filter((v) => typeof v === 'string' && v.trim())
-    .join(' ');
 
   const isGadgetSalesAgreementTitle =
     /used\s*phones?.*(?:laptop|gadget|gajist|electronic|sales|agreement)|old\s*phones?.*(?:laptop|gadget|gajist|electronic|sales|agreement)|used\s*electronics?.*(?:gadget|sales|purchase|agreement)|(?:phone|mobile).*laptop.*(?:gadget|gajist|electronic|sales|agreement)|(?:gadget|gajist).*sales.*agreement/i.test(

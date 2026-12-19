@@ -97,6 +97,8 @@ export function isBannedNoiseKey(key: string): boolean {
     nk === 'consentproof' ||
     nk === 'proofofdocument' ||
     nk === 'proofsummary' ||
+    nk === 'showstatus' ||
+    nk === 'showstatusbox' ||
     nk === 'cot_har' ||
     nk.startsWith('cothar')
   ) {
@@ -144,6 +146,9 @@ export function isBannedNoiseText(text: string): boolean {
     return true;
   }
   if (/^page\s*number\s*:\s*\d*$/i.test(s) || /^section\s*title\s*:/i.test(s)) {
+    return true;
+  }
+  if (/^show\s*status(?:\s*box)?\s*:/i.test(s) || /^show\s*status(?:\s*box)?$/i.test(s)) {
     return true;
   }
   return false;

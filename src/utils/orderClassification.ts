@@ -9,6 +9,7 @@ import { Order, OrderCategory, RegistrationSubCategory } from '../types';
 import {
   classifyOrderCategoryAndSubCategory,
   classifySubmissionKind,
+  extractShowStatus,
   normalizeRegistrationSubCategory
 } from '../../api/_orderClassification.js';
 
@@ -31,5 +32,6 @@ export function classifyOrder(order: Partial<Order>): OrderClassificationResult 
 export {
   classifyOrderCategoryAndSubCategory,
   classifySubmissionKind,
+  extractShowStatus,
   normalizeRegistrationSubCategory
 };

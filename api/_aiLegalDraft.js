@@ -131,6 +131,8 @@ function isBannedNoiseKey(key) {
     nk === 'consentproof' ||
     nk === 'proofofdocument' ||
     nk === 'proofsummary' ||
+    nk === 'showstatus' ||
+    nk === 'showstatusbox' ||
     nk === 'cot_har' ||
     nk.startsWith('cothar')
   ) {
@@ -153,6 +155,7 @@ function isBannedNoiseText(text) {
   }
   if (/^order\s*:\s*cot_har_/i.test(s) || /^cot_har_[a-z0-9_-]+$/i.test(s)) return true;
   if (/^page\s*number\s*:\s*\d*$/i.test(s) || /^section\s*title\s*:/i.test(s)) return true;
+  if (/^show\s*status(?:\s*box)?\s*:/i.test(s) || /^show\s*status(?:\s*box)?$/i.test(s)) return true;
   return false;
 }
 
@@ -1391,7 +1394,8 @@ const AI_SKIP_KEYS = new Set([
   'submittedtimestampiso', 'submittedtimestampist', 'isabove18', 'above18',
   'filled', 'confirmed', 'ticked', 'checked', 'selected', 'optionalfields',
   'requiredfields', 'mandatoryfields', 'fieldschema', 'fieldsmetadata', 'uischema',
-  'qadocument', 'originalreceivedpayload', 'uploadedfiles', 'mediaurls'
+  'qadocument', 'originalreceivedpayload', 'uploadedfiles', 'mediaurls',
+  'showstatus', 'showstatusbox'
 ].map(normKey));
 
 const AI_ROOT_CONSENT_BOX_KEYS = new Set(['checkbox1', 'checkbox2', 'checkbox3', 'checkbox4', 'checkbox5']);

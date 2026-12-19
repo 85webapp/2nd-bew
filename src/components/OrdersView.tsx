@@ -17,7 +17,7 @@ import { Order, OrderCategory } from '../types';
 import { formatDateStandard } from '../utils/dateTime';
 import { REQUEST_GROUP_IDS } from '../utils/templates';
 import { extractNestedOrderContext } from '../utils/formFieldExtractor';
-import { classifyOrder } from '../utils/orderClassification';
+import { classifyOrder, extractShowStatus } from '../utils/orderClassification';
 import {
   Search,
   FileText,
@@ -500,8 +500,9 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                 : '');
 
             const isQuickRequest = meta.submissionKind === 'request';
+            const showStatusHint = extractShowStatus(order);
             const is1HourCallback = /1[\s-]*hour(?:s|e)?\s*(?:call|callback|request)|callback/i.test(
-              `${order.formName || ''} ${order.rawPayload?.requestType || ''} ${order.rawPayload?.deliveryType || ''}`
+              `${order.formName || ''} ${order.rawPayload?.requestType || ''} ${order.rawPayload?.deliveryType || ''} ${showStatusHint}`
             );
             const stampDutyAmt = Number(nestedCtx.stampDutyValue || order.stampDutyValue || 0) || 0;
 
