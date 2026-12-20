@@ -17,8 +17,9 @@ import { GoogleGenAI } from '@google/genai';
 export const FORMAT_MODEL_NAME = 'gemini-4-hydrogen';
 const MAX_TOTAL_ATTEMPTS = 3;
 const TOTAL_DEADLINE_MS = 45000;
-const PER_ATTEMPT_TIMEOUT_MS = 18000;
-const MIN_ATTEMPT_BUDGET_MS = 4000;
+const PER_ATTEMPT_TIMEOUT_MS = 12000;
+const MIN_ATTEMPT_BUDGET_MS = 12000;
+const RESPONSE_SAFETY_BUFFER_MS = 1500;
 const MAX_PAYLOAD_BYTES = 250 * 1024;
 const HASH_SCHEMA_VERSION = 2;
 
@@ -486,7 +487,7 @@ export function validateAndSanitizeFormattedOutput(parsed, input) {
   };
 }
 
-const SERVER_RETRY_DELAYS_MS = [1000, 2000]; // Max 2 retries (3 total attempts) on 503/429/transient errors
+const SERVER_RETRY_DELAYS_MS = [800, 1200]; // Fast bounded failover across keys (max 3 total attempts)
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -494,8 +495,15 @@ function sleep(ms) {
 
 function classifyGeminiError(err) {
   const msg = String(err?.message || 'Gemini API call failed.');
+  const errName = String(err?.name || '');
   const statusNum = Number(err?.status || err?.statusCode || 0);
-  if (err?.code === 'TIMEOUT' || /timed?\s*out/i.test(msg)) {
+  if (
+    err?.code === 'TIMEOUT' ||
+    err?.code === 'ETIMEDOUT' ||
+    errName === 'AbortError' ||
+    errName === 'TimeoutError' ||
+    /timed?\s*out|aborted/i.test(msg)
+  ) {
     return { httpStatus: 504, errorCode: 'TIMEOUT', retryable: true, error: msg };
   }
   if (statusNum === 503 || /UNAVAILABLE|overloaded|high demand|service unavailable/i.test(msg)) {
@@ -623,6 +631,7 @@ export async function formatLegalDocumentWithGemini(rawInput) {
     const ai = getGeminiClientForKey(activeKey.apiKey);
 
     const remainingMs = deadlineAt - Date.now();
+    // Never start an attempt without at least a full 12s budget (prevents starved ~4.9s calls).
     if (remainingMs < MIN_ATTEMPT_BUDGET_MS) {
       return {
         ok: false,
@@ -633,31 +642,42 @@ export async function formatLegalDocumentWithGemini(rawInput) {
         keysConfigured: configuredKeys.length,
         attempts: attemptsUsed,
         retryable: true,
-        error: `Gemini (${FORMAT_MODEL_NAME}) exceeded server deadline budget (${TOTAL_DEADLINE_MS}ms) before attempt ${attempt} (key ${lastKeyIndex}).`
+        error: `Gemini (${FORMAT_MODEL_NAME}) stopped failover before attempt ${attempt} (key ${lastKeyIndex}): only ${Math.max(0, remainingMs)}ms left (minimum ${MIN_ATTEMPT_BUDGET_MS}ms required). Saved for retry.`
       };
     }
 
-    const attemptTimeoutMs = Math.max(MIN_ATTEMPT_BUDGET_MS, Math.min(PER_ATTEMPT_TIMEOUT_MS, remainingMs - 1000));
+    const attemptTimeoutMs = Math.min(PER_ATTEMPT_TIMEOUT_MS, Math.max(MIN_ATTEMPT_BUDGET_MS, remainingMs - RESPONSE_SAFETY_BUFFER_MS));
     attemptsUsed = attempt;
     let timer;
     try {
-      const apiPromise = ai.interactions.create({
-        model: FORMAT_MODEL_NAME,
-        input: userPrompt,
-        system_instruction: ADVOCATE_SYSTEM_INSTRUCTION,
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: RESPONSE_SCHEMA
+      // Disable SDK's hidden internal retries (default maxRetries: 4) so 429/503 fail over
+      // cleanly across configured keys within our bounded timeout instead of stalling inside Key 1.
+      const apiPromise = ai.interactions.create(
+        {
+          model: FORMAT_MODEL_NAME,
+          input: userPrompt,
+          system_instruction: ADVOCATE_SYSTEM_INSTRUCTION,
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: RESPONSE_SCHEMA
+          }
+        },
+        {
+          timeout_ms: attemptTimeoutMs,
+          retries: { strategy: 'none' }
         }
-      });
+      );
+      // Prevent unhandled rejection if our outer safety timer settles before the SDK promise.
+      apiPromise.catch(() => {});
+
       const timeoutPromise = new Promise((_, reject) => {
         timer = setTimeout(() => {
           const err = new Error(`Gemini request (${FORMAT_MODEL_NAME}) timed out after ${attemptTimeoutMs}ms on attempt ${attempt} (key ${activeKey.keyIndex}).`);
           err.code = 'TIMEOUT';
           reject(err);
-        }, attemptTimeoutMs);
+        }, attemptTimeoutMs + 500);
       });
       interaction = await Promise.race([apiPromise, timeoutPromise]);
       console.log('[POST /api/format-document] Success:', {
@@ -665,13 +685,15 @@ export async function formatLegalDocumentWithGemini(rawInput) {
         maxAttempts,
         keyIndex: activeKey.keyIndex,
         keysConfigured: configuredKeys.length,
+        attemptTimeoutMs,
         model: FORMAT_MODEL_NAME
       });
       break; // Succeeded!
     } catch (err) {
       const classified = classifyGeminiError(err);
       const isQuotaOrOverload = classified.httpStatus === 429 || classified.httpStatus === 503;
-      const isRetryableError = isQuotaOrOverload || classified.retryable;
+      const isNetworkOrTimeout = classified.httpStatus === 504 || classified.errorCode === 'TIMEOUT' || classified.retryable;
+      const isRetryableError = isQuotaOrOverload || isNetworkOrTimeout;
 
       if (classified.httpStatus === 429) {
         quotaExhaustedKeyIndexes.add(activeKey.keyIndex);
@@ -693,8 +715,9 @@ export async function formatLegalDocumentWithGemini(rawInput) {
       }
 
       const retryDelayMs = SERVER_RETRY_DELAYS_MS[attempt - 1] ?? 0;
-      const budgetLeftAfterWait = deadlineAt - Date.now() - retryDelayMs;
-      const canRetryWithinBudget = budgetLeftAfterWait >= MIN_ATTEMPT_BUDGET_MS;
+      const remainingAfterErrorMs = Math.max(0, deadlineAt - Date.now());
+      const budgetLeftAfterWait = remainingAfterErrorMs - retryDelayMs;
+      const canRetryWithinBudget = budgetLeftAfterWait >= (MIN_ATTEMPT_BUDGET_MS + RESPONSE_SAFETY_BUFFER_MS);
       const shouldRetry =
         attempt < maxAttempts &&
         nextCursor !== -1 &&
@@ -708,7 +731,8 @@ export async function formatLegalDocumentWithGemini(rawInput) {
         nextKeyIndex: shouldRetry ? configuredKeys[nextCursor].keyIndex : null,
         keysConfigured: configuredKeys.length,
         attemptTimeoutMs,
-        remainingMs: Math.max(0, deadlineAt - Date.now()),
+        remainingMs: remainingAfterErrorMs,
+        budgetLeftAfterWait: Math.max(0, budgetLeftAfterWait),
         willRetry: shouldRetry,
         model: FORMAT_MODEL_NAME,
         httpStatus: classified.httpStatus,
@@ -725,7 +749,7 @@ export async function formatLegalDocumentWithGemini(rawInput) {
           keyIndex: activeKey.keyIndex,
           keysConfigured: configuredKeys.length,
           attempts: attemptsUsed,
-          retryable: classified.retryable,
+          retryable: isRetryableError,
           error: classified.error
         };
       }
