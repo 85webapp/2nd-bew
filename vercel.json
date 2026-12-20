@@ -29,6 +29,26 @@
       "destination": "/api/esign?action=download-signed"
     },
     {
+      "source": "/api/orders/delete",
+      "destination": "/api/orders?action=delete"
+    },
+    {
+      "source": "/api/orders/receive",
+      "destination": "/api/receive-order"
+    },
+    {
+      "source": "/api/orders/:id",
+      "destination": "/api/orders?id=:id"
+    },
+    {
+      "source": "/api/proofs/pdf",
+      "destination": "/api/proofs?action=pdf"
+    },
+    {
+      "source": "/api/ai/draft-legal",
+      "destination": "/api/format-document?action=draft-legal"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/$1"
     },
