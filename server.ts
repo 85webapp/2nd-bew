@@ -33,7 +33,10 @@ import {
   isNeonProofConfigured
 } from './src/server/consentProofService.ts';
 import { CURRENT_AI_DRAFT_VERSION, structureLegalDraftWithGemini } from './src/server/aiLegalDraftService.ts';
-import { formatLegalDocumentWithGemini } from './api/_formatDocument.js';
+import {
+  formatLegalDocumentWithGemini,
+  proofreadLegalDocumentWithGemini
+} from './api/_formatDocument.js';
 import formatSweepHandler from './api/format-sweep.js';
 import {
   isNeonMainDocConfigured,
@@ -809,6 +812,39 @@ app.post('/api/format-document', async (req: Request, res: Response) => {
       success: false,
       errorCode: 'INTERNAL_ERROR',
       error: err?.message || 'Unexpected server error while formatting legal document.'
+    });
+  }
+});
+
+// Manual single-key AI Proofread / Copy-Editor Endpoint (keeps raw draft safe on failure)
+app.post('/api/proofread', async (req: Request, res: Response) => {
+  try {
+    const result = await proofreadLegalDocumentWithGemini(req.body);
+    if (!result.ok) {
+      console.error('[POST /api/proofread] Failed:', {
+        httpStatus: result.httpStatus,
+        errorCode: result.errorCode,
+        model: result.model,
+        attempts: result.attempts,
+        retryable: result.retryable,
+        error: result.error
+      });
+      return res.status(result.httpStatus).json({
+        success: false,
+        errorCode: result.errorCode,
+        model: result.model,
+        attempts: result.attempts,
+        retryable: Boolean(result.retryable),
+        error: result.error
+      });
+    }
+    return res.status(200).json(result.data);
+  } catch (err: any) {
+    console.error('[POST /api/proofread] Unhandled error:', err);
+    return res.status(500).json({
+      success: false,
+      errorCode: 'INTERNAL_ERROR',
+      error: err?.message || 'Unexpected server error while proofreading legal document.'
     });
   }
 });

@@ -24,9 +24,7 @@ import {
   buildFormatDocumentRequestFromOrder,
   clearCachedFormattedDocument,
   computeFormatPayloadHash,
-  sanitizeOrderForStorage,
-  setCachedFormattedDocument,
-  toFormattedDocSnapshot
+  sanitizeOrderForStorage
 } from './utils/formatDocumentTypes';
 
 // Components
@@ -452,115 +450,34 @@ export default function App() {
     }
   }, []);
 
-  const runBackgroundFormat = useCallback(
-    async (orderSnapshot: Order, expectedHash: string, attemptIdx = 0) => {
-      if (!orderSnapshot?.id || !isEligibleLegalForm(orderSnapshot)) return;
-      if (formatInFlightHashRef.current.get(orderSnapshot.id) === expectedHash) return;
-
-      const latestNow = latestOrdersRef.current.find((o) => o.id === orderSnapshot.id) || orderSnapshot;
-      if (latestNow.dataHash && latestNow.dataHash !== expectedHash) return;
-      if (latestNow.formattedDoc?.forHash === expectedHash && latestNow.formattedDoc?.source === 'gemini') {
-        return;
-      }
-
-      formatInFlightHashRef.current.set(orderSnapshot.id, expectedHash);
-      try {
-        const reqPayload = buildFormatDocumentRequestFromOrder(latestNow);
-        const res = await fetch('/api/format-document', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(reqPayload)
-        });
-
-        const data = await res.json().catch(() => null);
-        // Abort write if user deleted or edited order while request was in flight
-        const currentAfter = latestOrdersRef.current.find((o) => o.id === orderSnapshot.id);
-        if (currentAfter && currentAfter.dataHash && currentAfter.dataHash !== expectedHash) {
-          return;
-        }
-
-        if (res.ok && data?.success === true && data?.source === 'gemini' && data.header && Array.isArray(data.clauses)) {
-          const verifiedDoc = { ...data, payloadHash: expectedHash };
-          setCachedFormattedDocument(orderSnapshot.id, verifiedDoc);
-          const snapshot = toFormattedDocSnapshot(verifiedDoc);
-          patchOrderStateAndPersist(orderSnapshot.id, (curr) => {
-            if (curr.dataHash && curr.dataHash !== expectedHash) return null;
-            return {
-              ...curr,
-              dataHash: expectedHash,
-              formattedDoc: snapshot,
-              formatStatus: 'ready',
-              formatError: undefined,
-              formatAttempts: attemptIdx + 1,
-              formatNextRetryAt: undefined,
-              updatedAt: new Date().toISOString()
-            };
-          });
-          return;
-        }
-
-        const errMsg = String(data?.error || `HTTP ${res.status} formatting error.`);
-        const serverAttempts = Number(data?.attempts) || (attemptIdx + 1);
-        const isRetryable =
-          Boolean(data?.retryable) || res.status === 503 || res.status === 429 || res.status === 504 || res.status === 502;
-        const keyInfo = data?.keyIndex ? ` [Key ${data.keyIndex}]` : '';
-
-        // Stop immediately after server-side bounded retries (max 3 total across configured keys)
-        // so quota is preserved. Neon stores pending_retry for manual Retry Now or backup cron.
-        patchOrderStateAndPersist(orderSnapshot.id, (curr) => {
-          if (curr.dataHash && curr.dataHash !== expectedHash) return null;
-          return {
-            ...curr,
-            formatStatus: isRetryable ? 'pending_retry' : 'failed',
-            formatError: `[HTTP ${res.status}${data?.errorCode ? ` ${data.errorCode}` : ''}]${keyInfo} ${errMsg}`,
-            formatAttempts: serverAttempts,
-            formatNextRetryAt: undefined
-          };
-        });
-      } catch (err: any) {
-        const errMsg = err?.message || 'Network error calling /api/format-document.';
-        patchOrderStateAndPersist(orderSnapshot.id, (curr) => {
-          if (curr.dataHash && curr.dataHash !== expectedHash) return null;
-          return {
-            ...curr,
-            formatStatus: 'pending_retry',
-            formatError: errMsg,
-            formatAttempts: attemptIdx + 1,
-            formatNextRetryAt: undefined
-          };
-        });
-      } finally {
-        if (formatInFlightHashRef.current.get(orderSnapshot.id) === expectedHash) {
-          formatInFlightHashRef.current.delete(orderSnapshot.id);
-        }
-      }
-    },
-    [patchOrderStateAndPersist]
-  );
-
+  // Manual Proofread Architecture:
+  // Auto-AI formatting on order ingest/decrypt/edit is intentionally disabled.
+  // Orders render an instant deterministic A4 draft (zero AI). Users click "Send to AI" manually.
   const enqueueAutoFormatIfNeeded = useCallback(
     async (order: Order, forceInvalidate = false) => {
       if (!order?.id || !isEligibleLegalForm(order)) return;
       const reqPayload = buildFormatDocumentRequestFromOrder(order);
       const hash = await computeFormatPayloadHash(reqPayload);
-      if (!forceInvalidate && order.formattedDoc?.forHash === hash && order.formattedDoc?.source === 'gemini') {
+      if (!forceInvalidate && order.dataHash === hash) {
         return;
       }
       cancelBackgroundFormat(order.id);
-      if (forceInvalidate || order.formattedDoc?.forHash !== hash) {
+      if (forceInvalidate || (order.formattedDoc?.forHash && order.formattedDoc.forHash !== hash)) {
         clearCachedFormattedDocument(order.id);
       }
-      patchOrderStateAndPersist(order.id, (curr) => ({
-        ...curr,
-        dataHash: hash,
-        formattedDoc: forceInvalidate || curr.formattedDoc?.forHash !== hash ? null : curr.formattedDoc,
-        formatStatus: 'queued',
-        formatError: undefined,
-        formatNextRetryAt: undefined
-      }));
-      void runBackgroundFormat({ ...order, dataHash: hash }, hash, 0);
+      patchOrderStateAndPersist(order.id, (curr) => {
+        const shouldClear = forceInvalidate || (curr.formattedDoc?.forHash && curr.formattedDoc.forHash !== hash);
+        return {
+          ...curr,
+          dataHash: hash,
+          formattedDoc: shouldClear ? null : curr.formattedDoc,
+          formatStatus: shouldClear ? 'ready_raw' : (curr.formattedDoc ? curr.formatStatus : 'ready_raw'),
+          formatError: undefined,
+          formatNextRetryAt: undefined
+        };
+      });
     },
-    [cancelBackgroundFormat, patchOrderStateAndPersist, runBackgroundFormat]
+    [cancelBackgroundFormat, patchOrderStateAndPersist]
   );
 
   // Helper to merge remote orders into state only when actual changes exist & never clobber newer local edits
@@ -1206,6 +1123,13 @@ export default function App() {
               }}
               onUpdateOrder={handleSaveOrder}
               onSendNotification={sendTelegramNotification}
+              onOpenAiMistakes={() => {
+                setViewingOrder(null);
+                setIsSettingsPageOpen(false);
+                setProfileSection('ai_mistakes');
+                setProfileNavTick((t) => t + 1);
+                setIsProfileOpen(true);
+              }}
             />
           ) : (
             <>

@@ -133,6 +133,21 @@ export function isBannedNoiseKey(key: string): boolean {
     nk === 'totalamountpayableinr' ||
     nk === 'billingamount' ||
     nk === 'invoicetotal' ||
+    nk === 'documentcategory' ||
+    nk === 'documentcategoryselected' ||
+    nk === 'doccategory' ||
+    nk === 'stateunionterritory' ||
+    nk === 'stateunionterritoryselected' ||
+    nk === 'stateandunionterritory' ||
+    nk === 'stateandunionterritoryselected' ||
+    nk === 'stateorut' ||
+    nk === 'stateorutselected' ||
+    nk === 'typeofdocument' ||
+    nk === 'typeofdocumentselected' ||
+    nk === 'selectedstate' ||
+    nk === 'selectedstateut' ||
+    nk === 'mandatory' ||
+    nk === 'optional' ||
     nk === 'cot_har' ||
     nk.startsWith('cothar')
   ) {

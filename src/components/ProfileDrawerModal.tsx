@@ -21,7 +21,9 @@ import {
   Clock,
   FileCheck2,
   User,
-  ChevronRight
+  ChevronRight,
+  ChevronDown,
+  AlertTriangle
 } from 'lucide-react';
 
 export type ProfileSection =
@@ -29,7 +31,8 @@ export type ProfileSection =
   | 'confirmed'
   | 'cancelled'
   | 'pending'
-  | 'complete_document';
+  | 'complete_document'
+  | 'ai_mistakes';
 
 interface ProfileDrawerModalProps {
   isOpen: boolean;
@@ -55,6 +58,7 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
   navTick = 0
 }) => {
   const [internalSection, setInternalSection] = useState<ProfileSection>('hub');
+  const [expandedMistakeIds, setExpandedMistakeIds] = useState<Record<string, boolean>>({});
   const activeSection = controlledSection ?? internalSection;
   const setActiveSection = (section: ProfileSection) => {
     if (onSectionChange) {
@@ -80,6 +84,16 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
     (o) => !o.stampData?.verified && o.status !== 'confirmed' && o.status !== 'cancelled'
   );
   const completedDocuments = orders.filter(isOrderCompletedEsign);
+  const aiMistakeOrders = orders.filter((o) => {
+    const mistakes = o.formattedDoc?.proofreadMeta?.remainingMistakes;
+    if (!Array.isArray(mistakes) || mistakes.length === 0) return false;
+    if (o.dataHash && o.formattedDoc?.forHash && o.dataHash !== o.formattedDoc.forHash) return false;
+    return true;
+  });
+
+  const toggleMistakeOrder = (orderId: string) => {
+    setExpandedMistakeIds((prev) => ({ ...prev, [orderId]: !prev[orderId] }));
+  };
 
   // ================= MAIN PROFILE HUB (4 FULL-WIDTH STACKED VERTICAL OPTIONS) =================
   if (activeSection === 'hub') {
@@ -222,6 +236,39 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
             </div>
             <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-emerald-600 group-hover:translate-x-0.5 transition-all shrink-0" />
           </button>
+
+          {/* 5. AI Confirmation Mistakes */}
+          <button
+            type="button"
+            onClick={() => setActiveSection('ai_mistakes')}
+            className="w-full text-left bg-white hover:bg-amber-50/50 border border-slate-200 hover:border-amber-400 rounded-2xl p-5 shadow-xs transition-all flex items-center justify-between gap-4 cursor-pointer group"
+          >
+            <div className="flex items-start gap-4 min-w-0">
+              <div className="w-11 h-11 rounded-xl bg-amber-50 border border-amber-200 text-amber-600 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <h2 className="text-sm sm:text-base font-bold text-slate-900">
+                    AI Confirmation Mistakes
+                  </h2>
+                  <span
+                    className={`text-xs font-mono font-bold px-2.5 py-0.5 rounded-full border ${
+                      aiMistakeOrders.length > 0
+                        ? 'bg-amber-100 text-amber-900 border-amber-300'
+                        : 'bg-slate-100 text-slate-600 border-slate-200'
+                    }`}
+                  >
+                    {aiMistakeOrders.length}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Review orders where AI changed or missed a protected Website 1 detail (Green original vs Yellow AI mismatch).
+                </p>
+              </div>
+            </div>
+            <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-amber-600 group-hover:translate-x-0.5 transition-all shrink-0" />
+          </button>
         </div>
       </div>
     );
@@ -259,6 +306,11 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
       title: 'Pending Orders',
       subtitle: 'Orders where e-Stamp paper is not attached yet',
       count: pendingOrders.length
+    },
+    ai_mistakes: {
+      title: 'AI Confirmation Mistakes',
+      subtitle: 'Compare original Website 1 data (Green) against AI changes (Yellow)',
+      count: aiMistakeOrders.length
     }
   };
 
@@ -465,6 +517,124 @@ export const ProfileDrawerModal: React.FC<ProfileDrawerModalProps> = ({
                       </button>
                     </div>
                   </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {/* ================= SECTION 5: AI CONFIRMATION MISTAKES ================= */}
+      {activeSection === 'ai_mistakes' && (
+        <div className="space-y-3">
+          {aiMistakeOrders.length === 0 ? (
+            <div className="bg-white rounded-2xl border border-gray-200 p-12 text-center">
+              <CheckCircle2 className="w-10 h-10 text-emerald-400 mx-auto mb-2" />
+              <p className="text-sm font-bold text-slate-700">No AI Confirmation Mistakes</p>
+              <p className="text-xs text-slate-500 mt-1">
+                All AI-approved documents match your original Website 1 protected details cleanly.
+              </p>
+            </div>
+          ) : (
+            aiMistakeOrders.map((order) => {
+              const mistakes = order.formattedDoc?.proofreadMeta?.remainingMistakes || [];
+              const isExpanded = Boolean(expandedMistakeIds[order.id]);
+              const dateStd = formatDateStandard(order.createdAt);
+              const p1 = order.legalData?.party1?.fullName || order.clientName;
+
+              return (
+                <div
+                  key={order.id}
+                  className="bg-white rounded-2xl border border-amber-300 shadow-2xs overflow-hidden"
+                >
+                  <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() => toggleMistakeOrder(order.id)}
+                      className="flex items-start gap-3 text-left flex-1 min-w-0 cursor-pointer"
+                    >
+                      <div className="w-8 h-8 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center shrink-0 mt-0.5">
+                        {isExpanded ? (
+                          <ChevronDown className="w-4 h-4" />
+                        ) : (
+                          <ChevronRight className="w-4 h-4" />
+                        )}
+                      </div>
+                      <div className="space-y-1 min-w-0">
+                        <h4 className="text-sm sm:text-base font-black text-slate-900 uppercase truncate">
+                          {order.formName}
+                        </h4>
+                        <div className="font-mono text-xs font-bold text-blue-600">{order.id}</div>
+                        <div className="text-xs text-slate-700">
+                          First Party: <strong>{p1}</strong> • {dateStd}
+                        </div>
+                        <div className="text-xs font-bold text-amber-800 flex items-center gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                          <span>
+                            {mistakes.length} {mistakes.length === 1 ? 'mismatch detected' : 'mismatches detected'} — Click arrow to compare
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => toggleMistakeOrder(order.id)}
+                        className="px-3 py-1.5 rounded-lg text-xs font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 cursor-pointer"
+                      >
+                        {isExpanded ? 'Hide Diff' : 'Compare'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onSelectOrderForView(order)}
+                        className="px-3.5 py-1.5 rounded-lg text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 flex items-center gap-1 cursor-pointer"
+                      >
+                        <span>View</span>
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {isExpanded && (
+                    <div className="border-t border-amber-200 bg-slate-50 p-4 space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-bold uppercase tracking-wide px-1">
+                        <div className="text-emerald-800">Website 1 (Original Correct Data)</div>
+                        <div className="text-amber-900">AI Returned (Mismatch)</div>
+                      </div>
+                      {mistakes.map((m, idx) => (
+                        <div
+                          key={`${order.id}-${m.fieldKey}-${idx}`}
+                          className="rounded-xl border border-slate-200 bg-white p-3 space-y-2"
+                        >
+                          <div className="text-xs font-bold text-slate-800">
+                            {m.label}
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div className="rounded-lg bg-emerald-100 border border-emerald-300 px-3 py-2">
+                              <div className="text-[10px] font-bold uppercase text-emerald-800 mb-0.5">
+                                Website 1
+                              </div>
+                              <div className="text-xs font-bold text-emerald-950 break-words">
+                                {m.originalValue}
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-amber-100 border border-amber-300 px-3 py-2">
+                              <div className="text-[10px] font-bold uppercase text-amber-800 mb-0.5">
+                                AI Output
+                              </div>
+                              <div className="text-xs font-bold text-amber-950 break-words">
+                                {m.aiValue}
+                              </div>
+                            </div>
+                          </div>
+                          {m.reason && (
+                            <p className="text-[11px] text-slate-600">{m.reason}</p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               );
             })

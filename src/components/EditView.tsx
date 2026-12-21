@@ -23,6 +23,7 @@ import {
   toFormattedDocSnapshot,
   FormattedLegalA4Document
 } from '../utils/formatDocumentTypes';
+import { scanAndReconcileFormattedDoc } from '../utils/factScanner';
 import {
   ArrowLeft,
   Check,
@@ -264,24 +265,33 @@ export const EditView: React.FC<EditViewProps> = ({
                 setAiDraftFeedback(null);
                 try {
                   const reqPayload = buildFormatDocumentRequestFromOrder(syncedPreviewOrder);
-                  const res = await fetch('/api/format-document', {
+                  const res = await fetch('/api/proofread', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(reqPayload)
                   });
                   const data = await res.json().catch(() => ({}));
                   if (!res.ok || !data?.success) {
-                    throw new Error(data?.error || `A4 formatting failed (HTTP ${res.status})`);
+                    throw new Error(data?.error || `AI proofread failed (HTTP ${res.status})`);
                   }
-                  const formatted = data as FormattedLegalA4Document;
-                  setCachedFormattedDocument(syncedPreviewOrder.id, formatted);
-                  const snapshot = toFormattedDocSnapshot(formatted);
+                  const rawFormatted = data as FormattedLegalA4Document;
+                  const scan = scanAndReconcileFormattedDoc(syncedPreviewOrder, rawFormatted);
+                  const meta: NonNullable<Order['formattedDoc']>['proofreadMeta'] = {
+                    status: scan.status,
+                    approvedAt: new Date().toISOString(),
+                    autoCorrectedCount: scan.autoCorrectedCount,
+                    autoCorrectedItems: scan.autoCorrectedItems,
+                    remainingMistakes: scan.remainingMistakes,
+                    model: scan.doc.model || 'gemini-4-hydrogen'
+                  };
+                  setCachedFormattedDocument(syncedPreviewOrder.id, scan.doc);
+                  const snapshot = toFormattedDocSnapshot(scan.doc, meta);
 
                   const updatedWithAi: Order = {
                     ...syncedPreviewOrder,
-                    dataHash: formatted.payloadHash,
+                    dataHash: scan.doc.payloadHash,
                     formattedDoc: snapshot,
-                    formatStatus: 'ready',
+                    formatStatus: 'ready_final',
                     formatError: undefined,
                     formatAttempts: (syncedPreviewOrder.formatAttempts || 0) + 1,
                     formatNextRetryAt: undefined,
@@ -290,12 +300,11 @@ export const EditView: React.FC<EditViewProps> = ({
                   setActiveEditingOrder(updatedWithAi);
                   onSaveOrder(updatedWithAi);
                   setAiDraftFeedback({
-                    type: 'success',
-                    text: `Formatted "${
-                      formatted.header?.documentTitle || syncedPreviewOrder.formName
-                    }" via Gemini (${formatted.clauses?.length || 0} clause(s) • ${
-                      formatted.model || 'gemini-4-hydrogen'
-                    }).`
+                    type: scan.remainingMistakes.length === 0 ? 'success' : 'error',
+                    text:
+                      scan.remainingMistakes.length === 0
+                        ? `Approved by AI (${scan.doc.clauses?.length || 0} clause(s) verified against Website 1).`
+                        : `Approved by AI with ${scan.remainingMistakes.length} mistake(s) flagged — check Profile > AI Confirmation Mistakes.`
                   });
                 } catch (err: any) {
                   setAiDraftFeedback({

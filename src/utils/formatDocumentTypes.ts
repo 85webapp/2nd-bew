@@ -618,7 +618,10 @@ export function clearCachedFormattedDocument(orderId: string): void {
  */
 export const BACKGROUND_RETRY_DELAYS_MS = [2000, 4000, 8000, 15000, 30000] as const;
 
-export function toFormattedDocSnapshot(doc: FormattedLegalA4Document): NonNullable<Order['formattedDoc']> {
+export function toFormattedDocSnapshot(
+  doc: FormattedLegalA4Document,
+  proofreadMeta?: NonNullable<Order['formattedDoc']>['proofreadMeta']
+): NonNullable<Order['formattedDoc']> {
   return {
     forHash: doc.payloadHash,
     source: 'gemini',
@@ -630,7 +633,8 @@ export function toFormattedDocSnapshot(doc: FormattedLegalA4Document): NonNullab
       clauses: doc.clauses,
       scheduleItems: doc.scheduleItems,
       executionBlocks: doc.executionBlocks
-    }
+    },
+    ...(proofreadMeta ? { proofreadMeta } : {})
   };
 }
 

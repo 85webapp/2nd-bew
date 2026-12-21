@@ -828,3 +828,201 @@ export async function formatLegalDocumentWithGemini(rawInput) {
     }
   };
 }
+
+const PROOFREAD_SYSTEM_INSTRUCTION = `Role: Strict Indian legal copy-editor & conveyancing counsel. Do NOT rewrite structure, headings, layout, or clauses.
+
+STRICT COPY-EDITING RULES:
+1. PROTECTED FACTS — NEVER CHANGE, DROP, OR INVENT:
+   - Keep ALL person names, middle names, surnames, father/husband names, dates of birth, mobile numbers, email addresses, PAN numbers, Aadhaar numbers, GSTIN/CIN, flat/house numbers, street/road names, landmarks, cities, states, PIN codes, dates (DD/MM/YYYY), rent/deposit/sale amounts, stamp duty values, stamp duty paid by, witness names/details, IDs, IMEI/RC/chassis numbers, and boundaries 100% UNCHANGED (exact spelling & digits).
+   - Never invent missing facts, stamp duty amounts (never invent ₹500), second parties, or witnesses.
+2. ALLOWED IMPROVEMENTS ONLY:
+   - Fix spelling/typos on GENERAL prose and common item/property words (e.g., "Almara"/"Almari" -> "Almirah", "Bad" -> "Bed", "T.V" -> "TV", "5 Day" -> "5 Days", "10 Month" -> "10 Months").
+   - Fix English grammar, capitalization (proper nouns, Title Case headings, sentence-case body, standard acronyms like PAN/GST/NOC/NDA/IMEI/RC), conjunctions, punctuation, spacing, and obvious repeated words.
+   - Polish informal/broken user clauses & Hinglish terms/conditions into formal, clean Indian legal English while keeping every underlying fact/number/name intact.
+   - Remove accidental internal UI/billing text (Total Price, Total Payable Post-Delivery, +₹49 Optional, Submission Kind, Show Status, Document Category, State / Union Territory Selected, Type of Document, Mandatory, Optional, internal IDs, platform indemnity text).
+3. DYNAMIC STRUCTURE:
+   - Build partyBlocks & signatories strictly for the parties present in the input (1 party for affidavits/NOCs/declarations, 2+ for bilateral agreements).
+   - Use consistent party terminology (LANDLORD/LESSOR & TENANT/LESSEE for rent/lease, LICENSOR & LICENSEE for leave & license, SELLER & BUYER for sale, DEPONENT for affidavit, OWNER/ISSUER for NOC, DECLARANT for declaration).
+   - Return ONLY valid JSON matching the requested schema.`;
+
+/**
+ * Single-key, manual-only AI Proofreader (POST /api/proofread).
+ * - Uses ONLY process.env.GEMINI_API_KEY (no 3-key blind failover loop).
+ * - Disables SDK hidden retries so 429/503/504 return cleanly & fast, keeping raw draft safe.
+ * - Accepts optional `previousMistakes` array when user clicks "Resend to AI".
+ */
+export async function proofreadLegalDocumentWithGemini(rawInput) {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    return {
+      ok: false,
+      httpStatus: 503,
+      errorCode: 'MISSING_API_KEY',
+      model: FORMAT_MODEL_NAME,
+      attempts: 0,
+      retryable: false,
+      error: 'GEMINI_API_KEY is not configured on the server.'
+    };
+  }
+
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+    return {
+      ok: false,
+      httpStatus: 400,
+      errorCode: 'INVALID_INPUT',
+      model: FORMAT_MODEL_NAME,
+      attempts: 0,
+      retryable: false,
+      error: 'Request body must be a JSON object.'
+    };
+  }
+
+  const rawByteLen = Buffer.byteLength(JSON.stringify(rawInput), 'utf8');
+  if (rawByteLen > MAX_PAYLOAD_BYTES) {
+    return {
+      ok: false,
+      httpStatus: 413,
+      errorCode: 'PAYLOAD_TOO_LARGE',
+      model: FORMAT_MODEL_NAME,
+      attempts: 0,
+      retryable: false,
+      error: `Payload exceeds maximum supported size (${Math.round(MAX_PAYLOAD_BYTES / 1024)} KB).`
+    };
+  }
+
+  const sanitized = sanitizeInputForPrompt(rawInput);
+  if (!sanitized.docType && sanitized.parties.length === 0 && sanitized.fields.length === 0 && sanitized.customNotes.length === 0) {
+    return {
+      ok: false,
+      httpStatus: 400,
+      errorCode: 'INVALID_INPUT',
+      model: FORMAT_MODEL_NAME,
+      attempts: 0,
+      retryable: false,
+      error: 'At least docType and non-empty parties, fields, or customNotes are required.'
+    };
+  }
+
+  const payloadHash = crypto
+    .createHash('sha256')
+    .update(stableStringify({ v: HASH_SCHEMA_VERSION, ...sanitized }))
+    .digest('hex')
+    .slice(0, 32);
+
+  const previousMistakes = Array.isArray(rawInput.previousMistakes)
+    ? rawInput.previousMistakes
+        .filter((m) => m && typeof m === 'object' && m.label && m.originalValue)
+        .slice(0, 20)
+    : [];
+
+  const mistakeCorrectionBlock =
+    previousMistakes.length > 0
+      ? `\n\nCORRECTION REQUIRED FROM PREVIOUS ATTEMPT — FIX THESE EXACT ERRORS:\n${previousMistakes
+          .map(
+            (m, i) =>
+              `${i + 1}. Field "${String(m.label)}": You MUST preserve the exact value "${String(
+                m.originalValue
+              )}" (previously returned/missing: "${String(m.aiValue || '')}").`
+          )
+          .join('\n')}`
+      : '';
+
+  const userPrompt = `Proofread and polish the following legal document data strictly following every copy-editing rule without altering any protected fact, name, address, date, ID, email, phone, or stamp value.${mistakeCorrectionBlock}\n\nDocument Submission Data:\n${JSON.stringify(
+    sanitized,
+    null,
+    2
+  )}`;
+
+  const ai = getGeminiClientForKey(apiKey);
+  const timeoutMs = 25000;
+  let timer;
+  try {
+    const apiPromise = ai.interactions.create(
+      {
+        model: FORMAT_MODEL_NAME,
+        input: userPrompt,
+        system_instruction: PROOFREAD_SYSTEM_INSTRUCTION,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: RESPONSE_SCHEMA
+        }
+      },
+      {
+        timeout_ms: timeoutMs,
+        retries: { strategy: 'none' }
+      }
+    );
+    apiPromise.catch(() => {});
+
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error(`AI proofread timed out after ${timeoutMs}ms.`);
+        err.code = 'TIMEOUT';
+        reject(err);
+      }, timeoutMs + 500);
+    });
+
+    const interaction = await Promise.race([apiPromise, timeoutPromise]);
+    const rawText = String(interaction?.output_text ?? '').trim();
+    if (!rawText) {
+      return {
+        ok: false,
+        httpStatus: 502,
+        errorCode: 'INVALID_AI_RESPONSE',
+        model: FORMAT_MODEL_NAME,
+        attempts: 1,
+        retryable: true,
+        error: `Gemini (${FORMAT_MODEL_NAME}) returned an empty proofread response.`
+      };
+    }
+
+    const jsonCandidate = rawText
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    const parsed = JSON.parse(jsonCandidate);
+    const validated = validateAndSanitizeFormattedOutput(parsed, sanitized);
+    if (!validated.ok) {
+      return {
+        ok: false,
+        httpStatus: 502,
+        errorCode: 'INVALID_AI_RESPONSE',
+        model: FORMAT_MODEL_NAME,
+        attempts: 1,
+        retryable: true,
+        error: validated.error
+      };
+    }
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        success: true,
+        source: 'gemini',
+        mode: 'proofread',
+        model: FORMAT_MODEL_NAME,
+        attempts: 1,
+        payloadHash,
+        formattedAt: new Date().toISOString(),
+        ...validated.data
+      }
+    };
+  } catch (err) {
+    const classified = classifyGeminiError(err);
+    return {
+      ok: false,
+      httpStatus: classified.httpStatus,
+      errorCode: classified.errorCode,
+      model: FORMAT_MODEL_NAME,
+      attempts: 1,
+      retryable: Boolean(classified.retryable),
+      error: classified.error
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+

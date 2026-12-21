@@ -49,6 +49,10 @@
       "destination": "/api/format-document?action=draft-legal"
     },
     {
+      "source": "/api/proofread",
+      "destination": "/api/format-document?action=proofread"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/$1"
     },

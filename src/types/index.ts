@@ -199,6 +199,16 @@ export interface RegistrationOrderData {
   extraFields?: Record<string, any>;
 }
 
+export interface AiFactMismatch {
+  fieldKey: string;
+  label: string;
+  originalValue: string;
+  aiValue: string;
+  reason: string;
+  autoCorrected?: boolean;
+  location?: string;
+}
+
 export interface Order {
   id: string;                      // e.g. DOC-2026-8921
   referenceCode: string;           // Web-A Tracking Code
@@ -282,7 +292,15 @@ export interface Order {
 
   // Canonical single-record lifecycle fields (optional for backward compatibility)
   dataHash?: string;
-  formatStatus?: 'queued' | 'ready' | 'pending_retry' | 'failed';
+  formatStatus?:
+    | 'queued'
+    | 'ready'
+    | 'pending_retry'
+    | 'failed'
+    | 'ready_raw'
+    | 'proofreading'
+    | 'ready_final'
+    | 'failed_keep_raw';
   formatError?: string;
   formatAttempts?: number;
   formatNextRetryAt?: string;
@@ -297,6 +315,14 @@ export interface Order {
       clauses: any[];
       scheduleItems: any[];
       executionBlocks: any;
+    };
+    proofreadMeta?: {
+      status: 'ready_final' | 'approved_with_warnings';
+      approvedAt: string;
+      autoCorrectedCount: number;
+      autoCorrectedItems?: AiFactMismatch[];
+      remainingMistakes: AiFactMismatch[];
+      model: string;
     };
   } | null;
   canonicalAttachments?: {

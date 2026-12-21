@@ -2125,7 +2125,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
           {isGeminiFormatted && formattedDoc && (
             <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
               <Sparkles className="w-3 h-3" />
-              Gemini Live • {formattedDoc.model}
+              Approved by AI
             </span>
           )}
         </div>

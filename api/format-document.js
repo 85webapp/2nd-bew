@@ -4,7 +4,10 @@
  * ZERO silent fallback: returns non-200 status and explicit error JSON on any failure.
  */
 
-import { formatLegalDocumentWithGemini } from './_formatDocument.js';
+import {
+  formatLegalDocumentWithGemini,
+  proofreadLegalDocumentWithGemini
+} from './_formatDocument.js';
 
 export default async function handler(req, res) {
   const reqOrigin = req.headers?.origin || '';
@@ -17,7 +20,7 @@ export default async function handler(req, res) {
 
   if (req.method === 'OPTIONS') return res.status(200).end();
 
-  // Merged deprecated route: /api/ai/draft-legal (rewritten to /api/format-document?action=draft-legal)
+  // Merged routes: /api/ai/draft-legal (deprecated 410) and /api/proofread (single-key manual copy-editor)
   let action = '';
   let pathname = '';
   try {
@@ -27,13 +30,13 @@ export default async function handler(req, res) {
     pathname = String(req.url || '').split('?')[0];
   }
   if (action === 'draft-legal' || /\/ai\/draft-legal\/?$/i.test(pathname)) {
-    console.warn('[DEPRECATED] Blocked request to legacy /api/ai/draft-legal. Use POST /api/format-document.');
+    console.warn('[DEPRECATED] Blocked request to legacy /api/ai/draft-legal. Use POST /api/proofread.');
     return res.status(410).json({
       success: false,
       errorCode: 'ENDPOINT_DEPRECATED',
       deprecated: true,
-      replacement: '/api/format-document',
-      error: 'Legacy /api/ai/draft-legal is deprecated and disabled to prevent bypassing sanitizer and hash rules. Use POST /api/format-document.'
+      replacement: '/api/proofread',
+      error: 'Legacy /api/ai/draft-legal is deprecated and disabled. Use POST /api/proofread.'
     });
   }
 
@@ -41,21 +44,24 @@ export default async function handler(req, res) {
     return res.status(405).json({
       success: false,
       errorCode: 'METHOD_NOT_ALLOWED',
-      error: 'Only POST requests are supported on /api/format-document.'
+      error: 'Only POST requests are supported.'
     });
   }
 
+  const isProofread = action === 'proofread' || /\/proofread\/?$/i.test(pathname);
+
   try {
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
-    const result = await formatLegalDocumentWithGemini(body);
+    const result = isProofread
+      ? await proofreadLegalDocumentWithGemini(body)
+      : await formatLegalDocumentWithGemini(body);
 
     if (!result.ok) {
-      console.error('[POST /api/format-document] Failed:', {
+      console.error(`[POST /api/${isProofread ? 'proofread' : 'format-document'}] Failed:`, {
         httpStatus: result.httpStatus,
         errorCode: result.errorCode,
         model: result.model,
-        keyIndex: result.keyIndex ?? null,
-        keysConfigured: result.keysConfigured ?? 0,
+        keyIndex: result.keyIndex ?? (isProofread ? 1 : null),
         attempts: result.attempts,
         retryable: result.retryable,
         error: result.error
@@ -64,8 +70,8 @@ export default async function handler(req, res) {
         success: false,
         errorCode: result.errorCode,
         model: result.model,
-        keyIndex: result.keyIndex ?? null,
-        keysConfigured: result.keysConfigured ?? 0,
+        keyIndex: result.keyIndex ?? (isProofread ? 1 : null),
+        keysConfigured: result.keysConfigured ?? (isProofread ? 1 : 0),
         attempts: result.attempts,
         retryable: Boolean(result.retryable),
         error: result.error
