@@ -230,7 +230,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
     return order.formattedDoc?.proofreadMeta;
   });
   const [isSendingToAi, setIsSendingToAi] = useState(false);
-  const [aiError, setAiError] = useState<{ status?: number; errorCode: string; error: string } | null>(null);
+  const [aiError, setAiError] = useState<{ status?: number; errorCode: string; error: string; configError?: boolean; envVar?: string } | null>(null);
   const activeProofreadSeqRef = useRef(0);
 
   // Sync saved AI-approved snapshot when order changes (never auto-calls AI!)
@@ -287,9 +287,12 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
                 .map((pe: any) => `${String(pe?.provider || 'ai').toUpperCase()}: ${String(pe?.errorCode || pe?.httpStatus || 'ERR')}`)
                 .join(' → ')}]`
             : '';
+        const isConfigErr = Boolean(data?.configError || data?.errorCode === 'MODEL_NOT_FOUND' || data?.errorCode === 'MISSING_API_KEY');
         const errPayload = {
-          status: res.status || 502,
+          status: res.status || (isConfigErr ? 500 : 502),
           errorCode: String(data?.errorCode || `HTTP_${res.status || 502}`),
+          configError: isConfigErr,
+          envVar: typeof data?.envVar === 'string' ? data.envVar : undefined,
           error: `${String(data?.error || 'AI proofreading failed. Your raw draft is completely safe.')}${providerDetail}`
         };
         setAiError(errPayload);
@@ -309,7 +312,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
         autoCorrectedCount: scan.autoCorrectedCount,
         autoCorrectedItems: scan.autoCorrectedItems,
         remainingMistakes: scan.remainingMistakes,
-        model: scan.doc.model || (data.source === 'groq' ? 'llama-3.3-70b-versatile' : 'gemini-4-hydrogen'),
+        model: scan.doc.model || String(data.model || data.source),
         provider: data.provider || data.source,
         fallbackUsed: Boolean(data.fallbackUsed)
       };
@@ -372,12 +375,19 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
               <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
               <div className="min-w-0">
                 <div className="text-xs font-bold text-amber-900">
-                  AI check failed — Raw draft kept safe
+                  {aiError.configError || aiError.errorCode === 'MODEL_NOT_FOUND'
+                    ? 'AI model configuration error — Raw draft kept safe'
+                    : 'AI check failed — Raw draft kept safe'}
                   {aiError.status ? ` (HTTP ${aiError.status})` : ''}
                 </div>
                 <p className="text-[11px] text-amber-800 break-words mt-0.5">
                   {aiError.error}
                 </p>
+                {aiError.envVar && (
+                  <p className="text-[11px] font-semibold text-amber-900 mt-1">
+                    Check server env var: <span className="font-mono bg-amber-100 px-1 py-0.5 rounded">{aiError.envVar}</span>
+                  </p>
+                )}
               </div>
             </div>
             <button

@@ -16,6 +16,31 @@ import { GoogleGenAI } from '@google/genai';
 
 export const FORMAT_MODEL_NAME = 'gemini-4-hydrogen';
 export const GROQ_DEFAULT_MODEL = 'llama-3.3-70b-versatile';
+
+export function resolveGroqProofreadModel() {
+  return (
+    process.env.GROQ_PROOFREAD_MODEL ||
+    process.env.GROQ_MODEL ||
+    GROQ_DEFAULT_MODEL
+  ).trim() || GROQ_DEFAULT_MODEL;
+}
+
+export function resolveGeminiProofreadModel() {
+  return (
+    process.env.GEMINI_PROOFREAD_MODEL ||
+    process.env.GEMINI_FORMAT_MODEL ||
+    FORMAT_MODEL_NAME
+  ).trim() || FORMAT_MODEL_NAME;
+}
+
+export function resolveGeminiFormatModel() {
+  return (
+    process.env.GEMINI_FORMAT_MODEL ||
+    process.env.GEMINI_PROOFREAD_MODEL ||
+    FORMAT_MODEL_NAME
+  ).trim() || FORMAT_MODEL_NAME;
+}
+
 const GROQ_CHAT_COMPLETIONS_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const GROQ_TIMEOUT_MS = 15000;
 const GEMINI_PROOFREAD_TIMEOUT_MS = 20000;
@@ -84,12 +109,15 @@ const BANNED_TEXT_RE =
 
 function collapseDuplicateParens(val) {
   let s = String(val || '');
+  if (!s || !/\(\s*\(/.test(s)) return s;
   let prev = '';
   let guard = 0;
-  while (s !== prev && guard < 6) {
+  while (s !== prev && guard < 8) {
     prev = s;
-    s = s.replace(/\(\s*\(([^()]+)\)\s*\)/g, '($1)');
     guard += 1;
+    s = s
+      .replace(/\(\s*\(\s*([^()]+?)\s*\)\s*\)/g, '($1)')
+      .replace(/\(\s*\(\s*([^()]*(?:\([^()]*\)[^()]*)*?)\s*\)\s*\)/g, '($1)');
   }
   return s;
 }
@@ -535,8 +563,8 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function classifyGeminiError(err) {
-  const msg = String(err?.message || 'Gemini API call failed.');
+function classifyGeminiError(err, modelName = FORMAT_MODEL_NAME, envVar = 'GEMINI_PROOFREAD_MODEL') {
+  const msg = redactSecrets(err?.message || 'Gemini API call failed.');
   const errName = String(err?.name || '');
   const statusNum = Number(err?.status || err?.statusCode || 0);
   if (
@@ -553,7 +581,7 @@ function classifyGeminiError(err) {
       httpStatus: 503,
       errorCode: 'SERVICE_OVERLOADED',
       retryable: true,
-      error: `Gemini (${FORMAT_MODEL_NAME}) overloaded / unavailable (HTTP ${statusNum || 503}): ${msg}`
+      error: `Gemini (${modelName}) overloaded / unavailable (HTTP ${statusNum || 503}): ${msg}`
     };
   }
   if (statusNum === 429 || /RESOURCE_EXHAUSTED|quota|rate\s*limit/i.test(msg)) {
@@ -561,23 +589,30 @@ function classifyGeminiError(err) {
       httpStatus: 429,
       errorCode: 'RATE_LIMITED',
       retryable: true,
-      error: `Gemini (${FORMAT_MODEL_NAME}) rate limit / quota exceeded (HTTP ${statusNum || 429}): ${msg}`
+      error: `Gemini (${modelName}) rate limit / quota exceeded (HTTP ${statusNum || 429}): ${msg}`
     };
   }
-  if (statusNum === 404 || /MODEL_NOT_FOUND|not found/i.test(msg)) {
+  if (
+    statusNum === 404 ||
+    /MODEL_NOT_FOUND|model.*not found|decommissioned|no longer supported|does not exist|unknown model/i.test(msg)
+  ) {
     return {
-      httpStatus: 502,
+      httpStatus: 500,
       errorCode: 'MODEL_NOT_FOUND',
+      configError: true,
+      envVar,
       retryable: false,
-      error: `Gemini model "${FORMAT_MODEL_NAME}" was rejected/not found upstream (HTTP ${statusNum || 404}): ${msg}`
+      error: `Configuration error: Gemini model "${modelName}" is unavailable or deprecated. Update ${envVar} in server environment variables to an active Gemini model.`
     };
   }
   if (statusNum === 401 || statusNum === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(msg)) {
     return {
-      httpStatus: 502,
+      httpStatus: 500,
       errorCode: 'AUTH_ERROR',
+      configError: true,
+      envVar: 'GEMINI_API_KEY',
       retryable: false,
-      error: `Gemini API key rejected upstream for model "${FORMAT_MODEL_NAME}" (HTTP ${statusNum || 401}): ${msg}`
+      error: `Configuration error: GEMINI_API_KEY rejected for model "${modelName}" (HTTP ${statusNum || 401}). Verify your API key.`
     };
   }
   if (statusNum === 400 || /INVALID_ARGUMENT/i.test(msg)) {
@@ -585,7 +620,7 @@ function classifyGeminiError(err) {
       httpStatus: 400,
       errorCode: 'BAD_REQUEST',
       retryable: false,
-      error: `Gemini (${FORMAT_MODEL_NAME}) rejected request (HTTP ${statusNum || 400}): ${msg}`
+      error: `Gemini (${modelName}) rejected request (HTTP ${statusNum || 400}): ${msg}`
     };
   }
   const isNetworkTransient = /ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|network/i.test(msg) || statusNum === 502 || statusNum === 504;
@@ -593,18 +628,21 @@ function classifyGeminiError(err) {
     httpStatus: statusNum >= 400 && statusNum < 600 ? statusNum : 502,
     errorCode: 'UPSTREAM_ERROR',
     retryable: isNetworkTransient,
-    error: `Gemini (${FORMAT_MODEL_NAME}) upstream error${statusNum ? ` (HTTP ${statusNum})` : ''}: ${msg}`
+    error: `Gemini (${modelName}) upstream error${statusNum ? ` (HTTP ${statusNum})` : ''}: ${msg}`
   };
 }
 
 export async function formatLegalDocumentWithGemini(rawInput) {
+  const formatModel = resolveGeminiFormatModel();
   const configuredKeys = resolveConfiguredGeminiKeys();
   if (configuredKeys.length === 0) {
     return {
       ok: false,
       httpStatus: 503,
       errorCode: 'MISSING_API_KEY',
-      model: FORMAT_MODEL_NAME,
+      configError: true,
+      envVar: 'GEMINI_API_KEY',
+      model: formatModel,
       keyIndex: null,
       keysConfigured: 0,
       attempts: 0,
@@ -618,7 +656,7 @@ export async function formatLegalDocumentWithGemini(rawInput) {
       ok: false,
       httpStatus: 400,
       errorCode: 'INVALID_INPUT',
-      model: FORMAT_MODEL_NAME,
+      model: formatModel,
       attempts: 0,
       retryable: false,
       error: 'Request body must be a JSON object containing decrypted form data.'
@@ -631,7 +669,7 @@ export async function formatLegalDocumentWithGemini(rawInput) {
       ok: false,
       httpStatus: 413,
       errorCode: 'PAYLOAD_TOO_LARGE',
-      model: FORMAT_MODEL_NAME,
+      model: formatModel,
       attempts: 0,
       retryable: false,
       error: `Payload exceeds maximum supported size (${Math.round(MAX_PAYLOAD_BYTES / 1024)} KB).`
@@ -644,7 +682,7 @@ export async function formatLegalDocumentWithGemini(rawInput) {
       ok: false,
       httpStatus: 400,
       errorCode: 'INVALID_INPUT',
-      model: FORMAT_MODEL_NAME,
+      model: formatModel,
       attempts: 0,
       retryable: false,
       error: 'At least docType and non-empty parties, fields, or customNotes are required.'
@@ -679,12 +717,12 @@ export async function formatLegalDocumentWithGemini(rawInput) {
         ok: false,
         httpStatus: 504,
         errorCode: 'TIMEOUT',
-        model: FORMAT_MODEL_NAME,
+        model: formatModel,
         keyIndex: lastKeyIndex,
         keysConfigured: configuredKeys.length,
         attempts: attemptsUsed,
         retryable: true,
-        error: `Gemini (${FORMAT_MODEL_NAME}) stopped failover before attempt ${attempt} (key ${lastKeyIndex}): only ${Math.max(0, remainingMs)}ms left (minimum ${MIN_ATTEMPT_BUDGET_MS}ms required). Saved for retry.`
+        error: `Gemini (${formatModel}) stopped failover before attempt ${attempt} (key ${lastKeyIndex}): only ${Math.max(0, remainingMs)}ms left (minimum ${MIN_ATTEMPT_BUDGET_MS}ms required). Saved for retry.`
       };
     }
 
@@ -696,7 +734,7 @@ export async function formatLegalDocumentWithGemini(rawInput) {
       // cleanly across configured keys within our bounded timeout instead of stalling inside Key 1.
       const apiPromise = ai.interactions.create(
         {
-          model: FORMAT_MODEL_NAME,
+          model: formatModel,
           input: userPrompt,
           system_instruction: ADVOCATE_SYSTEM_INSTRUCTION,
           store: false,
@@ -716,7 +754,7 @@ export async function formatLegalDocumentWithGemini(rawInput) {
 
       const timeoutPromise = new Promise((_, reject) => {
         timer = setTimeout(() => {
-          const err = new Error(`Gemini request (${FORMAT_MODEL_NAME}) timed out after ${attemptTimeoutMs}ms on attempt ${attempt} (key ${activeKey.keyIndex}).`);
+          const err = new Error(`Gemini request (${formatModel}) timed out after ${attemptTimeoutMs}ms on attempt ${attempt} (key ${activeKey.keyIndex}).`);
           err.code = 'TIMEOUT';
           reject(err);
         }, attemptTimeoutMs + 500);
@@ -728,11 +766,11 @@ export async function formatLegalDocumentWithGemini(rawInput) {
         keyIndex: activeKey.keyIndex,
         keysConfigured: configuredKeys.length,
         attemptTimeoutMs,
-        model: FORMAT_MODEL_NAME
+        model: formatModel
       });
       break; // Succeeded!
     } catch (err) {
-      const classified = classifyGeminiError(err);
+      const classified = classifyGeminiError(err, formatModel, 'GEMINI_FORMAT_MODEL');
       const isQuotaOrOverload = classified.httpStatus === 429 || classified.httpStatus === 503;
       const isNetworkOrTimeout = classified.httpStatus === 504 || classified.errorCode === 'TIMEOUT' || classified.retryable;
       const isRetryableError = isQuotaOrOverload || isNetworkOrTimeout;
@@ -776,9 +814,10 @@ export async function formatLegalDocumentWithGemini(rawInput) {
         remainingMs: remainingAfterErrorMs,
         budgetLeftAfterWait: Math.max(0, budgetLeftAfterWait),
         willRetry: shouldRetry,
-        model: FORMAT_MODEL_NAME,
+        model: formatModel,
         httpStatus: classified.httpStatus,
         errorCode: classified.errorCode,
+        ...(classified.configError ? { configError: true, envVar: classified.envVar } : {}),
         error: classified.error
       });
 
@@ -787,7 +826,8 @@ export async function formatLegalDocumentWithGemini(rawInput) {
           ok: false,
           httpStatus: classified.httpStatus,
           errorCode: classified.errorCode,
-          model: FORMAT_MODEL_NAME,
+          ...(classified.configError ? { configError: true, envVar: classified.envVar } : {}),
+          model: formatModel,
           keyIndex: activeKey.keyIndex,
           keysConfigured: configuredKeys.length,
           attempts: attemptsUsed,
@@ -809,12 +849,12 @@ export async function formatLegalDocumentWithGemini(rawInput) {
       ok: false,
       httpStatus: 502,
       errorCode: 'INVALID_AI_RESPONSE',
-      model: FORMAT_MODEL_NAME,
+      model: formatModel,
       keyIndex: lastKeyIndex,
       keysConfigured: configuredKeys.length,
       attempts: attemptsUsed,
       retryable: true,
-      error: `Gemini (${FORMAT_MODEL_NAME}) returned an empty response body.`
+      error: `Gemini (${formatModel}) returned an empty response body.`
     };
   }
 
@@ -830,12 +870,12 @@ export async function formatLegalDocumentWithGemini(rawInput) {
       ok: false,
       httpStatus: 502,
       errorCode: 'INVALID_AI_RESPONSE',
-      model: FORMAT_MODEL_NAME,
+      model: formatModel,
       keyIndex: lastKeyIndex,
       keysConfigured: configuredKeys.length,
       attempts: attemptsUsed,
       retryable: true,
-      error: `Gemini (${FORMAT_MODEL_NAME}) returned invalid JSON: ${parseErr?.message || 'parse error'}`
+      error: `Gemini (${formatModel}) returned invalid JSON: ${parseErr?.message || 'parse error'}`
     };
   }
 
@@ -845,7 +885,7 @@ export async function formatLegalDocumentWithGemini(rawInput) {
       ok: false,
       httpStatus: 502,
       errorCode: 'INVALID_AI_RESPONSE',
-      model: FORMAT_MODEL_NAME,
+      model: formatModel,
       keyIndex: lastKeyIndex,
       keysConfigured: configuredKeys.length,
       attempts: attemptsUsed,
@@ -860,7 +900,7 @@ export async function formatLegalDocumentWithGemini(rawInput) {
     data: {
       success: true,
       source: 'gemini',
-      model: FORMAT_MODEL_NAME,
+      model: formatModel,
       keyIndex: lastKeyIndex,
       keysConfigured: configuredKeys.length,
       attempts: attemptsUsed,
@@ -951,10 +991,27 @@ function classifyGroqError(err, statusNum = 0, modelName = GROQ_DEFAULT_MODEL) {
     return { httpStatus: 429, errorCode: 'RATE_LIMITED', retryable: true, error: `Groq (${modelName}) rate limit exceeded (HTTP ${code || 429}): ${msg}` };
   }
   if (code === 401 || code === 403 || /invalid\s*api\s*key|unauthorized/i.test(msg)) {
-    return { httpStatus: 502, errorCode: 'AUTH_ERROR', retryable: false, error: `Groq API key rejected (HTTP ${code || 401}).` };
+    return {
+      httpStatus: 500,
+      errorCode: 'AUTH_ERROR',
+      configError: true,
+      envVar: 'GROQ_API_KEY',
+      retryable: false,
+      error: `Configuration error: GROQ_API_KEY rejected (HTTP ${code || 401}). Verify your API key.`
+    };
   }
-  if (code === 404 || /model_not_found|does not exist/i.test(msg)) {
-    return { httpStatus: 502, errorCode: 'MODEL_NOT_FOUND', retryable: false, error: `Groq model "${modelName}" not found (HTTP ${code || 404}): ${msg}` };
+  if (
+    code === 404 ||
+    /model_not_found|model_decommissioned|decommissioned|no longer supported|does not exist|not found/i.test(msg)
+  ) {
+    return {
+      httpStatus: 500,
+      errorCode: 'MODEL_NOT_FOUND',
+      configError: true,
+      envVar: 'GROQ_PROOFREAD_MODEL',
+      retryable: false,
+      error: `Configuration error: Groq model "${modelName}" is unavailable or decommissioned. Set GROQ_PROOFREAD_MODEL in server environment variables to an active model from Groq Console.`
+    };
   }
   const isNetwork = /ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|network/i.test(msg) || code === 502 || code === 504;
   return {
@@ -974,7 +1031,7 @@ function parseJsonResponseText(rawText) {
 }
 
 async function callGroqProofread(apiKey, userPrompt, sanitized) {
-  const modelName = (process.env.GROQ_MODEL || GROQ_DEFAULT_MODEL).trim() || GROQ_DEFAULT_MODEL;
+  const modelName = resolveGroqProofreadModel();
   const controller = new AbortController();
   const timer = setTimeout(() => {
     controller.abort();
@@ -1083,12 +1140,13 @@ async function callGroqProofread(apiKey, userPrompt, sanitized) {
 }
 
 async function callGeminiProofread(apiKey, userPrompt, sanitized) {
+  const modelName = resolveGeminiProofreadModel();
   const ai = getGeminiClientForKey(apiKey);
   let timer;
   try {
     const apiPromise = ai.interactions.create(
       {
-        model: FORMAT_MODEL_NAME,
+        model: modelName,
         input: userPrompt,
         system_instruction: PROOFREAD_SYSTEM_INSTRUCTION,
         store: false,
@@ -1107,7 +1165,7 @@ async function callGeminiProofread(apiKey, userPrompt, sanitized) {
 
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => {
-        const err = new Error(`Gemini proofread timed out after ${GEMINI_PROOFREAD_TIMEOUT_MS}ms.`);
+        const err = new Error(`Gemini proofread (${modelName}) timed out after ${GEMINI_PROOFREAD_TIMEOUT_MS}ms.`);
         err.code = 'TIMEOUT';
         reject(err);
       }, GEMINI_PROOFREAD_TIMEOUT_MS + 500);
@@ -1119,11 +1177,11 @@ async function callGeminiProofread(apiKey, userPrompt, sanitized) {
       return {
         ok: false,
         provider: 'gemini',
-        model: FORMAT_MODEL_NAME,
+        model: modelName,
         httpStatus: 502,
         errorCode: 'INVALID_AI_RESPONSE',
         retryable: true,
-        error: `Gemini (${FORMAT_MODEL_NAME}) returned an empty proofread response.`
+        error: `Gemini (${modelName}) returned an empty proofread response.`
       };
     }
 
@@ -1134,11 +1192,11 @@ async function callGeminiProofread(apiKey, userPrompt, sanitized) {
       return {
         ok: false,
         provider: 'gemini',
-        model: FORMAT_MODEL_NAME,
+        model: modelName,
         httpStatus: 502,
         errorCode: 'INVALID_AI_RESPONSE',
         retryable: true,
-        error: `Gemini (${FORMAT_MODEL_NAME}) returned invalid JSON: ${redactSecrets(parseErr?.message)}`
+        error: `Gemini (${modelName}) returned invalid JSON: ${redactSecrets(parseErr?.message)}`
       };
     }
 
@@ -1147,7 +1205,7 @@ async function callGeminiProofread(apiKey, userPrompt, sanitized) {
       return {
         ok: false,
         provider: 'gemini',
-        model: FORMAT_MODEL_NAME,
+        model: modelName,
         httpStatus: 502,
         errorCode: 'INVALID_AI_RESPONSE',
         retryable: true,
@@ -1155,15 +1213,16 @@ async function callGeminiProofread(apiKey, userPrompt, sanitized) {
       };
     }
 
-    return { ok: true, provider: 'gemini', model: FORMAT_MODEL_NAME, data: validated.data };
+    return { ok: true, provider: 'gemini', model: modelName, data: validated.data };
   } catch (err) {
-    const classified = classifyGeminiError(err);
+    const classified = classifyGeminiError(err, modelName, 'GEMINI_PROOFREAD_MODEL');
     return {
       ok: false,
       provider: 'gemini',
-      model: FORMAT_MODEL_NAME,
+      model: modelName,
       httpStatus: classified.httpStatus,
       errorCode: classified.errorCode,
+      ...(classified.configError ? { configError: true, envVar: classified.envVar } : {}),
       retryable: Boolean(classified.retryable),
       error: redactSecrets(classified.error)
     };
@@ -1174,24 +1233,28 @@ async function callGeminiProofread(apiKey, userPrompt, sanitized) {
 
 /**
  * Manual-only AI Proofreader (POST /api/proofread) with strict provider order:
- *   1. Groq primary  (process.env.GROQ_API_KEY, single attempt, ~15s timeout)
- *   2. Gemini fallback (process.env.GEMINI_API_KEY, single attempt, ~20s timeout, NO 3-key loop)
- * - Only falls back to Gemini if Groq is missing, fails, 429/503, times out, or returns invalid JSON.
+ *   1. Groq primary   (GROQ_API_KEY + GROQ_PROOFREAD_MODEL, single attempt, ~15s timeout)
+ *   2. Gemini fallback (GEMINI_API_KEY + GEMINI_PROOFREAD_MODEL, single attempt, ~20s timeout, NO 3-key loop)
+ * - Only falls back to Gemini if Groq is missing, fails, 429/503, times out, model deprecated, or invalid JSON.
  * - Never logs or exposes API key values.
- * - If both fail, returns clean non-200 error with providerErrors so raw draft stays safe.
+ * - MODEL_NOT_FOUND returns HTTP 500 config error (never 502) pointing to the exact env var.
  */
 export async function proofreadLegalDocumentWithGemini(rawInput) {
   const groqKey = (process.env.GROQ_API_KEY || '').trim();
   const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const groqModel = resolveGroqProofreadModel();
+  const geminiModel = resolveGeminiProofreadModel();
 
   if (!groqKey && !geminiKey) {
     return {
       ok: false,
       httpStatus: 503,
       errorCode: 'MISSING_API_KEY',
+      configError: true,
+      envVar: 'GROQ_API_KEY',
       provider: 'none',
       fallbackUsed: false,
-      model: GROQ_DEFAULT_MODEL,
+      model: groqModel,
       attempts: 0,
       retryable: false,
       providerErrors: [],
@@ -1206,7 +1269,7 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
       errorCode: 'INVALID_INPUT',
       provider: 'none',
       fallbackUsed: false,
-      model: groqKey ? (process.env.GROQ_MODEL || GROQ_DEFAULT_MODEL) : FORMAT_MODEL_NAME,
+      model: groqKey ? groqModel : geminiModel,
       attempts: 0,
       retryable: false,
       providerErrors: [],
@@ -1222,7 +1285,7 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
       errorCode: 'PAYLOAD_TOO_LARGE',
       provider: 'none',
       fallbackUsed: false,
-      model: groqKey ? (process.env.GROQ_MODEL || GROQ_DEFAULT_MODEL) : FORMAT_MODEL_NAME,
+      model: groqKey ? groqModel : geminiModel,
       attempts: 0,
       retryable: false,
       providerErrors: [],
@@ -1238,7 +1301,7 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
       errorCode: 'INVALID_INPUT',
       provider: 'none',
       fallbackUsed: false,
-      model: groqKey ? (process.env.GROQ_MODEL || GROQ_DEFAULT_MODEL) : FORMAT_MODEL_NAME,
+      model: groqKey ? groqModel : geminiModel,
       attempts: 0,
       retryable: false,
       providerErrors: [],
@@ -1306,21 +1369,25 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
       model: groqRes.model,
       httpStatus: groqRes.httpStatus,
       errorCode: groqRes.errorCode,
+      ...(groqRes.configError ? { configError: true, envVar: groqRes.envVar } : {}),
       retryable: Boolean(groqRes.retryable),
       error: groqRes.error
     });
     console.warn('[POST /api/proofread] Primary provider (Groq) failed; attempting Gemini fallback if configured:', {
       httpStatus: groqRes.httpStatus,
       errorCode: groqRes.errorCode,
+      ...(groqRes.configError ? { configError: true, envVar: groqRes.envVar } : {}),
       model: groqRes.model,
       hasGeminiFallback: Boolean(geminiKey)
     });
   } else {
     providerErrors.push({
       provider: 'groq',
-      model: GROQ_DEFAULT_MODEL,
+      model: groqModel,
       httpStatus: 503,
       errorCode: 'MISSING_API_KEY',
+      configError: true,
+      envVar: 'GROQ_API_KEY',
       retryable: false,
       error: 'GROQ_API_KEY is not configured.'
     });
@@ -1353,15 +1420,18 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
       model: geminiRes.model,
       httpStatus: geminiRes.httpStatus,
       errorCode: geminiRes.errorCode,
+      ...(geminiRes.configError ? { configError: true, envVar: geminiRes.envVar } : {}),
       retryable: Boolean(geminiRes.retryable),
       error: geminiRes.error
     });
   } else {
     providerErrors.push({
       provider: 'gemini',
-      model: FORMAT_MODEL_NAME,
+      model: geminiModel,
       httpStatus: 503,
       errorCode: 'MISSING_API_KEY',
+      configError: true,
+      envVar: 'GEMINI_API_KEY',
       retryable: false,
       error: 'GEMINI_API_KEY is not configured.'
     });
@@ -1371,19 +1441,22 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
     [...providerErrors].reverse().find((pe) => pe.errorCode !== 'MISSING_API_KEY') ||
     providerErrors[providerErrors.length - 1];
   const anyRetryable = providerErrors.some((pe) => pe.retryable);
+  const anyConfigError = providerErrors.some((pe) => pe.configError && pe.errorCode !== 'MISSING_API_KEY');
+  const isModelConfigFailure = lastRealErr?.errorCode === 'MODEL_NOT_FOUND';
   const summaryParts = providerErrors
     .filter((pe) => pe.errorCode !== 'MISSING_API_KEY' || providerErrors.length === 1)
     .map((pe) => `${pe.provider.toUpperCase()}: ${pe.error}`);
 
   return {
     ok: false,
-    httpStatus: lastRealErr?.httpStatus || 502,
+    httpStatus: isModelConfigFailure ? 500 : (lastRealErr?.httpStatus || 502),
     errorCode: lastRealErr?.errorCode || 'ALL_PROVIDERS_FAILED',
+    ...(anyConfigError || isModelConfigFailure ? { configError: true, envVar: lastRealErr?.envVar } : {}),
     provider: 'none',
     fallbackUsed: Boolean(groqKey && geminiKey),
-    model: lastRealErr?.model || FORMAT_MODEL_NAME,
+    model: lastRealErr?.model || geminiModel,
     attempts,
-    retryable: anyRetryable,
+    retryable: isModelConfigFailure ? false : anyRetryable,
     providerErrors,
     error: summaryParts.join(' | ') || 'AI proofreading failed on all configured providers. Raw draft kept safe.'
   };

@@ -659,7 +659,7 @@ export function fromFormattedDocSnapshot(snapshot: Order['formattedDoc']): Forma
     source: snapshot.source,
     ...(snapshot.provider ? { provider: snapshot.provider } : {}),
     ...(snapshot.fallbackUsed !== undefined ? { fallbackUsed: snapshot.fallbackUsed } : {}),
-    model: snapshot.model || (snapshot.source === 'groq' ? 'llama-3.3-70b-versatile' : 'gemini-4-hydrogen'),
+    model: snapshot.model || snapshot.source,
     payloadHash: snapshot.forHash,
     formattedAt: snapshot.formattedAt || new Date().toISOString(),
     header: s.header,

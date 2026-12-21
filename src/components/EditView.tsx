@@ -273,7 +273,9 @@ export const EditView: React.FC<EditViewProps> = ({
                   });
                   const data = await res.json().catch(() => ({}));
                   if (!res.ok || !data?.success || !isAiFormattedSource(data?.source)) {
-                    throw new Error(data?.error || `AI proofread failed (HTTP ${res.status})`);
+                    const isConfigErr = Boolean(data?.configError || data?.errorCode === 'MODEL_NOT_FOUND');
+                    const prefix = isConfigErr ? 'Model Configuration Error: ' : '';
+                    throw new Error(`${prefix}${data?.error || `AI proofread failed (HTTP ${res.status})`}`);
                   }
                   const rawFormatted = data as FormattedLegalA4Document;
                   const scan = scanAndReconcileFormattedDoc(syncedPreviewOrder, rawFormatted);
@@ -283,7 +285,7 @@ export const EditView: React.FC<EditViewProps> = ({
                     autoCorrectedCount: scan.autoCorrectedCount,
                     autoCorrectedItems: scan.autoCorrectedItems,
                     remainingMistakes: scan.remainingMistakes,
-                    model: scan.doc.model || (data.source === 'groq' ? 'llama-3.3-70b-versatile' : 'gemini-4-hydrogen'),
+                    model: scan.doc.model || String(data.model || data.source),
                     provider: data.provider || data.source,
                     fallbackUsed: Boolean(data.fallbackUsed)
                   };

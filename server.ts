@@ -813,11 +813,12 @@ app.post('/api/format-document', async (req: Request, res: Response) => {
 // Manual AI Proofread / Copy-Editor Endpoint (Groq primary -> Gemini fallback; keeps raw draft safe on failure)
 app.post('/api/proofread', async (req: Request, res: Response) => {
   try {
-    const result = await proofreadLegalDocumentWithGemini(req.body);
+    const result: any = await proofreadLegalDocumentWithGemini(req.body);
     if (!result.ok) {
       console.error('[POST /api/proofread] Failed:', {
         httpStatus: result.httpStatus,
         errorCode: result.errorCode,
+        ...(result.configError ? { configError: true, envVar: result.envVar } : {}),
         provider: result.provider || 'none',
         fallbackUsed: Boolean(result.fallbackUsed),
         model: result.model,
@@ -829,6 +830,7 @@ app.post('/api/proofread', async (req: Request, res: Response) => {
       return res.status(result.httpStatus).json({
         success: false,
         errorCode: result.errorCode,
+        ...(result.configError ? { configError: true, envVar: result.envVar } : {}),
         provider: result.provider || 'none',
         fallbackUsed: Boolean(result.fallbackUsed),
         model: result.model,

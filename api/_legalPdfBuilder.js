@@ -129,15 +129,17 @@ function stripOuterParens(val) {
 
 function collapseDuplicateParens(text) {
   let s = String(text ?? '');
-  if (!s || !s.includes('((')) return s;
+  if (!s || !/\(\s*\(/.test(s)) return s;
   let prev = '';
   let guard = 0;
-  while (s !== prev && guard < 6) {
+  while (s !== prev && guard < 8) {
     prev = s;
     guard += 1;
-    s = s.replace(/\(\(\s*([^()]+?)\s*\)\)/g, '($1)');
+    s = s
+      .replace(/\(\s*\(\s*([^()]+?)\s*\)\s*\)/g, '($1)')
+      .replace(/\(\s*\(\s*([^()]*(?:\([^()]*\)[^()]*)*?)\s*\)\s*\)/g, '($1)');
   }
-  return s.replace(/\(\(\s*([^()]*(?:\([^()]*\)[^()]*)*?)\s*\)\)/g, '($1)');
+  return s;
 }
 
 function cleanPdfText(raw) {

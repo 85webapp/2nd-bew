@@ -60,6 +60,7 @@ export default async function handler(req, res) {
       console.error(`[POST /api/${isProofread ? 'proofread' : 'format-document'}] Failed:`, {
         httpStatus: result.httpStatus,
         errorCode: result.errorCode,
+        ...(result.configError ? { configError: true, envVar: result.envVar } : {}),
         provider: result.provider || (isProofread ? 'none' : 'gemini'),
         fallbackUsed: Boolean(result.fallbackUsed),
         model: result.model,
@@ -72,6 +73,7 @@ export default async function handler(req, res) {
       return res.status(result.httpStatus).json({
         success: false,
         errorCode: result.errorCode,
+        ...(result.configError ? { configError: true, envVar: result.envVar } : {}),
         provider: result.provider || (isProofread ? 'none' : 'gemini'),
         fallbackUsed: Boolean(result.fallbackUsed),
         model: result.model,

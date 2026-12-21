@@ -21,6 +21,7 @@ import {
   buildRichCategoryFallbackClauses,
   classifyLegalDocumentCategory,
   cleanLegalProseText,
+  collapseDuplicateParens,
   collectCompleteViewQaEntries,
   deduplicateAndCleanClauses,
   entrySignature,
@@ -1077,16 +1078,16 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         node: (
           <div className="text-center pb-3 mb-3 border-b-2 border-slate-900 legal-keep-together">
             <h1 className="text-[18px] font-bold uppercase tracking-wide text-slate-950 leading-snug">
-              {gh.documentTitle}
+              {collapseDuplicateParens(gh.documentTitle)}
             </h1>
             {gh.statutoryArticle && (
               <div className="text-[11px] font-sans font-semibold text-slate-700 mt-1">
-                {gh.statutoryArticle}
+                {collapseDuplicateParens(gh.statutoryArticle)}
               </div>
             )}
             {gh.jurisdictionLine && !isOverlayActive && (
               <div className="text-[11px] font-sans text-slate-600 mt-1">
-                {gh.jurisdictionLine}
+                {collapseDuplicateParens(gh.jurisdictionLine)}
               </div>
             )}
           </div>
@@ -1100,7 +1101,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
           estHeight: Math.max(40, Math.ceil(gh.preambleText.length / 95) * 23 + 12),
           node: (
             <p className="text-justify mb-3 text-[13.5px] leading-[1.6] text-slate-900">
-              {gh.preambleText}
+              {collapseDuplicateParens(gh.preambleText)}
             </p>
           )
         });
@@ -1120,26 +1121,27 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
           });
         }
         formattedDoc.partyBlocks.forEach((pb, idx) => {
+          const cleanRole = stripOuterParens(pb.roleLabel || '');
           list.push({
             id: `gemini_party_${idx}`,
             estHeight: Math.max(54, Math.ceil((pb.introductionParagraph || '').length / 90) * 22 + 24),
             node: (
               <div className="mb-2.5 legal-keep-together">
                 <div className="text-[12px] font-bold uppercase tracking-wide text-slate-900 mb-0.5">
-                  {pb.roleLabel}
+                  {cleanRole}
                   {(() => {
                     const cleanEntity = stripOuterParens(pb.entityType || '');
                     const isDup =
                       !cleanEntity ||
                       cleanEntity.replace(/[^a-z0-9]/gi, '').toLowerCase() ===
-                        String(pb.roleLabel || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+                        cleanRole.replace(/[^a-z0-9]/gi, '').toLowerCase();
                     return !isDup ? (
                       <span className="font-normal normal-case text-slate-600"> ({cleanEntity})</span>
                     ) : null;
                   })()}
                 </div>
                 <p className="text-justify text-[13.5px] leading-[1.6] text-slate-900">
-                  {pb.introductionParagraph}
+                  {collapseDuplicateParens(pb.introductionParagraph)}
                 </p>
                 {idx < formattedDoc.partyBlocks.length - 1 && (
                   <div className="text-center font-bold text-[12px] tracking-widest uppercase text-slate-900 mt-2">
@@ -1159,7 +1161,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
           estHeight: Math.max(44, Math.ceil(gh.recitalText.length / 95) * 22 + 16),
           node: (
             <p className="text-justify mt-2 mb-3 text-[13.5px] leading-[1.6] text-slate-900">
-              {gh.recitalText}
+              {collapseDuplicateParens(gh.recitalText)}
             </p>
           )
         });
@@ -1172,7 +1174,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
           estHeight: 30,
           node: (
             <div className="font-bold text-[12.5px] uppercase tracking-wide text-slate-950 mt-2 mb-2 border-b border-slate-300 pb-1">
-              {gh.operativeHeading}
+              {collapseDuplicateParens(gh.operativeHeading)}
             </div>
           )
         });
@@ -1200,10 +1202,10 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                       className={idx < formattedDoc.scheduleItems.length - 1 ? 'border-b border-slate-300' : ''}
                     >
                       <td className="px-2.5 py-1.5 font-semibold text-slate-800 bg-slate-50 border-r border-slate-300 w-[38%] align-top">
-                        {item.label}
+                        {collapseDuplicateParens(item.label)}
                       </td>
                       <td className="px-2.5 py-1.5 text-slate-950 align-top">
-                        {item.value}
+                        {collapseDuplicateParens(item.value)}
                       </td>
                     </tr>
                   ))}
@@ -1216,7 +1218,9 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
       // 7. Numbered Clauses (split long bodies for clean A4 page breaks)
       formattedDoc.clauses.forEach((clause, idx) => {
-        const segments = splitLongClauseText(clause.body || '', 620);
+        const cleanBody = collapseDuplicateParens(clause.body || '');
+        const cleanTitle = collapseDuplicateParens(clause.title || '');
+        const segments = splitLongClauseText(cleanBody, 620);
         segments.forEach((seg, segIdx) => {
           list.push({
             id: `gemini_clause_${idx}_${segIdx}`,
@@ -1226,7 +1230,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                 {segIdx === 0 && (
                   <>
                     <strong className="font-bold">{clause.number}. </strong>
-                    {clause.title && <strong className="font-bold">{clause.title}: </strong>}
+                    {cleanTitle && <strong className="font-bold">{cleanTitle}: </strong>}
                   </>
                 )}
                 <span>{seg}</span>
@@ -1247,7 +1251,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                 VERIFICATION
               </div>
               <p className="text-justify text-[13.5px] leading-[1.6] text-slate-950">
-                {gExec.verificationClause.replace(/^verification\s*:?\s*/i, '')}
+                {collapseDuplicateParens(gExec.verificationClause.replace(/^verification\s*:?\s*/i, ''))}
               </p>
             </div>
           )
@@ -1261,7 +1265,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
           estHeight: Math.max(40, Math.ceil(gExec.closingStatement.length / 92) * 22 + 14),
           node: (
             <p className="text-justify mt-3 mb-2 text-[13.5px] leading-[1.6] font-medium text-slate-950 legal-keep-together">
-              {gExec.closingStatement}
+              {collapseDuplicateParens(gExec.closingStatement)}
             </p>
           )
         });
@@ -1283,16 +1287,16 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                 <div key={idx} className={sigCount === 1 ? 'text-right' : idx === 1 ? 'text-right' : 'text-left'}>
                   <div className="border-b border-slate-500 h-10 mb-1.5" />
                   <div className="text-[11.5px] font-bold uppercase tracking-wide text-slate-900">
-                    {sig.roleLabel}
+                    {stripOuterParens(sig.roleLabel || '')}
                   </div>
                   {sig.displayName && (
                     <div className="text-[12.5px] font-semibold text-slate-950 mt-0.5">
-                      {sig.displayName}
+                      {collapseDuplicateParens(sig.displayName)}
                     </div>
                   )}
                   {sig.subLabel && (
                     <div className="text-[11px] text-slate-600">
-                      {sig.subLabel}
+                      {collapseDuplicateParens(sig.subLabel)}
                     </div>
                   )}
                   {stampData?.verified && stampData?.uin && (
