@@ -37,6 +37,7 @@ import {
   formatLegalDocumentWithGemini,
   proofreadLegalDocumentWithGemini
 } from './api/_formatDocument.js';
+import { buildCompleteLegalPdfBuffer } from './api/_legalPdfBuilder.js';
 import formatSweepHandler from './api/format-sweep.js';
 import {
   isNeonMainDocConfigured,
@@ -597,51 +598,44 @@ async function handleRenderPdf(req: Request, res: Response) {
     return res.status(404).json({ success: false, error: `Order ${orderId} not found for PDF rendering` });
   }
   try {
-    let effectiveOrder = order;
-    const isReg = effectiveOrder.category === 'registration' || (effectiveOrder.registrationData && !effectiveOrder.legalData);
-    const isReq = classifySubmissionKind(effectiveOrder) === 'request';
-    const aiVersion = Number(effectiveOrder.legalData?.aiDraftVersion || 0);
-    if (
-      !isReg &&
-      !isReq &&
-      (!effectiveOrder.legalData?.aiFormatted || aiVersion < CURRENT_AI_DRAFT_VERSION) &&
-      process.env.GEMINI_API_KEY?.trim()
-    ) {
-      try {
-        const aiRes = await structureLegalDraftWithGemini(effectiveOrder, {
-          timeoutMs: 12000,
-          singleAttempt: true
-        });
-        if (aiRes?.aiFormatted && aiRes.orderData) {
-          effectiveOrder = aiRes.orderData;
-        }
-      } catch {
-        // Safely fall back to deterministic structured PDF generation
-      }
-    }
-
+    const effectiveOrder = req.body?.order && typeof req.body.order === 'object' ? req.body.order : order;
     const useOverlay = overlay || Boolean(effectiveOrder.stampData?.verified && (effectiveOrder.stampData?.scanUrl || effectiveOrder.stampData?.eStampPaperUrl));
-    const startPct = Number(effectiveOrder.stampData?.blankStartPercent) || 54;
-    const endPct = Number(effectiveOrder.stampData?.blankEndPercent) || 94;
-    const leftPctRaw = Number(effectiveOrder.stampData?.leftPaddingPercent);
-    const rightPctRaw = Number(effectiveOrder.stampData?.rightPaddingPercent);
-    const leftPct = Math.max(0, Math.min(35, Number.isFinite(leftPctRaw) ? leftPctRaw : 7));
-    const rightPct = Math.max(0, Math.min(70 - leftPct, Math.min(35, Number.isFinite(rightPctRaw) ? rightPctRaw : 7)));
-    const topBlank = Number(effectiveOrder.stampData?.topOffsetPt) || Math.round((startPct / 100) * 841.89);
-    const bottomBlank = Math.round((endPct / 100) * 841.89);
-    const leftBlank = Math.round((leftPct / 100) * 595.28);
-    const rightBlank = Math.round((rightPct / 100) * 595.28);
-    const pdfBuffer = await generateLegalAgreementPdf(
-      { ...effectiveOrder, overlayProvision: useOverlay },
-      {
-        overlayProvision: useOverlay,
-        topBlankSpace: topBlank,
-        bottomBlankSpace: bottomBlank,
-        leftBlankSpace: leftBlank,
-        rightBlankSpace: rightBlank,
-        stampImageBase64: useOverlay ? (effectiveOrder.stampData?.scanUrl || effectiveOrder.stampData?.eStampPaperUrl) : undefined
-      }
+    const isReg = effectiveOrder.category === 'registration' || (effectiveOrder.registrationData && !effectiveOrder.legalData);
+    const hasValidFormattedDoc = Boolean(
+      effectiveOrder.formattedDoc &&
+      (effectiveOrder.formattedDoc.source === 'groq' || effectiveOrder.formattedDoc.source === 'gemini') &&
+      (!effectiveOrder.dataHash || !effectiveOrder.formattedDoc.forHash || effectiveOrder.formattedDoc.forHash === effectiveOrder.dataHash) &&
+      effectiveOrder.formattedDoc.sections?.header &&
+      Array.isArray(effectiveOrder.formattedDoc.sections?.clauses) &&
+      effectiveOrder.formattedDoc.sections.clauses.length > 0
     );
+
+    let pdfBuffer: Buffer;
+    if (hasValidFormattedDoc || !isReg) {
+      pdfBuffer = await buildCompleteLegalPdfBuffer(effectiveOrder, { overlay: useOverlay });
+    } else {
+      const startPct = Number(effectiveOrder.stampData?.blankStartPercent) || 54;
+      const endPct = Number(effectiveOrder.stampData?.blankEndPercent) || 94;
+      const leftPctRaw = Number(effectiveOrder.stampData?.leftPaddingPercent);
+      const rightPctRaw = Number(effectiveOrder.stampData?.rightPaddingPercent);
+      const leftPct = Math.max(0, Math.min(35, Number.isFinite(leftPctRaw) ? leftPctRaw : 7));
+      const rightPct = Math.max(0, Math.min(70 - leftPct, Math.min(35, Number.isFinite(rightPctRaw) ? rightPctRaw : 7)));
+      const topBlank = Number(effectiveOrder.stampData?.topOffsetPt) || Math.round((startPct / 100) * 841.89);
+      const bottomBlank = Math.round((endPct / 100) * 841.89);
+      const leftBlank = Math.round((leftPct / 100) * 595.28);
+      const rightBlank = Math.round((rightPct / 100) * 595.28);
+      pdfBuffer = await generateLegalAgreementPdf(
+        { ...effectiveOrder, overlayProvision: useOverlay },
+        {
+          overlayProvision: useOverlay,
+          topBlankSpace: topBlank,
+          bottomBlankSpace: bottomBlank,
+          leftBlankSpace: leftBlank,
+          rightBlankSpace: rightBlank,
+          stampImageBase64: useOverlay ? (effectiveOrder.stampData?.scanUrl || effectiveOrder.stampData?.eStampPaperUrl) : undefined
+        }
+      );
+    }
     const dispositionParam = String(req.query?.disposition || req.body?.disposition || '').trim().toLowerCase();
     const dispositionType = dispositionParam === 'attachment' ? 'attachment' : 'inline';
     const safeBaseName = String(effectiveOrder.formName || 'Legal_Document')
@@ -816,7 +810,7 @@ app.post('/api/format-document', async (req: Request, res: Response) => {
   }
 });
 
-// Manual single-key AI Proofread / Copy-Editor Endpoint (keeps raw draft safe on failure)
+// Manual AI Proofread / Copy-Editor Endpoint (Groq primary -> Gemini fallback; keeps raw draft safe on failure)
 app.post('/api/proofread', async (req: Request, res: Response) => {
   try {
     const result = await proofreadLegalDocumentWithGemini(req.body);
@@ -824,17 +818,23 @@ app.post('/api/proofread', async (req: Request, res: Response) => {
       console.error('[POST /api/proofread] Failed:', {
         httpStatus: result.httpStatus,
         errorCode: result.errorCode,
+        provider: result.provider || 'none',
+        fallbackUsed: Boolean(result.fallbackUsed),
         model: result.model,
         attempts: result.attempts,
         retryable: result.retryable,
+        providerErrors: result.providerErrors || [],
         error: result.error
       });
       return res.status(result.httpStatus).json({
         success: false,
         errorCode: result.errorCode,
+        provider: result.provider || 'none',
+        fallbackUsed: Boolean(result.fallbackUsed),
         model: result.model,
         attempts: result.attempts,
         retryable: Boolean(result.retryable),
+        providerErrors: result.providerErrors || [],
         error: result.error
       });
     }

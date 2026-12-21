@@ -48,6 +48,7 @@ import {
   refineClausesWithDocumentSpecifics,
   resolveWitnessSelection,
   shouldDiscardPrebuiltPreamble,
+  stripOuterParens,
   syncVerificationClauseCount,
   synthesizeNaturalClauseFromEntry,
   VIEW_CORE_PERSON_PROP_NORMS
@@ -707,7 +708,13 @@ export async function generateLegalAgreementPdf(
         'addonprice', 'optionaladdon', 'deliveryfee', 'deliverycharge', 'handlingfee', 'subtotal',
         'grandtotal', 'finalamount', 'discountamount', 'totalpayablepostdelivery',
         'totalpayablepostdeliveryinr', 'totalpayableamount', 'totalamountpayable',
-        'totalamountpayableinr', 'totalprice', 'billingamount', 'invoicetotal'
+        'totalamountpayableinr', 'totalprice', 'billingamount', 'invoicetotal',
+        'selectedplan', 'planselected', 'planname', 'plan', 'plantype', 'planoption',
+        'chosenplan', 'pricingplan', 'checkoutplan', 'billingplan', 'orderplan',
+        'subscriptionplan', 'notaryplan', 'deliveryplan', 'deliverymode', 'deliverytype',
+        'signingmode', 'servicemode', 'servicetype', 'executionmode', 'processingmode',
+        'esignmode', 'esigntype', 'esignoption', 'digitalesign', 'onlinewithdigitalesign',
+        'packagename', 'selectedpackage', 'checkouttotal', 'ordertotalpaid'
       ]);
 
       // Extract clean, concise particulars rows (short key-value facts only; narratives go into Clauses)
@@ -864,24 +871,28 @@ export async function generateLegalAgreementPdf(
 
       // Preamble & Parties (Strict 4-Category Routing)
       ensurePageSpace(60);
+      const p1EntityType = stripOuterParens(p1.entityType);
+      const p1Designation = stripOuterParens(p1.designation);
+      const p2EntityType = p2 ? stripOuterParens(p2.entityType) : '';
+      const p2Designation = p2 ? stripOuterParens(p2.designation) : '';
       if (isAffidavitDoc) {
         const openingSentence = cleanLegalProseText(
           pickVal(effectivePreambleText) ||
-            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.aadhaar ? `, Aadhaar No. ${p1.aadhaar.length <= 4 ? `XXXX-XXXX-${p1.aadhaar}` : p1.aadhaar}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}${p1.email ? ` (Email: ${p1.email})` : ''}, do hereby solemnly affirm and declare on oath as under:`
+            `I, ${p1.fullName}${p1EntityType ? ` (${p1EntityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.aadhaar ? `, Aadhaar No. ${p1.aadhaar.length <= 4 ? `XXXX-XXXX-${p1.aadhaar}` : p1.aadhaar}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}${p1.email ? ` (Email: ${p1.email})` : ''}, do hereby solemnly affirm and declare on oath as under:`
         );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(openingSentence, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
         doc.moveDown(0.65);
       } else if (isNocDoc) {
         const nocIntro = cleanLegalProseText(
           pickVal(effectivePreambleText) ||
-            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.address ? `, owner / authorized signatory residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}, do hereby issue this No Objection Certificate at ${execLocComma} on this ${execDate}${nocRecipientName ? ` in favour of ${nocRecipientName}` : ''}${prop?.fullAddress ? ` in respect of premises situated at ${prop.fullAddress}` : ''}, and confirm as follows:`
+            `I, ${p1.fullName}${p1EntityType ? ` (${p1EntityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, holding PAN ${p1.pan}` : ''}${p1.address ? `, owner / authorized signatory residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? ` (Mob: ${p1.phone})` : ''}, do hereby issue this No Objection Certificate at ${execLocComma} on this ${execDate}${nocRecipientName ? ` in favour of ${nocRecipientName}` : ''}${prop?.fullAddress ? ` in respect of premises situated at ${prop.fullAddress}` : ''}, and confirm as follows:`
         );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(nocIntro, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
         doc.moveDown(0.65);
       } else if (isUnilateralDoc) {
         const declIntro = cleanLegalProseText(
           pickVal(effectivePreambleText) ||
-            `I, ${p1.fullName}${p1.entityType ? ` (${p1.entityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, PAN: ${p1.pan}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? `, Mobile: ${p1.phone}` : ''}${p1.email ? `, Email: ${p1.email}` : ''}, do hereby execute and declare this ${docTitle} at ${execLocComma} on this ${execDate} as follows:`
+            `I, ${p1.fullName}${p1EntityType ? ` (${p1EntityType})` : ''}${p1.relativeName ? `, ${p1.relationshipType} ${p1.relativeName}` : ''}${p1.age ? `, ${formatAgeOrDobSegment(p1.age)}` : ''}${p1.pan ? `, PAN: ${p1.pan}` : ''}${p1.address ? `, residing at ${p1.address}${p1.pincode && !String(p1.address).includes(p1.pincode) ? ` - ${p1.pincode}` : ''}` : ''}${p1.phone ? `, Mobile: ${p1.phone}` : ''}${p1.email ? `, Email: ${p1.email}` : ''}, do hereby execute and declare this ${docTitle} at ${execLocComma} on this ${execDate} as follows:`
         );
         doc.font('Times-Roman').fontSize(10).fillColor('#1e293b').text(declIntro, activeLeft(), doc.y, { width: activeWidth(), align: 'justify' });
         doc.moveDown(0.65);
@@ -895,11 +906,11 @@ export async function generateLegalAgreementPdf(
 
         ensurePageSpace(65);
         const p1Parts: string[] = [p1.fullName];
-        if (p1.entityType) p1Parts.push(`(${p1.entityType})`);
+        if (p1EntityType) p1Parts.push(`(${p1EntityType})`);
         if (p1.gstin) p1Parts.push(`GSTIN: ${p1.gstin}`);
         if (p1.cin) p1Parts.push(`CIN: ${p1.cin}`);
         if (p1.authorizedSignatory) {
-          p1Parts.push(`represented by its Authorized Signatory ${p1.authorizedSignatory}${p1.designation ? ` (${p1.designation})` : ''}`);
+          p1Parts.push(`represented by its Authorized Signatory ${p1.authorizedSignatory}${p1Designation ? ` (${p1Designation})` : ''}`);
         }
         if (p1.relativeName) p1Parts.push(`${p1.relationshipType} ${p1.relativeName}`);
         if (p1.age) p1Parts.push(formatAgeOrDobSegment(p1.age));
@@ -926,11 +937,11 @@ export async function generateLegalAgreementPdf(
           doc.moveDown(0.2);
 
           const p2Parts: string[] = [p2.fullName || roleLabels.party2Short];
-          if (p2.entityType) p2Parts.push(`(${p2.entityType})`);
+          if (p2EntityType) p2Parts.push(`(${p2EntityType})`);
           if (p2.gstin) p2Parts.push(`GSTIN: ${p2.gstin}`);
           if (p2.cin) p2Parts.push(`CIN: ${p2.cin}`);
           if (p2.authorizedSignatory) {
-            p2Parts.push(`represented by its Authorized Signatory ${p2.authorizedSignatory}${p2.designation ? ` (${p2.designation})` : ''}`);
+            p2Parts.push(`represented by its Authorized Signatory ${p2.authorizedSignatory}${p2Designation ? ` (${p2Designation})` : ''}`);
           }
           if (p2.relativeName) p2Parts.push(`${p2.relationshipType} ${p2.relativeName}`);
           if (p2.age) p2Parts.push(formatAgeOrDobSegment(p2.age));
@@ -1139,14 +1150,18 @@ export async function generateLegalAgreementPdf(
         const cleanTitleStr = polishUserSubmittedProse(
           String(cl.title || '').replace(/^(?:\s*(?:clause|covenant|affirmation|para(?:graph)?)?\s*\d+\s*[.):\-–—]+\s*)+/i, '').trim()
         );
-        const title = cleanTitleStr && !/^clause\s*\d+$/i.test(cleanTitleStr) ? `${cleanTitleStr}: ` : '';
+        const hasTitle = Boolean(cleanTitleStr && !/^clause\s*\d+$/i.test(cleanTitleStr));
         const body = polishUserSubmittedProse(
           String(cl.body || '').replace(/^(?:\s*(?:clause|covenant|affirmation|para(?:graph)?)?\s*\d+\s*[.):\-–—]+\s*)+/i, '').trim()
         );
-        const approxH = Math.max(28, Math.ceil((title.length + body.length) / 72) * 14 + 14);
+        const approxH = Math.max(30, Math.ceil((cleanTitleStr.length + body.length) / 72) * 14 + 16);
         ensurePageSpace(Math.min(110, approxH));
-        doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(`${index + 1}. ${title}`, activeLeft(), doc.y, { width: activeWidth(), continued: true });
-        doc.font('Times-Roman').fillColor('#1e293b').text(body, { align: 'justify', width: activeWidth() });
+        if (hasTitle) {
+          doc.font('Times-Bold').fontSize(9.5).fillColor('#0f172a').text(`${index + 1}. ${cleanTitleStr}`, activeLeft(), doc.y, { width: activeWidth(), lineGap: 1.5 });
+          doc.font('Times-Roman').fontSize(9.5).fillColor('#1e293b').text(body, activeLeft(), doc.y + 1, { align: 'justify', width: activeWidth(), lineGap: 2 });
+        } else {
+          doc.font('Times-Roman').fontSize(9.5).fillColor('#1e293b').text(`${index + 1}. ${body}`, activeLeft(), doc.y, { align: 'justify', width: activeWidth(), lineGap: 2 });
+        }
         doc.moveDown(0.45);
       });
 

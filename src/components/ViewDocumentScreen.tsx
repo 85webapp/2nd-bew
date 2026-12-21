@@ -26,6 +26,7 @@ import {
   clearCachedFormattedDocument,
   computeFormatPayloadHash,
   fromFormattedDocSnapshot,
+  isAiFormattedSource,
   setCachedFormattedDocument,
   toFormattedDocSnapshot
 } from '../utils/formatDocumentTypes';
@@ -187,6 +188,13 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
     if (isLegalForm && order.id) {
       setIsDownloadingPdf(true);
       const useOverlay = Boolean(activeOverlay || viewSection === 'stamp_paper');
+      const liveOrderForPdf: Order = formattedDoc
+        ? {
+            ...order,
+            dataHash: formattedDoc.payloadHash || order.dataHash,
+            formattedDoc: toFormattedDocSnapshot(formattedDoc, proofreadMeta)
+          }
+        : order;
       const getRenderUrl = `/api/esign?action=render-pdf&orderId=${encodeURIComponent(order.id)}&overlay=${useOverlay ? 'true' : 'false'}&disposition=attachment`;
       await downloadPdfSafely({
         url: '/api/esign?action=render-pdf',
@@ -195,7 +203,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
           action: 'render-pdf',
           orderId: order.id,
           overlay: useOverlay,
-          order
+          order: liveOrderForPdf
         },
         attachmentFallbackUrl: getRenderUrl,
         filename: `${safeName}_${order.id}.pdf`
@@ -272,11 +280,17 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
 
       if (seq !== activeProofreadSeqRef.current) return;
 
-      if (!res.ok || !data || data.success !== true || data.source !== 'gemini' || !data.header || !Array.isArray(data.clauses)) {
+      if (!res.ok || !data || data.success !== true || !isAiFormattedSource(data.source) || !data.header || !Array.isArray(data.clauses)) {
+        const providerDetail =
+          Array.isArray(data?.providerErrors) && data.providerErrors.length > 0
+            ? ` [${data.providerErrors
+                .map((pe: any) => `${String(pe?.provider || 'ai').toUpperCase()}: ${String(pe?.errorCode || pe?.httpStatus || 'ERR')}`)
+                .join(' → ')}]`
+            : '';
         const errPayload = {
           status: res.status || 502,
           errorCode: String(data?.errorCode || `HTTP_${res.status || 502}`),
-          error: String(data?.error || 'AI proofreading failed. Your raw draft is completely safe.')
+          error: `${String(data?.error || 'AI proofreading failed. Your raw draft is completely safe.')}${providerDetail}`
         };
         setAiError(errPayload);
         setIsSendingToAi(false);
@@ -295,7 +309,9 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
         autoCorrectedCount: scan.autoCorrectedCount,
         autoCorrectedItems: scan.autoCorrectedItems,
         remainingMistakes: scan.remainingMistakes,
-        model: scan.doc.model || 'gemini-4-hydrogen'
+        model: scan.doc.model || (data.source === 'groq' ? 'llama-3.3-70b-versatile' : 'gemini-4-hydrogen'),
+        provider: data.provider || data.source,
+        fallbackUsed: Boolean(data.fallbackUsed)
       };
 
       setCachedFormattedDocument(order.id, scan.doc);
@@ -344,7 +360,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
 
   const renderAiActionBar = () => {
     if (!isLegalForm) return null;
-    const isApprovedByAi = Boolean(formattedDoc && formattedDoc.source === 'gemini');
+    const isApprovedByAi = Boolean(formattedDoc && isAiFormattedSource(formattedDoc.source));
     const remainingMistakes = proofreadMeta?.remainingMistakes || [];
     const hasMistakes = isApprovedByAi && remainingMistakes.length > 0;
 

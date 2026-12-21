@@ -90,13 +90,27 @@ input[type="date"]::-webkit-calendar-picker-indicator {
     margin: 0 !important;
     padding: 0 !important;
     box-shadow: none !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
 
-  .print-only-container > div {
+  .print-only-container > div,
+  .a4-sheet-wrapper {
     margin: 0 !important;
     padding: 0 !important;
     width: 210mm !important;
     height: auto !important;
+    min-height: 297mm !important;
+    max-height: none !important;
+    overflow: visible !important;
+    page-break-after: always;
+    break-after: page;
+  }
+
+  .a4-sheet-wrapper:last-child {
+    page-break-after: auto !important;
+    break-after: auto !important;
   }
 
   .page-break-after,
@@ -105,8 +119,18 @@ input[type="date"]::-webkit-calendar-picker-indicator {
     break-after: page;
     box-shadow: none !important;
     border: none !important;
-    margin: 0 auto !important;
+    margin: 0 !important;
+    width: 210mm !important;
+    height: 297mm !important;
     transform: none !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .a4-sheet-wrapper .a4-sheet-page {
+    page-break-after: auto !important;
+    break-after: auto !important;
   }
 
   .a4-sheet-page:last-child {
@@ -114,9 +138,17 @@ input[type="date"]::-webkit-calendar-picker-indicator {
     break-after: auto;
   }
 
-  .legal-keep-together {
-    page-break-inside: avoid;
-    break-inside: avoid;
+  .a4-sheet-content {
+    overflow: visible !important;
+  }
+
+  .legal-keep-together,
+  table,
+  tr,
+  thead,
+  tfoot {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
   }
 
   @page {

@@ -15,6 +15,10 @@ import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 
 export const FORMAT_MODEL_NAME = 'gemini-4-hydrogen';
+export const GROQ_DEFAULT_MODEL = 'llama-3.3-70b-versatile';
+const GROQ_CHAT_COMPLETIONS_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const GROQ_TIMEOUT_MS = 15000;
+const GEMINI_PROOFREAD_TIMEOUT_MS = 20000;
 const MAX_TOTAL_ATTEMPTS = 3;
 const TOTAL_DEADLINE_MS = 45000;
 const PER_ATTEMPT_TIMEOUT_MS = 12000;
@@ -69,28 +73,66 @@ function getGeminiClientForKey(apiKey) {
  * "Consideration", "IP Address" (cyber/NDA), or "Is Above 18" (competency).
  */
 const BANNED_META_KEY_RE =
-  /^(?:show\s*status(?:\s*box)?|submission\s*(?:kind|type|mode|overview)|total\s*(?:amount\s*)?payable\s*post[\s-]*delivery(?:\s*\(inr\))?|checkout\s*total|order\s*total\s*paid|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|witness\s*add[\s-]*on|with\s*witness\s*sign(?:\s*\([^)]*\))?|consent\s*proof|user[\s-]*agent|record\s*hash|hmac|page\s*number|section\s*title)$/i;
+  /^(?:show\s*status(?:\s*box)?|submission\s*(?:kind|type|mode|overview)|total\s*(?:amount\s*)?payable\s*post[\s-]*delivery(?:\s*\(inr\))?|checkout\s*total|order\s*total\s*paid|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|witness\s*add[\s-]*on|with\s*witness\s*sign(?:\s*\([^)]*\))?|selected\s*plan|plan\s*selected|plan\s*(?:name|type|option)?|chosen\s*plan|pricing\s*plan|checkout\s*plan|billing\s*plan|order\s*plan|subscription\s*plan|notary\s*plan|delivery\s*(?:plan|mode|type)|signing\s*mode|service\s*(?:mode|type)|execution\s*mode|processing\s*mode|e[\s-]*sign\s*(?:mode|type|option)|digital\s*e[\s-]*sign|package\s*name|selected\s*package|consent\s*proof|user[\s-]*agent|record\s*hash|hmac|page\s*number|section\s*title)$/i;
 
 /**
  * Narrow text leak filter — only matches unmistakable admin/checkout/platform leaks.
  * Does NOT match genuine commercial numbers like "₹49", "₹500", "Total Price: ₹25,000", etc.
  */
 const BANNED_TEXT_RE =
-  /total\s*(?:amount\s*)?payable\s*post[\s-]*delivery|with\s*witness\s*sign\s*\(\s*\+?\s*(?:₹|rs\.?|inr)|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|\bmandatory\s+yes\s*49\b|\bsubmission\s*kind\s*:|\bshow\s*status\s*:|\+\s*(?:₹|rs\.?|inr)\s*49\s*(?:optional|add[\s-]*on)|admin\s*panel\s*legal\s*compliance|cotrix\s+tax\s*&?\s*compliance|platform\s+neutrality|important\s+legal\s+notice\s*&?\s*user\s+indemnity/i;
+  /total\s*(?:amount\s*)?payable\s*post[\s-]*delivery|with\s*witness\s*sign\s*\(\s*\+?\s*(?:₹|rs\.?|inr)|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|\bmandatory\s+yes\s*49\b|\bselected\s*plan\b|\bplan\s+is\s+100\s*%\s*online\b|\b100\s*%\s*online\s*\(\s*with\s*digital\s*e[\s-]*sign\s*\)|\bwith\s*digital\s*e[\s-]*sign\b|\b100\s*%\s*online\b|\bdigital\s*e[\s-]*sign\b|\b(?:physical|courier|express|doorstep)\s+delivery\s+plan\b|\bcheckout\s*total\b|\border\s*total\s*paid\b|\bsubmission\s*kind\s*:|\bshow\s*status\s*:|\+\s*(?:₹|rs\.?|inr)\s*49\s*(?:optional|add[\s-]*on)|admin\s*panel\s*legal\s*compliance|cotrix\s+tax\s*&?\s*compliance|platform\s+neutrality|important\s+legal\s+notice\s*&?\s*user\s+indemnity/i;
+
+function collapseDuplicateParens(val) {
+  let s = String(val || '');
+  let prev = '';
+  let guard = 0;
+  while (s !== prev && guard < 6) {
+    prev = s;
+    s = s.replace(/\(\s*\(([^()]+)\)\s*\)/g, '($1)');
+    guard += 1;
+  }
+  return s;
+}
+
+function stripOuterParens(val) {
+  let s = String(val || '').trim();
+  if (!s) return '';
+  let guard = 0;
+  while (guard < 6 && s.startsWith('(') && s.endsWith(')')) {
+    let depth = 0;
+    let wrapsAll = true;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '(') depth += 1;
+      else if (s[i] === ')') depth -= 1;
+      if (depth === 0 && i < s.length - 1) {
+        wrapsAll = false;
+        break;
+      }
+    }
+    if (!wrapsAll) break;
+    s = s.slice(1, -1).trim();
+    guard += 1;
+  }
+  return collapseDuplicateParens(s).replace(/\s{2,}/g, ' ').trim();
+}
 
 /**
  * Strips ONLY explicit optional/add-on UI badges such as "(+₹49 Optional)",
- * "(+₹100 Add-on)", "+₹49 optional", or "With Witness Sign (+₹49 Optional)".
- * Preserves genuine monetary values like "(+₹500 maintenance)" or "₹10,000 + ₹49 water charge".
+ * "(+₹100 Add-on)", "+₹49 optional", or "With Witness Sign (+₹49 Optional)",
+ * plus unmistakable checkout/plan text like "100% Online (With Digital E-Sign)".
  */
 function stripAddOnBadges(s) {
-  return String(s || '')
-    .replace(/\bwith\s*witness\s*sign\s*\(\s*\+?\s*(?:₹|rs\.?|inr)\s*\d[\d,]*(?:\.\d+)?[^)]*\)/gi, '')
-    .replace(/\(\s*\+\s*(?:₹|rs\.?|inr)\s*\d[\d,]*(?:\.\d+)?\s*(?:optional|extra|add[\s-]*on)\s*\)/gi, '')
-    .replace(/\s*\+\s*(?:₹|rs\.?|inr)\s*49\s*(?:optional|add[\s-]*on)\b/gi, '')
-    .replace(/admin\s*panel\s*legal\s*compliance/gi, '')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
+  return collapseDuplicateParens(
+    String(s || '')
+      .replace(/\bwith\s*witness\s*sign\s*\(\s*\+?\s*(?:₹|rs\.?|inr)\s*\d[\d,]*(?:\.\d+)?[^)]*\)/gi, '')
+      .replace(/\(\s*\+\s*(?:₹|rs\.?|inr)\s*\d[\d,]*(?:\.\d+)?\s*(?:optional|extra|add[\s-]*on)\s*\)/gi, '')
+      .replace(/\s*\+\s*(?:₹|rs\.?|inr)\s*49\s*(?:optional|add[\s-]*on)\b/gi, '')
+      .replace(/\bselected\s*plan\s*:\s*[^.\n]+\.?/gi, '')
+      .replace(/\b100\s*%\s*online\s*\(\s*with\s*digital\s*e[\s-]*sign\s*\)/gi, '')
+      .replace(/admin\s*panel\s*legal\s*compliance/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+  );
 }
 
 function stripLeadingCurrencyFromAddr(s) {
@@ -404,11 +446,11 @@ export function validateAndSanitizeFormattedOutput(parsed, input) {
 
   const partyBlocks = parsed.partyBlocks
     .map((p) => ({
-      roleLabel: sanitizeText(p?.roleLabel || 'FIRST PARTY'),
-      shortRole: sanitizeText(p?.shortRole || p?.roleLabel || 'FIRST PARTY'),
-      entityType: sanitizeText(p?.entityType),
-      displayName: sanitizeText(p?.displayName),
-      introductionParagraph: stripLeadingCurrencyFromAddr(sanitizeText(p?.introductionParagraph))
+      roleLabel: stripOuterParens(sanitizeText(p?.roleLabel || 'FIRST PARTY')),
+      shortRole: stripOuterParens(sanitizeText(p?.shortRole || p?.roleLabel || 'FIRST PARTY')),
+      entityType: stripOuterParens(sanitizeText(p?.entityType)),
+      displayName: collapseDuplicateParens(sanitizeText(p?.displayName)),
+      introductionParagraph: collapseDuplicateParens(stripLeadingCurrencyFromAddr(sanitizeText(p?.introductionParagraph)))
     }))
     .filter((p) => p.displayName || p.introductionParagraph);
 
@@ -837,31 +879,323 @@ STRICT COPY-EDITING RULES:
    - Never invent missing facts, stamp duty amounts (never invent ₹500), second parties, or witnesses.
 2. ALLOWED IMPROVEMENTS ONLY:
    - Fix spelling/typos on GENERAL prose and common item/property words (e.g., "Almara"/"Almari" -> "Almirah", "Bad" -> "Bed", "T.V" -> "TV", "5 Day" -> "5 Days", "10 Month" -> "10 Months").
-   - Fix English grammar, capitalization (proper nouns, Title Case headings, sentence-case body, standard acronyms like PAN/GST/NOC/NDA/IMEI/RC), conjunctions, punctuation, spacing, and obvious repeated words.
+   - Fix English grammar, capitalization (proper nouns, Title Case headings, sentence-case body, standard acronyms like PAN/GST/NOC/NDA/IMEI/RC), conjunctions, punctuation, spacing, double brackets (e.g., "((THE DEPONENT))" -> "(THE DEPONENT)"), and obvious repeated words.
    - Polish informal/broken user clauses & Hinglish terms/conditions into formal, clean Indian legal English while keeping every underlying fact/number/name intact.
-   - Remove accidental internal UI/billing text (Total Price, Total Payable Post-Delivery, +₹49 Optional, Submission Kind, Show Status, Document Category, State / Union Territory Selected, Type of Document, Mandatory, Optional, internal IDs, platform indemnity text).
+   - Remove accidental internal UI/billing/checkout text (Selected Plan, 100% Online, With Digital E-Sign, Delivery Plan, Total Price, Total Payable Post-Delivery, +₹49 Optional, Submission Kind, Show Status, Document Category, State / Union Territory Selected, Type of Document, Mandatory, Optional, internal IDs, platform indemnity text).
 3. DYNAMIC STRUCTURE:
    - Build partyBlocks & signatories strictly for the parties present in the input (1 party for affidavits/NOCs/declarations, 2+ for bilateral agreements).
    - Use consistent party terminology (LANDLORD/LESSOR & TENANT/LESSEE for rent/lease, LICENSOR & LICENSEE for leave & license, SELLER & BUYER for sale, DEPONENT for affidavit, OWNER/ISSUER for NOC, DECLARANT for declaration).
-   - Return ONLY valid JSON matching the requested schema.`;
+   - Return ONLY valid JSON matching the exact required schema.`;
+
+const GROQ_JSON_SHAPE_GUIDE = `
+
+REQUIRED JSON OUTPUT SHAPE (return ONLY this JSON object, no markdown fences, no commentary):
+{
+  "header": {
+    "documentTitle": "string (uppercase legal title)",
+    "documentCategory": "agreement" | "affidavit" | "noc" | "sub-noc" | "declaration",
+    "statutoryArticle": "string (or empty string)",
+    "jurisdictionLine": "string",
+    "stampDutyAmount": number (exact positive input value or 0),
+    "stampDutyPaidBy": "string",
+    "executionDate": "DD/MM/YYYY",
+    "executionPlace": "string",
+    "commencementDate": "string (or empty string)",
+    "tenure": "string (or empty string)",
+    "preambleText": "string",
+    "recitalText": "string (empty for affidavits/NOCs)",
+    "operativeHeading": "string"
+  },
+  "partyBlocks": [
+    { "roleLabel": "string", "shortRole": "string", "entityType": "string", "displayName": "string", "introductionParagraph": "string" }
+  ],
+  "clauses": [
+    { "number": 1, "title": "string (Title Case, no number prefix)", "body": "string (clean sentence-case prose, no number prefix, ends with period)" }
+  ],
+  "scheduleItems": [
+    { "label": "string", "value": "string" }
+  ],
+  "executionBlocks": {
+    "verificationClause": "string (mandatory for affidavits/declarations, exact clause count; empty for agreements/NOCs)",
+    "closingStatement": "string",
+    "signatories": [ { "roleLabel": "string", "displayName": "string", "subLabel": "string" } ],
+    "witnesses": [ { "label": "string", "displayName": "string", "details": "string" } ]
+  }
+}`;
+
+function redactSecrets(msg) {
+  return String(msg || '')
+    .replace(/\bgsk_[A-Za-z0-9_-]{10,}/g, '[REDACTED_KEY]')
+    .replace(/\bAIza[A-Za-z0-9_-]{10,}/g, '[REDACTED_KEY]')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]{10,}/gi, 'Bearer [REDACTED]')
+    .slice(0, 320);
+}
+
+function classifyGroqError(err, statusNum = 0, modelName = GROQ_DEFAULT_MODEL) {
+  const msg = redactSecrets(err?.message || 'Groq API call failed.');
+  const errName = String(err?.name || '');
+  const code = Number(statusNum || err?.status || err?.statusCode || 0);
+  if (
+    err?.code === 'TIMEOUT' ||
+    err?.code === 'ETIMEDOUT' ||
+    errName === 'AbortError' ||
+    errName === 'TimeoutError' ||
+    /timed?\s*out|aborted/i.test(msg)
+  ) {
+    return { httpStatus: 504, errorCode: 'TIMEOUT', retryable: true, error: `Groq (${modelName}) timed out: ${msg}` };
+  }
+  if (code === 503 || /unavailable|overloaded|service unavailable/i.test(msg)) {
+    return { httpStatus: 503, errorCode: 'SERVICE_OVERLOADED', retryable: true, error: `Groq (${modelName}) unavailable (HTTP ${code || 503}): ${msg}` };
+  }
+  if (code === 429 || /rate\s*limit|quota|tokens?\s*per\s*minute/i.test(msg)) {
+    return { httpStatus: 429, errorCode: 'RATE_LIMITED', retryable: true, error: `Groq (${modelName}) rate limit exceeded (HTTP ${code || 429}): ${msg}` };
+  }
+  if (code === 401 || code === 403 || /invalid\s*api\s*key|unauthorized/i.test(msg)) {
+    return { httpStatus: 502, errorCode: 'AUTH_ERROR', retryable: false, error: `Groq API key rejected (HTTP ${code || 401}).` };
+  }
+  if (code === 404 || /model_not_found|does not exist/i.test(msg)) {
+    return { httpStatus: 502, errorCode: 'MODEL_NOT_FOUND', retryable: false, error: `Groq model "${modelName}" not found (HTTP ${code || 404}): ${msg}` };
+  }
+  const isNetwork = /ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|network/i.test(msg) || code === 502 || code === 504;
+  return {
+    httpStatus: code >= 400 && code < 600 ? code : 502,
+    errorCode: 'UPSTREAM_ERROR',
+    retryable: isNetwork || code >= 500,
+    error: `Groq (${modelName}) upstream error${code ? ` (HTTP ${code})` : ''}: ${msg}`
+  };
+}
+
+function parseJsonResponseText(rawText) {
+  const jsonCandidate = String(rawText || '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(jsonCandidate);
+}
+
+async function callGroqProofread(apiKey, userPrompt, sanitized) {
+  const modelName = (process.env.GROQ_MODEL || GROQ_DEFAULT_MODEL).trim() || GROQ_DEFAULT_MODEL;
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort();
+  }, GROQ_TIMEOUT_MS);
+
+  try {
+    const resp = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model: modelName,
+        temperature: 0.1,
+        response_format: { type: 'json_object' },
+        messages: [
+          {
+            role: 'system',
+            content: `${PROOFREAD_SYSTEM_INSTRUCTION}${GROQ_JSON_SHAPE_GUIDE}`
+          },
+          {
+            role: 'user',
+            content: userPrompt
+          }
+        ]
+      }),
+      signal: controller.signal
+    });
+
+    if (!resp.ok) {
+      let errDetail = '';
+      try {
+        const errJson = await resp.json();
+        errDetail = errJson?.error?.message || errJson?.message || '';
+      } catch {
+        errDetail = await resp.text().catch(() => '');
+      }
+      const classified = classifyGroqError(new Error(errDetail || `HTTP ${resp.status}`), resp.status, modelName);
+      return { ok: false, provider: 'groq', model: modelName, ...classified };
+    }
+
+    let payload;
+    try {
+      payload = await resp.json();
+    } catch (jsonErr) {
+      return {
+        ok: false,
+        provider: 'groq',
+        model: modelName,
+        httpStatus: 502,
+        errorCode: 'INVALID_AI_RESPONSE',
+        retryable: true,
+        error: `Groq (${modelName}) returned non-JSON HTTP response: ${redactSecrets(jsonErr?.message)}`
+      };
+    }
+
+    const rawText = String(payload?.choices?.[0]?.message?.content ?? '').trim();
+    if (!rawText) {
+      return {
+        ok: false,
+        provider: 'groq',
+        model: modelName,
+        httpStatus: 502,
+        errorCode: 'INVALID_AI_RESPONSE',
+        retryable: true,
+        error: `Groq (${modelName}) returned an empty proofread response.`
+      };
+    }
+
+    let parsed;
+    try {
+      parsed = parseJsonResponseText(rawText);
+    } catch (parseErr) {
+      return {
+        ok: false,
+        provider: 'groq',
+        model: modelName,
+        httpStatus: 502,
+        errorCode: 'INVALID_AI_RESPONSE',
+        retryable: true,
+        error: `Groq (${modelName}) returned invalid JSON: ${redactSecrets(parseErr?.message)}`
+      };
+    }
+
+    const validated = validateAndSanitizeFormattedOutput(parsed, sanitized);
+    if (!validated.ok) {
+      return {
+        ok: false,
+        provider: 'groq',
+        model: modelName,
+        httpStatus: 502,
+        errorCode: 'INVALID_AI_RESPONSE',
+        retryable: true,
+        error: redactSecrets(validated.error.replace(/Gemini/g, 'Groq'))
+      };
+    }
+
+    return { ok: true, provider: 'groq', model: modelName, data: validated.data };
+  } catch (err) {
+    const classified = classifyGroqError(err, 0, modelName);
+    return { ok: false, provider: 'groq', model: modelName, ...classified };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callGeminiProofread(apiKey, userPrompt, sanitized) {
+  const ai = getGeminiClientForKey(apiKey);
+  let timer;
+  try {
+    const apiPromise = ai.interactions.create(
+      {
+        model: FORMAT_MODEL_NAME,
+        input: userPrompt,
+        system_instruction: PROOFREAD_SYSTEM_INSTRUCTION,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: RESPONSE_SCHEMA
+        }
+      },
+      {
+        timeout_ms: GEMINI_PROOFREAD_TIMEOUT_MS,
+        retries: { strategy: 'none' }
+      }
+    );
+    apiPromise.catch(() => {});
+
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error(`Gemini proofread timed out after ${GEMINI_PROOFREAD_TIMEOUT_MS}ms.`);
+        err.code = 'TIMEOUT';
+        reject(err);
+      }, GEMINI_PROOFREAD_TIMEOUT_MS + 500);
+    });
+
+    const interaction = await Promise.race([apiPromise, timeoutPromise]);
+    const rawText = String(interaction?.output_text ?? '').trim();
+    if (!rawText) {
+      return {
+        ok: false,
+        provider: 'gemini',
+        model: FORMAT_MODEL_NAME,
+        httpStatus: 502,
+        errorCode: 'INVALID_AI_RESPONSE',
+        retryable: true,
+        error: `Gemini (${FORMAT_MODEL_NAME}) returned an empty proofread response.`
+      };
+    }
+
+    let parsed;
+    try {
+      parsed = parseJsonResponseText(rawText);
+    } catch (parseErr) {
+      return {
+        ok: false,
+        provider: 'gemini',
+        model: FORMAT_MODEL_NAME,
+        httpStatus: 502,
+        errorCode: 'INVALID_AI_RESPONSE',
+        retryable: true,
+        error: `Gemini (${FORMAT_MODEL_NAME}) returned invalid JSON: ${redactSecrets(parseErr?.message)}`
+      };
+    }
+
+    const validated = validateAndSanitizeFormattedOutput(parsed, sanitized);
+    if (!validated.ok) {
+      return {
+        ok: false,
+        provider: 'gemini',
+        model: FORMAT_MODEL_NAME,
+        httpStatus: 502,
+        errorCode: 'INVALID_AI_RESPONSE',
+        retryable: true,
+        error: redactSecrets(validated.error)
+      };
+    }
+
+    return { ok: true, provider: 'gemini', model: FORMAT_MODEL_NAME, data: validated.data };
+  } catch (err) {
+    const classified = classifyGeminiError(err);
+    return {
+      ok: false,
+      provider: 'gemini',
+      model: FORMAT_MODEL_NAME,
+      httpStatus: classified.httpStatus,
+      errorCode: classified.errorCode,
+      retryable: Boolean(classified.retryable),
+      error: redactSecrets(classified.error)
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 /**
- * Single-key, manual-only AI Proofreader (POST /api/proofread).
- * - Uses ONLY process.env.GEMINI_API_KEY (no 3-key blind failover loop).
- * - Disables SDK hidden retries so 429/503/504 return cleanly & fast, keeping raw draft safe.
- * - Accepts optional `previousMistakes` array when user clicks "Resend to AI".
+ * Manual-only AI Proofreader (POST /api/proofread) with strict provider order:
+ *   1. Groq primary  (process.env.GROQ_API_KEY, single attempt, ~15s timeout)
+ *   2. Gemini fallback (process.env.GEMINI_API_KEY, single attempt, ~20s timeout, NO 3-key loop)
+ * - Only falls back to Gemini if Groq is missing, fails, 429/503, times out, or returns invalid JSON.
+ * - Never logs or exposes API key values.
+ * - If both fail, returns clean non-200 error with providerErrors so raw draft stays safe.
  */
 export async function proofreadLegalDocumentWithGemini(rawInput) {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey) {
+  const groqKey = (process.env.GROQ_API_KEY || '').trim();
+  const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+
+  if (!groqKey && !geminiKey) {
     return {
       ok: false,
       httpStatus: 503,
       errorCode: 'MISSING_API_KEY',
-      model: FORMAT_MODEL_NAME,
+      provider: 'none',
+      fallbackUsed: false,
+      model: GROQ_DEFAULT_MODEL,
       attempts: 0,
       retryable: false,
-      error: 'GEMINI_API_KEY is not configured on the server.'
+      providerErrors: [],
+      error: 'Neither GROQ_API_KEY nor GEMINI_API_KEY is configured on the server.'
     };
   }
 
@@ -870,9 +1204,12 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
       ok: false,
       httpStatus: 400,
       errorCode: 'INVALID_INPUT',
-      model: FORMAT_MODEL_NAME,
+      provider: 'none',
+      fallbackUsed: false,
+      model: groqKey ? (process.env.GROQ_MODEL || GROQ_DEFAULT_MODEL) : FORMAT_MODEL_NAME,
       attempts: 0,
       retryable: false,
+      providerErrors: [],
       error: 'Request body must be a JSON object.'
     };
   }
@@ -883,9 +1220,12 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
       ok: false,
       httpStatus: 413,
       errorCode: 'PAYLOAD_TOO_LARGE',
-      model: FORMAT_MODEL_NAME,
+      provider: 'none',
+      fallbackUsed: false,
+      model: groqKey ? (process.env.GROQ_MODEL || GROQ_DEFAULT_MODEL) : FORMAT_MODEL_NAME,
       attempts: 0,
       retryable: false,
+      providerErrors: [],
       error: `Payload exceeds maximum supported size (${Math.round(MAX_PAYLOAD_BYTES / 1024)} KB).`
     };
   }
@@ -896,9 +1236,12 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
       ok: false,
       httpStatus: 400,
       errorCode: 'INVALID_INPUT',
-      model: FORMAT_MODEL_NAME,
+      provider: 'none',
+      fallbackUsed: false,
+      model: groqKey ? (process.env.GROQ_MODEL || GROQ_DEFAULT_MODEL) : FORMAT_MODEL_NAME,
       attempts: 0,
       retryable: false,
+      providerErrors: [],
       error: 'At least docType and non-empty parties, fields, or customNotes are required.'
     };
   }
@@ -933,96 +1276,119 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
     2
   )}`;
 
-  const ai = getGeminiClientForKey(apiKey);
-  const timeoutMs = 25000;
-  let timer;
-  try {
-    const apiPromise = ai.interactions.create(
-      {
-        model: FORMAT_MODEL_NAME,
-        input: userPrompt,
-        system_instruction: PROOFREAD_SYSTEM_INSTRUCTION,
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: RESPONSE_SCHEMA
+  const providerErrors = [];
+  let attempts = 0;
+
+  // 1) Primary: Groq (single attempt)
+  if (groqKey) {
+    attempts += 1;
+    const groqRes = await callGroqProofread(groqKey, userPrompt, sanitized);
+    if (groqRes.ok) {
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: {
+          success: true,
+          source: 'groq',
+          provider: 'groq',
+          fallbackUsed: false,
+          mode: 'proofread',
+          model: groqRes.model,
+          attempts,
+          payloadHash,
+          formattedAt: new Date().toISOString(),
+          ...groqRes.data
         }
-      },
-      {
-        timeout_ms: timeoutMs,
-        retries: { strategy: 'none' }
-      }
-    );
-    apiPromise.catch(() => {});
-
-    const timeoutPromise = new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        const err = new Error(`AI proofread timed out after ${timeoutMs}ms.`);
-        err.code = 'TIMEOUT';
-        reject(err);
-      }, timeoutMs + 500);
+      };
+    }
+    providerErrors.push({
+      provider: 'groq',
+      model: groqRes.model,
+      httpStatus: groqRes.httpStatus,
+      errorCode: groqRes.errorCode,
+      retryable: Boolean(groqRes.retryable),
+      error: groqRes.error
     });
-
-    const interaction = await Promise.race([apiPromise, timeoutPromise]);
-    const rawText = String(interaction?.output_text ?? '').trim();
-    if (!rawText) {
-      return {
-        ok: false,
-        httpStatus: 502,
-        errorCode: 'INVALID_AI_RESPONSE',
-        model: FORMAT_MODEL_NAME,
-        attempts: 1,
-        retryable: true,
-        error: `Gemini (${FORMAT_MODEL_NAME}) returned an empty proofread response.`
-      };
-    }
-
-    const jsonCandidate = rawText
-      .replace(/^```(?:json)?\s*/i, '')
-      .replace(/\s*```$/i, '')
-      .trim();
-    const parsed = JSON.parse(jsonCandidate);
-    const validated = validateAndSanitizeFormattedOutput(parsed, sanitized);
-    if (!validated.ok) {
-      return {
-        ok: false,
-        httpStatus: 502,
-        errorCode: 'INVALID_AI_RESPONSE',
-        model: FORMAT_MODEL_NAME,
-        attempts: 1,
-        retryable: true,
-        error: validated.error
-      };
-    }
-
-    return {
-      ok: true,
-      httpStatus: 200,
-      data: {
-        success: true,
-        source: 'gemini',
-        mode: 'proofread',
-        model: FORMAT_MODEL_NAME,
-        attempts: 1,
-        payloadHash,
-        formattedAt: new Date().toISOString(),
-        ...validated.data
-      }
-    };
-  } catch (err) {
-    const classified = classifyGeminiError(err);
-    return {
-      ok: false,
-      httpStatus: classified.httpStatus,
-      errorCode: classified.errorCode,
-      model: FORMAT_MODEL_NAME,
-      attempts: 1,
-      retryable: Boolean(classified.retryable),
-      error: classified.error
-    };
-  } finally {
-    if (timer) clearTimeout(timer);
+    console.warn('[POST /api/proofread] Primary provider (Groq) failed; attempting Gemini fallback if configured:', {
+      httpStatus: groqRes.httpStatus,
+      errorCode: groqRes.errorCode,
+      model: groqRes.model,
+      hasGeminiFallback: Boolean(geminiKey)
+    });
+  } else {
+    providerErrors.push({
+      provider: 'groq',
+      model: GROQ_DEFAULT_MODEL,
+      httpStatus: 503,
+      errorCode: 'MISSING_API_KEY',
+      retryable: false,
+      error: 'GROQ_API_KEY is not configured.'
+    });
   }
+
+  // 2) Fallback: Gemini (single key, single attempt, no 3-key failover loop)
+  if (geminiKey) {
+    attempts += 1;
+    const geminiRes = await callGeminiProofread(geminiKey, userPrompt, sanitized);
+    if (geminiRes.ok) {
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: {
+          success: true,
+          source: 'gemini',
+          provider: 'gemini',
+          fallbackUsed: Boolean(groqKey),
+          mode: 'proofread',
+          model: geminiRes.model,
+          attempts,
+          payloadHash,
+          formattedAt: new Date().toISOString(),
+          ...geminiRes.data
+        }
+      };
+    }
+    providerErrors.push({
+      provider: 'gemini',
+      model: geminiRes.model,
+      httpStatus: geminiRes.httpStatus,
+      errorCode: geminiRes.errorCode,
+      retryable: Boolean(geminiRes.retryable),
+      error: geminiRes.error
+    });
+  } else {
+    providerErrors.push({
+      provider: 'gemini',
+      model: FORMAT_MODEL_NAME,
+      httpStatus: 503,
+      errorCode: 'MISSING_API_KEY',
+      retryable: false,
+      error: 'GEMINI_API_KEY is not configured.'
+    });
+  }
+
+  const lastRealErr =
+    [...providerErrors].reverse().find((pe) => pe.errorCode !== 'MISSING_API_KEY') ||
+    providerErrors[providerErrors.length - 1];
+  const anyRetryable = providerErrors.some((pe) => pe.retryable);
+  const summaryParts = providerErrors
+    .filter((pe) => pe.errorCode !== 'MISSING_API_KEY' || providerErrors.length === 1)
+    .map((pe) => `${pe.provider.toUpperCase()}: ${pe.error}`);
+
+  return {
+    ok: false,
+    httpStatus: lastRealErr?.httpStatus || 502,
+    errorCode: lastRealErr?.errorCode || 'ALL_PROVIDERS_FAILED',
+    provider: 'none',
+    fallbackUsed: Boolean(groqKey && geminiKey),
+    model: lastRealErr?.model || FORMAT_MODEL_NAME,
+    attempts,
+    retryable: anyRetryable,
+    providerErrors,
+    error: summaryParts.join(' | ') || 'AI proofreading failed on all configured providers. Raw draft kept safe.'
+  };
 }
+
+export const proofreadLegalDocumentWithFailover = proofreadLegalDocumentWithGemini;
+
 

@@ -50,6 +50,7 @@ import {
   refineClausesWithDocumentSpecifics,
   resolveWitnessSelection,
   shouldDiscardPrebuiltPreamble,
+  stripOuterParens,
   syncVerificationClauseCount,
   synthesizeNaturalClauseFromEntry,
   VIEW_CORE_PERSON_PROP_NORMS
@@ -226,7 +227,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
   useSampleEStamp = false,
   formattedDoc = null
 }) => {
-  const isGeminiFormatted = Boolean(formattedDoc && formattedDoc.source === 'gemini');
+  const isGeminiFormatted = Boolean(formattedDoc && (formattedDoc.source === 'gemini' || formattedDoc.source === 'groq'));
   const stampData = useMemo(() => {
     const sd = safeObj(order?.stampData);
     return Object.keys(sd).length > 0 ? (sd as NonNullable<Order['stampData']>) : undefined;
@@ -403,9 +404,9 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         phone: pickVal(party1Raw.phone, party1Raw.mobile, nestedCtx.party1.phone, order?.clientPhone),
         email: pickVal(party1Raw.email, nestedCtx.party1.email, order?.clientEmail),
         address: polishAddressLine(rawAddr),
-        entityType: formatPersonProperName(pickVal(party1Raw.entityType, nestedCtx.party1.entityType)),
+        entityType: stripOuterParens(formatPersonProperName(pickVal(party1Raw.entityType, nestedCtx.party1.entityType))),
         authorizedSignatory: formatPersonProperName(pickVal(party1Raw.authorizedSignatory, nestedCtx.party1.authorizedSignatory)),
-        designation: polishUserSubmittedProse(pickVal(party1Raw.designation, nestedCtx.party1.designation)),
+        designation: stripOuterParens(polishUserSubmittedProse(pickVal(party1Raw.designation, nestedCtx.party1.designation))),
         gstin: pickVal(party1Raw.gstin, nestedCtx.party1.gstin).toUpperCase(),
         cin: pickVal(party1Raw.cin, nestedCtx.party1.cin).toUpperCase(),
         aadhaar: pickVal(party1Raw.aadhaar, party1Raw.aadhaarNumber, party1Raw.aadhaarLast4, nestedCtx.party1.aadhaar),
@@ -453,9 +454,9 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       phone,
       email,
       address,
-      entityType: formatPersonProperName(pickVal(p2.entityType, nestedCtx.party2?.entityType)),
+      entityType: stripOuterParens(formatPersonProperName(pickVal(p2.entityType, nestedCtx.party2?.entityType))),
       authorizedSignatory: formatPersonProperName(pickVal(p2.authorizedSignatory, nestedCtx.party2?.authorizedSignatory)),
-      designation: polishUserSubmittedProse(pickVal(p2.designation, nestedCtx.party2?.designation)),
+      designation: stripOuterParens(polishUserSubmittedProse(pickVal(p2.designation, nestedCtx.party2?.designation))),
       gstin: pickVal(p2.gstin, nestedCtx.party2?.gstin).toUpperCase(),
       cin: pickVal(p2.cin, nestedCtx.party2?.cin).toUpperCase(),
       aadhaar: pickVal(p2.aadhaar, p2.aadhaarNumber, p2.aadhaarLast4, nestedCtx.party2?.aadhaar),
@@ -1126,9 +1127,16 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
               <div className="mb-2.5 legal-keep-together">
                 <div className="text-[12px] font-bold uppercase tracking-wide text-slate-900 mb-0.5">
                   {pb.roleLabel}
-                  {pb.entityType ? (
-                    <span className="font-normal normal-case text-slate-600"> ({pb.entityType})</span>
-                  ) : null}
+                  {(() => {
+                    const cleanEntity = stripOuterParens(pb.entityType || '');
+                    const isDup =
+                      !cleanEntity ||
+                      cleanEntity.replace(/[^a-z0-9]/gi, '').toLowerCase() ===
+                        String(pb.roleLabel || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+                    return !isDup ? (
+                      <span className="font-normal normal-case text-slate-600"> ({cleanEntity})</span>
+                    ) : null;
+                  })()}
                 </div>
                 <p className="text-justify text-[13.5px] leading-[1.6] text-slate-900">
                   {pb.introductionParagraph}
@@ -2203,7 +2211,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                 width: `${Math.round(A4_WIDTH_PX * scale)}px`,
                 height: `${Math.round(A4_HEIGHT_PX * scale)}px`
               }}
-              className="mx-auto"
+              className="a4-sheet-wrapper mx-auto"
             >
               <div
                 style={{
@@ -2299,7 +2307,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
 
                 {/* Agreement Content Layer (Bounded inside 4-sided Print Box on Page 1, always at z-20 above e-Stamp) */}
                 <div
-                  className="absolute z-20"
+                  className="a4-sheet-content absolute z-20"
                   style={{
                     left: `${isOverlaidPage1 ? page1LeftPx : A4_SIDE_PADDING_PX}px`,
                     right: `${isOverlaidPage1 ? page1RightPx : A4_SIDE_PADDING_PX}px`,

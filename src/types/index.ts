@@ -306,7 +306,9 @@ export interface Order {
   formatNextRetryAt?: string;
   formattedDoc?: {
     forHash: string;
-    source: 'gemini';
+    source: 'gemini' | 'groq';
+    provider?: 'groq' | 'gemini';
+    fallbackUsed?: boolean;
     model: string;
     formattedAt: string;
     sections: {
@@ -323,6 +325,8 @@ export interface Order {
       autoCorrectedItems?: AiFactMismatch[];
       remainingMistakes: AiFactMismatch[];
       model: string;
+      provider?: 'groq' | 'gemini';
+      fallbackUsed?: boolean;
     };
   } | null;
   canonicalAttachments?: {

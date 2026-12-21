@@ -19,6 +19,7 @@ import {
 } from '../utils/qaPayloadUtils';
 import {
   buildFormatDocumentRequestFromOrder,
+  isAiFormattedSource,
   setCachedFormattedDocument,
   toFormattedDocSnapshot,
   FormattedLegalA4Document
@@ -271,7 +272,7 @@ export const EditView: React.FC<EditViewProps> = ({
                     body: JSON.stringify(reqPayload)
                   });
                   const data = await res.json().catch(() => ({}));
-                  if (!res.ok || !data?.success) {
+                  if (!res.ok || !data?.success || !isAiFormattedSource(data?.source)) {
                     throw new Error(data?.error || `AI proofread failed (HTTP ${res.status})`);
                   }
                   const rawFormatted = data as FormattedLegalA4Document;
@@ -282,7 +283,9 @@ export const EditView: React.FC<EditViewProps> = ({
                     autoCorrectedCount: scan.autoCorrectedCount,
                     autoCorrectedItems: scan.autoCorrectedItems,
                     remainingMistakes: scan.remainingMistakes,
-                    model: scan.doc.model || 'gemini-4-hydrogen'
+                    model: scan.doc.model || (data.source === 'groq' ? 'llama-3.3-70b-versatile' : 'gemini-4-hydrogen'),
+                    provider: data.provider || data.source,
+                    fallbackUsed: Boolean(data.fallbackUsed)
                   };
                   setCachedFormattedDocument(syncedPreviewOrder.id, scan.doc);
                   const snapshot = toFormattedDocSnapshot(scan.doc, meta);

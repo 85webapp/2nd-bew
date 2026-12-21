@@ -60,20 +60,26 @@ export default async function handler(req, res) {
       console.error(`[POST /api/${isProofread ? 'proofread' : 'format-document'}] Failed:`, {
         httpStatus: result.httpStatus,
         errorCode: result.errorCode,
+        provider: result.provider || (isProofread ? 'none' : 'gemini'),
+        fallbackUsed: Boolean(result.fallbackUsed),
         model: result.model,
-        keyIndex: result.keyIndex ?? (isProofread ? 1 : null),
+        keyIndex: result.keyIndex ?? null,
         attempts: result.attempts,
         retryable: result.retryable,
+        providerErrors: result.providerErrors || [],
         error: result.error
       });
       return res.status(result.httpStatus).json({
         success: false,
         errorCode: result.errorCode,
+        provider: result.provider || (isProofread ? 'none' : 'gemini'),
+        fallbackUsed: Boolean(result.fallbackUsed),
         model: result.model,
-        keyIndex: result.keyIndex ?? (isProofread ? 1 : null),
-        keysConfigured: result.keysConfigured ?? (isProofread ? 1 : 0),
+        keyIndex: result.keyIndex ?? null,
+        keysConfigured: result.keysConfigured ?? (isProofread ? undefined : 0),
         attempts: result.attempts,
         retryable: Boolean(result.retryable),
+        providerErrors: result.providerErrors || [],
         error: result.error
       });
     }

@@ -16,7 +16,8 @@ import {
   formatDateDDMMYYYY,
   formatPersonProperName,
   isMissingPlaceholderValue,
-  isPlatformIndemnityText
+  isPlatformIndemnityText,
+  stripOuterParens
 } from './legalDocumentHelpers';
 import { extractOrderQaDocument } from './qaPayloadUtils';
 
@@ -139,7 +140,9 @@ export interface FormattedExecutionBlocks {
 
 export interface FormattedLegalA4Document {
   success: true;
-  source: 'gemini';
+  source: 'gemini' | 'groq';
+  provider?: 'groq' | 'gemini';
+  fallbackUsed?: boolean;
   model: string;
   payloadHash: string;
   formattedAt: string;
@@ -169,10 +172,10 @@ const memoryCache = new Map<string, FormattedLegalA4Document>();
  * "IP Address", and "Is Above 18".
  */
 const ADMIN_META_KEY_RE =
-  /^(?:show\s*status(?:\s*box)?|submission\s*(?:kind|type|mode|overview)|total\s*(?:amount\s*)?payable\s*post[\s-]*delivery(?:\s*\(inr\))?|checkout\s*total|order\s*total\s*paid|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|witness\s*add[\s-]*on|with\s*witness\s*sign(?:\s*\([^)]*\))?|consent\s*proof|user[\s-]*agent|record\s*hash|hmac|page\s*number|section\s*title|signature\s*verified|encrypted\s*payload)$/i;
+  /^(?:show\s*status(?:\s*box)?|submission\s*(?:kind|type|mode|overview)|selected\s*plan|plan\s*(?:selected|name|type|option)?|chosen\s*plan|pricing\s*plan|checkout\s*plan|billing\s*plan|order\s*plan|notary\s*plan|delivery\s*(?:plan|mode|type)|signing\s*mode|service\s*(?:plan|mode|type)|execution\s*mode|processing\s*mode|e[\s-]*sign\s*(?:mode|type|option)|digital\s*e[\s-]*sign|package\s*name|selected\s*package|total\s*(?:amount\s*)?payable\s*post[\s-]*delivery(?:\s*\(inr\))?|checkout\s*total|order\s*total\s*paid|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|witness\s*add[\s-]*on|with\s*witness\s*sign(?:\s*\([^)]*\))?|consent\s*proof|user[\s-]*agent|record\s*hash|hmac|page\s*number|section\s*title|signature\s*verified|encrypted\s*payload)$/i;
 
 const ADMIN_LEAK_TEXT_RE =
-  /total\s*(?:amount\s*)?payable\s*post[\s-]*delivery|with\s*witness\s*sign\s*\(\s*\+?\s*(?:₹|rs\.?|inr)|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|\bmandatory\s+yes\s*49\b|\bsubmission\s*kind\s*:|\bshow\s*status\s*:|\+\s*(?:₹|rs\.?|inr)\s*49\s*(?:optional|add[\s-]*on)|admin\s*panel\s*legal\s*compliance|cotrix\s+tax\s*&?\s*compliance|platform\s+neutrality|important\s+legal\s+notice\s*&?\s*user\s+indemnity/i;
+  /total\s*(?:amount\s*)?payable\s*post[\s-]*delivery|with\s*witness\s*sign\s*\(\s*\+?\s*(?:₹|rs\.?|inr)|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|\bmandatory\s+yes\s*49\b|\bsubmission\s*kind\s*:|\bshow\s*status\s*:|\+\s*(?:₹|rs\.?|inr)\s*49\s*(?:optional|add[\s-]*on)|\bselected\s*plan\b|\bplan\s+is\s+100\s*%\s*online\b|\b100\s*%\s*online\b|\bwith\s*digital\s*e-?sign\b|\bdigital\s*e-?sign\b|\b(?:physical|courier|express|doorstep)\s+delivery\s+plan\b|admin\s*panel\s*legal\s*compliance|cotrix\s+tax\s*&?\s*compliance|platform\s+neutrality|important\s+legal\s+notice\s*&?\s*user\s+indemnity/i;
 
 function isAdminMetaKey(label: string): boolean {
   const norm = String(label || '').trim();
@@ -260,7 +263,7 @@ export function buildFormatDocumentRequestFromOrder(order: Order): FormatDocumen
   const parties: FormatDocumentPartyInput[] = [];
   const p1: FormatDocumentPartyInput = {
     roleHint: 'First Party',
-    entityType: cleanStr(p1Raw.entityType || nested.party1.entityType),
+    entityType: stripOuterParens(cleanStr(p1Raw.entityType || nested.party1.entityType)),
     fullName: formatPersonProperName(cleanStr(p1Raw.fullName || nested.party1.fullName || order.clientName)),
     relativeName: formatPersonProperName(cleanStr(p1Raw.relativeName || p1Raw.fatherName || nested.party1.relativeName)),
     relationshipType: cleanStr(p1Raw.relationshipType || nested.party1.relationshipType),
@@ -274,7 +277,7 @@ export function buildFormatDocumentRequestFromOrder(order: Order): FormatDocumen
     address: p1Address,
     pincode: cleanStr(p1Raw.pincode || nested.party1.pincode || assembledAddrs.party1Pincode),
     authorizedSignatory: formatPersonProperName(cleanStr(p1Raw.authorizedSignatory || nested.party1.authorizedSignatory)),
-    designation: cleanStr(p1Raw.designation || nested.party1.designation),
+    designation: stripOuterParens(cleanStr(p1Raw.designation || nested.party1.designation)),
     poaHolderName: formatPersonProperName(cleanStr(p1Raw.poaHolderName || nested.party1.poaHolderName)),
     ownershipProof: cleanStr(p1Raw.propertyOwnershipProofType || nested.party1.propertyOwnershipProofType)
   };
@@ -294,7 +297,7 @@ export function buildFormatDocumentRequestFromOrder(order: Order): FormatDocumen
   if (p2HasDetails) {
     parties.push({
       roleHint: 'Second Party',
-      entityType: cleanStr(p2Raw.entityType || nested.party2?.entityType),
+      entityType: stripOuterParens(cleanStr(p2Raw.entityType || nested.party2?.entityType)),
       fullName: p2Name,
       relativeName: formatPersonProperName(cleanStr(p2Raw.relativeName || p2Raw.fatherName || nested.party2?.relativeName)),
       relationshipType: cleanStr(p2Raw.relationshipType || nested.party2?.relationshipType),
@@ -308,7 +311,7 @@ export function buildFormatDocumentRequestFromOrder(order: Order): FormatDocumen
       address: p2Address,
       pincode: cleanStr(p2Raw.pincode || nested.party2?.pincode || assembledAddrs.party2Pincode),
       authorizedSignatory: formatPersonProperName(cleanStr(p2Raw.authorizedSignatory || nested.party2?.authorizedSignatory)),
-      designation: cleanStr(p2Raw.designation || nested.party2?.designation),
+      designation: stripOuterParens(cleanStr(p2Raw.designation || nested.party2?.designation)),
       occupantDetails: cleanStr(p2Raw.occupantDetails || raw.occupantDetails)
     });
   }
@@ -543,10 +546,14 @@ export async function computeFormatPayloadHash(payload: FormatDocumentRequest): 
   return `${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
 }
 
+export function isAiFormattedSource(source: unknown): source is 'gemini' | 'groq' {
+  return source === 'gemini' || source === 'groq';
+}
+
 export function getCachedFormattedDocument(orderId: string, payloadHash: string): FormattedLegalA4Document | null {
   const key = `${CACHE_PREFIX}${orderId}_${payloadHash}`;
   const mem = memoryCache.get(key);
-  if (mem && mem.source === 'gemini' && mem.payloadHash === payloadHash) {
+  if (mem && isAiFormattedSource(mem.source) && mem.payloadHash === payloadHash) {
     return mem;
   }
   try {
@@ -554,7 +561,7 @@ export function getCachedFormattedDocument(orderId: string, payloadHash: string)
       const raw = localStorage.getItem(key);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed && parsed.source === 'gemini' && parsed.success === true && parsed.payloadHash === payloadHash) {
+        if (parsed && isAiFormattedSource(parsed.source) && parsed.success === true && parsed.payloadHash === payloadHash) {
           memoryCache.set(key, parsed);
           return parsed;
         }
@@ -567,7 +574,7 @@ export function getCachedFormattedDocument(orderId: string, payloadHash: string)
 }
 
 export function setCachedFormattedDocument(orderId: string, doc: FormattedLegalA4Document): void {
-  if (!doc || doc.source !== 'gemini' || !doc.payloadHash) return;
+  if (!doc || !isAiFormattedSource(doc.source) || !doc.payloadHash) return;
   // Drop any outdated hash for the same orderId so stale drafts never linger
   clearCachedFormattedDocument(orderId);
   const key = `${CACHE_PREFIX}${orderId}_${doc.payloadHash}`;
@@ -622,9 +629,12 @@ export function toFormattedDocSnapshot(
   doc: FormattedLegalA4Document,
   proofreadMeta?: NonNullable<Order['formattedDoc']>['proofreadMeta']
 ): NonNullable<Order['formattedDoc']> {
+  const safeSource: 'gemini' | 'groq' = doc.source === 'groq' ? 'groq' : 'gemini';
   return {
     forHash: doc.payloadHash,
-    source: 'gemini',
+    source: safeSource,
+    ...(doc.provider ? { provider: doc.provider } : {}),
+    ...(doc.fallbackUsed !== undefined ? { fallbackUsed: doc.fallbackUsed } : {}),
     model: doc.model,
     formattedAt: doc.formattedAt,
     sections: {
@@ -639,15 +649,17 @@ export function toFormattedDocSnapshot(
 }
 
 export function fromFormattedDocSnapshot(snapshot: Order['formattedDoc']): FormattedLegalA4Document | null {
-  if (!snapshot || snapshot.source !== 'gemini' || !snapshot.forHash || !snapshot.sections) return null;
+  if (!snapshot || !isAiFormattedSource(snapshot.source) || !snapshot.forHash || !snapshot.sections) return null;
   const s = snapshot.sections;
   if (!s.header || !Array.isArray(s.clauses) || !Array.isArray(s.partyBlocks) || !s.executionBlocks) {
     return null;
   }
   return {
     success: true,
-    source: 'gemini',
-    model: snapshot.model || 'gemini-4-hydrogen',
+    source: snapshot.source,
+    ...(snapshot.provider ? { provider: snapshot.provider } : {}),
+    ...(snapshot.fallbackUsed !== undefined ? { fallbackUsed: snapshot.fallbackUsed } : {}),
+    model: snapshot.model || (snapshot.source === 'groq' ? 'llama-3.3-70b-versatile' : 'gemini-4-hydrogen'),
     payloadHash: snapshot.forHash,
     formattedAt: snapshot.formattedAt || new Date().toISOString(),
     header: s.header,

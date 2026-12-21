@@ -146,6 +146,36 @@ export function isBannedNoiseKey(key: string): boolean {
     nk === 'typeofdocumentselected' ||
     nk === 'selectedstate' ||
     nk === 'selectedstateut' ||
+    nk === 'selectedplan' ||
+    nk === 'planselected' ||
+    nk === 'planname' ||
+    nk === 'plan' ||
+    nk === 'plantype' ||
+    nk === 'planoption' ||
+    nk === 'chosenplan' ||
+    nk === 'pricingplan' ||
+    nk === 'checkoutplan' ||
+    nk === 'billingplan' ||
+    nk === 'orderplan' ||
+    nk === 'subscriptionplan' ||
+    nk === 'notaryplan' ||
+    nk === 'deliveryplan' ||
+    nk === 'deliverymode' ||
+    nk === 'deliverytype' ||
+    nk === 'signingmode' ||
+    nk === 'servicemode' ||
+    nk === 'servicetype' ||
+    nk === 'executionmode' ||
+    nk === 'processingmode' ||
+    nk === 'esignmode' ||
+    nk === 'esigntype' ||
+    nk === 'esignoption' ||
+    nk === 'digitalesign' ||
+    nk === 'onlinewithdigitalesign' ||
+    nk === 'packagename' ||
+    nk === 'selectedpackage' ||
+    nk === 'checkouttotal' ||
+    nk === 'ordertotalpaid' ||
     nk === 'mandatory' ||
     nk === 'optional' ||
     nk === 'cot_har' ||
@@ -220,7 +250,15 @@ export function isBannedNoiseText(text: string): boolean {
     /recommended\s*minimum\s*(?:state\s*)?stamp\s*duty/i.test(s) ||
     /\bmandatory\s*yes\s*49\b/i.test(s) ||
     /^submission\s*(?:kind|type|mode)\s*:/i.test(s) ||
-    /^\+\s*(?:₹|rs\.?|inr)\s*\d+\s*optional$/i.test(s)
+    /^\+\s*(?:₹|rs\.?|inr)\s*\d+\s*optional$/i.test(s) ||
+    /\bselected\s*plan\b/i.test(s) ||
+    /\bplan\s+is\s+100\s*%\s*online\b/i.test(s) ||
+    /\b100\s*%\s*online\s*\(\s*with\s*digital\s*e-?sign\s*\)/i.test(s) ||
+    /\bwith\s*digital\s*e-?sign\b/i.test(s) ||
+    /\b100\s*%\s*online\b/i.test(s) ||
+    /\bdigital\s*e-?sign\b/i.test(s) ||
+    /\b(?:physical|courier|express|doorstep)\s+delivery\s+plan\b/i.test(s) ||
+    /\b(?:checkout\s*total|order\s*total\s*paid)\b/i.test(s)
   ) {
     return true;
   }
@@ -457,6 +495,52 @@ export function extractCityFromAddress(
  * Strips raw UI/form metadata artifacts while preserving clean legal prose
  * and normalizing calendar dates to Indian DD/MM/YYYY format.
  */
+/**
+ * Collapses redundant double/nested wrapping parentheses like "((TEXT))" -> "(TEXT)".
+ * Safe for nested expressions like "(a (b))" because it only unwraps when the outer pair
+ * directly encloses a single inner balanced pair.
+ */
+export function collapseDuplicateParens(text: string): string {
+  let s = String(text || '');
+  if (!s || !s.includes('((')) return s;
+  let prev = '';
+  let guard = 0;
+  while (s !== prev && guard < 6) {
+    prev = s;
+    guard += 1;
+    s = s.replace(/\(\(\s*([^()]+?)\s*\)\)/g, '($1)');
+  }
+  // Handle deeper nesting like "((a (b)))" -> "(a (b))"
+  s = s.replace(/\(\(\s*([^()]*(?:\([^()]*\)[^()]*)*?)\s*\)\)/g, '($1)');
+  return s;
+}
+
+/**
+ * Strips one or more balanced outer parenthesis pairs from labels/roles/entityTypes
+ * so callers wrapping in `(${val})` NEVER produce `((THE DEPONENT / ...))`.
+ */
+export function stripOuterParens(val: string): string {
+  let s = String(val || '').trim();
+  if (!s) return '';
+  let guard = 0;
+  while (guard < 6 && s.startsWith('(') && s.endsWith(')')) {
+    let depth = 0;
+    let wrapsEntire = true;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '(') depth += 1;
+      else if (s[i] === ')') depth -= 1;
+      if (depth === 0 && i < s.length - 1) {
+        wrapsEntire = false;
+        break;
+      }
+    }
+    if (!wrapsEntire || depth !== 0) break;
+    s = s.slice(1, -1).trim();
+    guard += 1;
+  }
+  return s;
+}
+
 export function cleanLegalProseText(rawText: string): string {
   let s = String(rawText || '').trim();
   if (!s) return '';
@@ -469,6 +553,8 @@ export function cleanLegalProseText(rawText: string): string {
     .replace(/\bTerms\s+Responses\s*\(\d+\)\s*:\s*/gi, '')
     .replace(/\b(?:Page\s*Number\s*:\s*\d+|Section\s*Title\s*:\s*[^\n;•.]*)/gi, '')
     .replace(/\bTotal\s*Amount\s*Payable\s*Post[\s-]*Delivery\s*:?\s*[^\n;•.]*/gi, '')
+    .replace(/\bSelected\s*Plan\s*:\s*[^\n;•.]*/gi, '')
+    .replace(/\b100\s*%\s*online\s*\(\s*with\s*digital\s*e-?sign\s*\)/gi, '')
     .replace(/\bOrder\s*:\s*cot_har_[a-zA-Z0-9_-]+/gi, '')
     .replace(/\bcot_har_[a-zA-Z0-9_-]+/gi, '')
     .replace(/^(?:Covenant|Affirmation|Clause)\s*\d+\s*:\s*/i, '');
@@ -487,6 +573,8 @@ export function cleanLegalProseText(rawText: string): string {
   s = stripInlineMissingFragments(s);
   s = normalizeDatesInProse(s);
   s = dedupeLocationRepeats(s);
+  s = collapseDuplicateParens(s);
+  s = s.replace(/\b(the|is|are|was|were|and|or|of|to|in|on|at|for|with|that|shall|by|a|an)\s+\1\b/gi, '$1');
 
   s = s
     .replace(/\(\s+/g, '(')
@@ -711,6 +799,22 @@ const COMMON_TYPO_REPLACEMENTS: Array<[RegExp, string | ((match: string, ...args
   [/\bschool\s+use\s+for\s+pan\s+card\s+for\s+scholarship\b/gi, 'school scholarship documentation and PAN Card verification'],
   [/\byes,\s*searched\s*thoroughly\s*but\s*no\s*police\s*complaint\s*yet\b/gi, 'conducted a thorough search, though no formal police complaint has been lodged thus far'],
   [/\bno\s*police\s*complaint\s*yet\b/gi, 'no formal police complaint has been lodged thus far'],
+  // Common English & legal drafting typos (general prose only, never applied to personal names)
+  [/\bteh\b/gi, 'the'],
+  [/\brecieve\b/gi, 'receive'],
+  [/\boccured\b/gi, 'occurred'],
+  [/\bbegining\b/gi, 'beginning'],
+  [/\bcalender\b/gi, 'calendar'],
+  [/\bcommittment\b/gi, 'commitment'],
+  [/\bindependant\b/gi, 'independent'],
+  [/\bnotwithstaning\b/gi, 'notwithstanding'],
+  [/\bsucessor\b/gi, 'successor'],
+  [/\baccomodate\b/gi, 'accommodate'],
+  [/\bgoverments\b/gi, 'governments'],
+  [/\benviroment\b/gi, 'environment'],
+  [/\bforiegner\b/gi, 'foreigner'],
+  [/\bfortnight\s+days\b/gi, 'fortnight'],
+  [/\s+\b(the|is|are|was|were|of|and|to|in|for|that|shall|will|by|with|on|at)\s+\1\b/gi, ' $1'],
   // Fix "Bad" -> "Bed" safely only in furnishing/inventory contexts (never "bad faith" / "bad condition")
   [/(\b(?:fan|almirah|chair|table|mattress|cooler|fridge|refrigerator|tv|ac|sofa|cupboard|furniture|wardrobe)\b[^.;]{0,25})\bbad\b/gi, '$1Bed'],
   [/\bbad\b([^.;]{0,25}\b(?:fan|almirah|chair|table|mattress|cooler|fridge|refrigerator|tv|ac|sofa|cupboard|furniture|wardrobe)\b)/gi, 'Bed$1'],
@@ -1250,10 +1354,10 @@ function stripLeadingClauseNumber(txt: string): string {
 }
 
 const STAMP_OR_HEADER_LEAK_TITLE_RE =
-  /^(?:stamp\s*duty\s*(?:paid\s*by|amount|value|mode|option|cost\s*paid\s*by)|stamp\s*paper\s*(?:value|amount|mode|option|override)|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|e[\s-]*stamp\s*(?:value|mode)|state\s*\/?\s*union\s*territory|document\s*category|total\s*(?:amount\s*)?payable(?:\s*post[\s-]*delivery)?(?:\s*\(inr\))?|total\s*price|order\s*id|submission\s*(?:kind|type|mode)|with\s*witness\s*sign.*|witness\s*add[\s-]*on.*|submitted\s*(?:date|time|timestamp))$/i;
+  /^(?:stamp\s*duty\s*(?:paid\s*by|amount|value|mode|option|cost\s*paid\s*by)|stamp\s*paper\s*(?:value|amount|mode|option|override)|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|e[\s-]*stamp\s*(?:value|mode)|state\s*\/?\s*union\s*territory|document\s*category|selected\s*plan|plan\s*(?:selected|name|type|option)|delivery\s*(?:plan|mode|type)|signing\s*mode|service\s*(?:plan|mode)|total\s*(?:amount\s*)?payable(?:\s*post[\s-]*delivery)?(?:\s*\(inr\))?|total\s*price|order\s*id|submission\s*(?:kind|type|mode)|with\s*witness\s*sign.*|witness\s*add[\s-]*on.*|submitted\s*(?:date|time|timestamp))$/i;
 
 /**
- * Strips broken/metadata clauses, filters out platform indemnity disclaimers & leaked stamp/billing/pricing clauses,
+ * Strips broken/metadata clauses, filters out platform indemnity disclaimers & leaked stamp/billing/pricing/plan clauses,
  * removes duplicate leading numbering ("1. 1. ..."), repairs awkward template leftovers, and deduplicates covenants.
  */
 export function deduplicateAndCleanClauses(rawClauses: Array<{ id?: string; title?: string; body?: string }>): CleanClause[] {
@@ -1272,7 +1376,7 @@ export function deduplicateAndCleanClauses(rawClauses: Array<{ id?: string; titl
     if (isBannedNoiseKey(rawTitleOrig) && isBannedNoiseText(rawBodyOrig)) continue;
     if (
       isBannedNoiseText(rawBodyOrig) ||
-      /total\s*(?:amount\s*)?payable\s*post[\s-]*delivery|with\s*witness\s*sign|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|submission\s*kind|\+\s*(?:₹|rs\.?)\s*49\s*optional|\bmandatory\s+yes\s*49\b/i.test(`${rawTitleOrig} ${rawBodyOrig}`)
+      /total\s*(?:amount\s*)?payable\s*post[\s-]*delivery|with\s*witness\s*sign|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|submission\s*kind|\+\s*(?:₹|rs\.?)\s*49\s*optional|\bmandatory\s+yes\s*49\b|\bselected\s*plan\b|\b100\s*%\s*online\b|\bwith\s*digital\s*e-?sign\b/i.test(`${rawTitleOrig} ${rawBodyOrig}`)
     ) {
       continue;
     }
@@ -1910,8 +2014,8 @@ export function synthesizeNaturalClauseFromEntry(
   const topicClean = stripInlinePricingTags(stripQuestionPromptPrefix(entry.question) || cleanLegalProseText(entry.question));
   const ans = stripInlinePricingTags(polishUserSubmittedProse(entry.answer));
   if (!topicClean || !ans) return null;
-  if (isBannedNoiseKey(topicClean) || isBannedNoiseText(topicClean) || isBannedNoiseText(ans)) return null;
-  if (/^with\s*witness\s*sign|total\s*payable|submission\s*kind|recommended\s*minimum/i.test(`${topicClean} ${ans}`)) return null;
+  if (isBannedNoiseKey(entry.key) || isBannedNoiseKey(topicClean) || isBannedNoiseText(topicClean) || isBannedNoiseText(ans)) return null;
+  if (/^with\s*witness\s*sign|total\s*payable|submission\s*kind|recommended\s*minimum|\bselected\s*plan\b|\b100\s*%\s*online\b|\bdigital\s*e-?sign\b/i.test(`${topicClean} ${ans}`)) return null;
 
   const titleCaseTopic = preserveAcronymsCase(
     topicClean
@@ -1923,7 +2027,7 @@ export function synthesizeNaturalClauseFromEntry(
       .replace(/\bt\.v\.?\b/gi, 'TV')
       .replace(/\b[a-z]/g, (ch) => ch.toUpperCase())
   );
-  const topicLower = lowerFirst(topicClean);
+  const topicLower = preserveAcronymsCase(topicClean.toLowerCase());
 
   // Clean natural clause for "Who will pay — Electricity / Water / Maintenance / Utility"
   const whoPaysMatch = topicClean.match(/^who\s+will\s+pay\s*[—:\-]*\s*(.*)$/i);
