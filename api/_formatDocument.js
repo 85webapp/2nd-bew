@@ -15,6 +15,7 @@ import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 
 export const FORMAT_MODEL_NAME = 'gemini-4-hydrogen';
+export const GEMINI_PROOFREAD_DEFAULT_MODEL = 'gemini-helium';
 export const GROQ_DEFAULT_MODEL = 'llama-3.3-70b-versatile';
 
 export function resolveGroqProofreadModel() {
@@ -26,11 +27,12 @@ export function resolveGroqProofreadModel() {
 }
 
 export function resolveGeminiProofreadModel() {
+  // Intentionally decoupled from GEMINI_FORMAT_MODEL so proofreading stays on a
+  // lightweight, stable model (default: gemini-helium) unless explicitly overridden.
   return (
     process.env.GEMINI_PROOFREAD_MODEL ||
-    process.env.GEMINI_FORMAT_MODEL ||
-    FORMAT_MODEL_NAME
-  ).trim() || FORMAT_MODEL_NAME;
+    GEMINI_PROOFREAD_DEFAULT_MODEL
+  ).trim() || GEMINI_PROOFREAD_DEFAULT_MODEL;
 }
 
 export function resolveGeminiFormatModel() {
@@ -42,7 +44,10 @@ export function resolveGeminiFormatModel() {
 }
 
 const GROQ_CHAT_COMPLETIONS_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const GROQ_MODELS_URL = 'https://api.groq.com/openai/v1/models';
 const GROQ_TIMEOUT_MS = 15000;
+const GROQ_MODELS_TIMEOUT_MS = 6000;
+const GROQ_MODEL_CACHE_TTL_MS = 15 * 60 * 1000;
 const GEMINI_PROOFREAD_TIMEOUT_MS = 20000;
 const MAX_TOTAL_ATTEMPTS = 3;
 const TOTAL_DEADLINE_MS = 45000;
@@ -563,8 +568,8 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function classifyGeminiError(err, modelName = FORMAT_MODEL_NAME, envVar = 'GEMINI_PROOFREAD_MODEL') {
-  const msg = redactSecrets(err?.message || 'Gemini API call failed.');
+function classifyGeminiError(err, modelName = GEMINI_PROOFREAD_DEFAULT_MODEL, envVar = 'GEMINI_PROOFREAD_MODEL', apiKeyToStrip = '') {
+  const msg = redactSecrets(err?.message || 'Gemini API call failed.', apiKeyToStrip, 500);
   const errName = String(err?.name || '');
   const statusNum = Number(err?.status || err?.statusCode || 0);
   if (
@@ -581,7 +586,7 @@ function classifyGeminiError(err, modelName = FORMAT_MODEL_NAME, envVar = 'GEMIN
       httpStatus: 503,
       errorCode: 'SERVICE_OVERLOADED',
       retryable: true,
-      error: `Gemini (${modelName}) overloaded / unavailable (HTTP ${statusNum || 503}): ${msg}`
+      error: `Gemini (${modelName}) overloaded / unavailable (HTTP ${statusNum || 503}). You can override ${envVar} (e.g. gemini-helium or gemini-3.5-flash-lite). Detail: ${msg}`
     };
   }
   if (statusNum === 429 || /RESOURCE_EXHAUSTED|quota|rate\s*limit/i.test(msg)) {
@@ -602,7 +607,7 @@ function classifyGeminiError(err, modelName = FORMAT_MODEL_NAME, envVar = 'GEMIN
       configError: true,
       envVar,
       retryable: false,
-      error: `Configuration error: Gemini model "${modelName}" is unavailable or deprecated. Update ${envVar} in server environment variables to an active Gemini model.`
+      error: `Configuration error: Gemini model "${modelName}" is unavailable or deprecated. Update ${envVar} in server environment variables (e.g. gemini-helium or gemini-3.5-flash-lite).`
     };
   }
   if (statusNum === 401 || statusNum === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(msg)) {
@@ -963,16 +968,168 @@ REQUIRED JSON OUTPUT SHAPE (return ONLY this JSON object, no markdown fences, no
   }
 }`;
 
-function redactSecrets(msg) {
-  return String(msg || '')
-    .replace(/\bgsk_[A-Za-z0-9_-]{10,}/g, '[REDACTED_KEY]')
-    .replace(/\bAIza[A-Za-z0-9_-]{10,}/g, '[REDACTED_KEY]')
-    .replace(/\bBearer\s+[A-Za-z0-9._-]{10,}/gi, 'Bearer [REDACTED]')
-    .slice(0, 320);
+function redactSecrets(msg, apiKeyToStrip = '', maxLen = 400) {
+  let out = String(msg || '');
+  const rawKey = String(apiKeyToStrip || '').trim();
+  if (rawKey.length >= 6) {
+    out = out.split(rawKey).join('[REDACTED_KEY]');
+  }
+  return out
+    .replace(/\bgsk_[A-Za-z0-9_-]{8,}/g, '[REDACTED_KEY]')
+    .replace(/\bAIza[A-Za-z0-9_-]{8,}/g, '[REDACTED_KEY]')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]{8,}/gi, 'Bearer [REDACTED]')
+    .slice(0, maxLen);
 }
 
-function classifyGroqError(err, statusNum = 0, modelName = GROQ_DEFAULT_MODEL) {
-  const msg = redactSecrets(err?.message || 'Groq API call failed.');
+// Per-API-key-hash cache for auto-discovered working Groq model on warm instances.
+// Never stores raw API keys. Keyed by `${keyHash}:${requestedModel}`.
+const groqResolvedModelCache = new Map();
+
+function hashGroqKeyScope(apiKey, requestedModel) {
+  const keyHash = crypto.createHash('sha256').update(String(apiKey || '')).digest('hex').slice(0, 16);
+  return `${keyHash}:${requestedModel}`;
+}
+
+const NON_CHAT_GROQ_MODEL_RE =
+  /(?:whisper|tts|stt|transcrib|playai|orpheus|guard|safeguard|embed|rerank|moderat|audio|speech|voice|bark|image|flux|sdxl|dall-?e)/i;
+
+function scoreGroqChatModel(modelObj) {
+  const id = String(modelObj?.id || '').toLowerCase();
+  let score = 0;
+  if (/llama-3\.3/.test(id)) score += 100;
+  else if (/llama-4/.test(id)) score += 95;
+  else if (/llama-3\.1/.test(id)) score += 90;
+  else if (/openai\/gpt-oss/.test(id)) score += 85;
+  else if (/qwen/.test(id)) score += 80;
+  else if (/deepseek/.test(id)) score += 72;
+  else if (/gemma/.test(id)) score += 68;
+  else if (/mixtral/.test(id)) score += 65;
+  else if (/kimi|moonshot/.test(id)) score += 62;
+  else if (/llama/.test(id)) score += 55;
+  else score += 30;
+
+  if (/versatile|instruct|120b|70b|32b/.test(id)) score += 12;
+  else if (/instant|20b|8b|17b/.test(id)) score += 8;
+
+  if (/compound|tool-use|specdec|preview|allam/.test(id)) score -= 25;
+  return score;
+}
+
+export async function fetchAvailableGroqChatModels(apiKey, excludedModels = new Set()) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort();
+  }, GROQ_MODELS_TIMEOUT_MS);
+
+  try {
+    const resp = await fetch(GROQ_MODELS_URL, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiKey}`
+      },
+      signal: controller.signal
+    });
+    const rawBodyText = await resp.text().catch(() => '');
+    const safeRawBody = redactSecrets(rawBodyText, apiKey, 800);
+
+    if (!resp.ok) {
+      console.error('[POST /api/proofread] Groq GET /models failed:', {
+        rawStatus: resp.status,
+        rawBody: safeRawBody
+      });
+      return {
+        ok: false,
+        rawStatus: resp.status,
+        rawBody: safeRawBody,
+        allModels: [],
+        chatModels: [],
+        pickedModel: null,
+        error: `GET /openai/v1/models returned HTTP ${resp.status}: ${safeRawBody || 'empty body'}`
+      };
+    }
+
+    let payload = null;
+    try {
+      payload = JSON.parse(rawBodyText);
+    } catch (parseErr) {
+      console.error('[POST /api/proofread] Groq GET /models returned non-JSON:', {
+        rawStatus: resp.status,
+        rawBody: safeRawBody
+      });
+      return {
+        ok: false,
+        rawStatus: resp.status,
+        rawBody: safeRawBody,
+        allModels: [],
+        chatModels: [],
+        pickedModel: null,
+        error: `GET /openai/v1/models returned non-JSON: ${redactSecrets(parseErr?.message, apiKey)}`
+      };
+    }
+
+    const entries = Array.isArray(payload?.data) ? payload.data : [];
+    const allModels = entries
+      .map((m) => String(m?.id || '').trim())
+      .filter(Boolean);
+
+    const eligible = entries
+      .filter((m) => {
+        const id = String(m?.id || '').trim();
+        if (!id) return false;
+        if (m?.active === false) return false;
+        if (NON_CHAT_GROQ_MODEL_RE.test(id)) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const scoreDiff = scoreGroqChatModel(b) - scoreGroqChatModel(a);
+        if (scoreDiff !== 0) return scoreDiff;
+        const createdDiff = Number(b?.created || 0) - Number(a?.created || 0);
+        if (createdDiff !== 0) return createdDiff;
+        return String(a?.id || '').localeCompare(String(b?.id || ''));
+      });
+
+    const chatModels = eligible.map((m) => String(m.id).trim());
+    const pickedModel = chatModels.find((id) => !excludedModels.has(id)) || null;
+
+    console.log('[POST /api/proofread] Groq GET /models ok:', {
+      rawStatus: resp.status,
+      totalModels: allModels.length,
+      chatModelsCount: chatModels.length,
+      chatModels: chatModels.slice(0, 20),
+      pickedModel
+    });
+
+    return {
+      ok: true,
+      rawStatus: resp.status,
+      rawBody: '',
+      allModels,
+      chatModels,
+      pickedModel,
+      error: null
+    };
+  } catch (err) {
+    const errMsg = redactSecrets(err?.message || 'Failed to fetch Groq models', apiKey, 400);
+    console.error('[POST /api/proofread] Groq GET /models exception:', { error: errMsg });
+    return {
+      ok: false,
+      rawStatus: 0,
+      rawBody: '',
+      allModels: [],
+      chatModels: [],
+      pickedModel: null,
+      error: errMsg
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function classifyGroqError(err, statusNum = 0, modelName = GROQ_DEFAULT_MODEL, meta = {}) {
+  const apiKeyToStrip = meta.apiKey || '';
+  const msg = redactSecrets(err?.message || 'Groq API call failed.', apiKeyToStrip, 500);
+  const rawErrorCode = String(meta.errorCode || '').trim();
+  const rawErrorType = String(meta.errorType || '').trim();
   const errName = String(err?.name || '');
   const code = Number(statusNum || err?.status || err?.statusCode || 0);
   if (
@@ -1002,7 +1159,8 @@ function classifyGroqError(err, statusNum = 0, modelName = GROQ_DEFAULT_MODEL) {
   }
   if (
     code === 404 ||
-    /model_not_found|model_decommissioned|decommissioned|no longer supported|does not exist|not found/i.test(msg)
+    /^(?:model_not_found|model_decommissioned)$/i.test(rawErrorCode) ||
+    /model_not_found|model_decommissioned|decommissioned|no longer supported|model[^.\n]*(?:does not exist|not found|do not have access)|does not exist or you do not have access/i.test(msg)
   ) {
     return {
       httpStatus: 500,
@@ -1010,7 +1168,7 @@ function classifyGroqError(err, statusNum = 0, modelName = GROQ_DEFAULT_MODEL) {
       configError: true,
       envVar: 'GROQ_PROOFREAD_MODEL',
       retryable: false,
-      error: `Configuration error: Groq model "${modelName}" is unavailable or decommissioned. Set GROQ_PROOFREAD_MODEL in server environment variables to an active model from Groq Console.`
+      error: `Configuration error: Groq model "${modelName}" is unavailable or decommissioned (HTTP ${code || 404}${rawErrorCode ? `/${rawErrorCode}` : ''}${rawErrorType ? ` ${rawErrorType}` : ''}). ${msg}`
     };
   }
   const isNetwork = /ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|network/i.test(msg) || code === 502 || code === 504;
@@ -1023,15 +1181,24 @@ function classifyGroqError(err, statusNum = 0, modelName = GROQ_DEFAULT_MODEL) {
 }
 
 function parseJsonResponseText(rawText) {
-  const jsonCandidate = String(rawText || '')
+  let cleaned = String(rawText || '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
-  return JSON.parse(jsonCandidate);
+  try {
+    return JSON.parse(cleaned);
+  } catch (firstErr) {
+    const startIdx = cleaned.indexOf('{');
+    const endIdx = cleaned.lastIndexOf('}');
+    if (startIdx !== -1 && endIdx > startIdx) {
+      return JSON.parse(cleaned.slice(startIdx, endIdx + 1));
+    }
+    throw firstErr;
+  }
 }
 
-async function callGroqProofread(apiKey, userPrompt, sanitized) {
-  const modelName = resolveGroqProofreadModel();
+async function executeGroqChatCompletion(apiKey, modelName, userPrompt, sanitized) {
   const controller = new AbortController();
   const timer = setTimeout(() => {
     controller.abort();
@@ -1063,15 +1230,45 @@ async function callGroqProofread(apiKey, userPrompt, sanitized) {
     });
 
     if (!resp.ok) {
+      const rawBodyText = await resp.text().catch(() => '');
+      const safeRawBody = redactSecrets(rawBodyText, apiKey, 800);
       let errDetail = '';
+      let errorType = '';
+      let errorCode = '';
       try {
-        const errJson = await resp.json();
+        const errJson = JSON.parse(rawBodyText);
         errDetail = errJson?.error?.message || errJson?.message || '';
+        errorType = errJson?.error?.type || '';
+        errorCode = errJson?.error?.code || '';
       } catch {
-        errDetail = await resp.text().catch(() => '');
+        errDetail = safeRawBody;
       }
-      const classified = classifyGroqError(new Error(errDetail || `HTTP ${resp.status}`), resp.status, modelName);
-      return { ok: false, provider: 'groq', model: modelName, ...classified };
+
+      // Always log exact raw HTTP status and redacted response body (never the API key).
+      console.error('[POST /api/proofread] Groq HTTP error:', {
+        model: modelName,
+        rawStatus: resp.status,
+        errorType: errorType || undefined,
+        errorCode: errorCode || undefined,
+        rawBody: safeRawBody || '(empty body)'
+      });
+
+      const classified = classifyGroqError(
+        new Error(errDetail || safeRawBody || `HTTP ${resp.status}`),
+        resp.status,
+        modelName,
+        { apiKey, errorCode, errorType }
+      );
+      return {
+        ok: false,
+        provider: 'groq',
+        model: modelName,
+        rawHttpStatus: resp.status,
+        ...(errorType ? { rawErrorType: redactSecrets(errorType, apiKey, 100) } : {}),
+        ...(errorCode ? { rawErrorCode: redactSecrets(errorCode, apiKey, 100) } : {}),
+        rawErrorBody: safeRawBody,
+        ...classified
+      };
     }
 
     let payload;
@@ -1082,10 +1279,11 @@ async function callGroqProofread(apiKey, userPrompt, sanitized) {
         ok: false,
         provider: 'groq',
         model: modelName,
+        rawHttpStatus: resp.status,
         httpStatus: 502,
         errorCode: 'INVALID_AI_RESPONSE',
         retryable: true,
-        error: `Groq (${modelName}) returned non-JSON HTTP response: ${redactSecrets(jsonErr?.message)}`
+        error: `Groq (${modelName}) returned non-JSON HTTP response: ${redactSecrets(jsonErr?.message, apiKey)}`
       };
     }
 
@@ -1095,6 +1293,7 @@ async function callGroqProofread(apiKey, userPrompt, sanitized) {
         ok: false,
         provider: 'groq',
         model: modelName,
+        rawHttpStatus: resp.status,
         httpStatus: 502,
         errorCode: 'INVALID_AI_RESPONSE',
         retryable: true,
@@ -1110,10 +1309,11 @@ async function callGroqProofread(apiKey, userPrompt, sanitized) {
         ok: false,
         provider: 'groq',
         model: modelName,
+        rawHttpStatus: resp.status,
         httpStatus: 502,
         errorCode: 'INVALID_AI_RESPONSE',
         retryable: true,
-        error: `Groq (${modelName}) returned invalid JSON: ${redactSecrets(parseErr?.message)}`
+        error: `Groq (${modelName}) returned invalid JSON: ${redactSecrets(parseErr?.message, apiKey)}`
       };
     }
 
@@ -1123,25 +1323,112 @@ async function callGroqProofread(apiKey, userPrompt, sanitized) {
         ok: false,
         provider: 'groq',
         model: modelName,
+        rawHttpStatus: resp.status,
         httpStatus: 502,
         errorCode: 'INVALID_AI_RESPONSE',
         retryable: true,
-        error: redactSecrets(validated.error.replace(/Gemini/g, 'Groq'))
+        error: redactSecrets(validated.error.replace(/Gemini/g, 'Groq'), apiKey)
       };
     }
 
     return { ok: true, provider: 'groq', model: modelName, data: validated.data };
   } catch (err) {
-    const classified = classifyGroqError(err, 0, modelName);
+    const classified = classifyGroqError(err, 0, modelName, { apiKey });
     return { ok: false, provider: 'groq', model: modelName, ...classified };
   } finally {
     clearTimeout(timer);
   }
 }
 
+async function callGroqProofread(apiKey, userPrompt, sanitized) {
+  const requestedModel = resolveGroqProofreadModel();
+  const cacheKey = hashGroqKeyScope(apiKey, requestedModel);
+  const cachedEntry = groqResolvedModelCache.get(cacheKey);
+  const activeCachedModel =
+    cachedEntry && cachedEntry.expiresAt > Date.now() ? cachedEntry.model : null;
+  const initialModel = activeCachedModel || requestedModel;
+
+  const firstRes = await executeGroqChatCompletion(apiKey, initialModel, userPrompt, sanitized);
+  if (firstRes.ok) {
+    if (activeCachedModel && activeCachedModel !== requestedModel) {
+      return {
+        ...firstRes,
+        requestedModel,
+        autoSelectedModel: true,
+        availableGroqModels: cachedEntry?.availableModels || undefined
+      };
+    }
+    return firstRes;
+  }
+
+  if (firstRes.errorCode !== 'MODEL_NOT_FOUND') {
+    return { ...firstRes, requestedModel };
+  }
+
+  // Invalidate any stale auto-selected model before querying /openai/v1/models.
+  groqResolvedModelCache.delete(cacheKey);
+
+  const excluded = new Set([initialModel, requestedModel]);
+  const modelsInfo = await fetchAvailableGroqChatModels(apiKey, excluded);
+  const availableList = modelsInfo.chatModels.slice(0, 20);
+
+  if (!modelsInfo.ok || !modelsInfo.pickedModel) {
+    const listHint =
+      availableList.length > 0
+        ? ` Available chat models on this Groq account: ${availableList.join(', ')}.`
+        : modelsInfo.error
+          ? ` Could not list Groq models (${modelsInfo.error}).`
+          : ' No active chat-capable models were returned by GET /openai/v1/models for this GROQ_API_KEY.';
+    return {
+      ...firstRes,
+      requestedModel,
+      modelsFetchStatus: modelsInfo.rawStatus,
+      ...(availableList.length > 0 ? { availableGroqModels: availableList } : {}),
+      error: `${firstRes.error}${listHint}`
+    };
+  }
+
+  const pickedModel = modelsInfo.pickedModel;
+  console.warn('[POST /api/proofread] Auto-retrying Groq with live available model from /openai/v1/models:', {
+    requestedModel,
+    initialModel,
+    pickedModel,
+    availableCount: modelsInfo.chatModels.length
+  });
+
+  const retryRes = await executeGroqChatCompletion(apiKey, pickedModel, userPrompt, sanitized);
+  if (retryRes.ok) {
+    groqResolvedModelCache.set(cacheKey, {
+      model: pickedModel,
+      availableModels: availableList,
+      expiresAt: Date.now() + GROQ_MODEL_CACHE_TTL_MS
+    });
+    return {
+      ...retryRes,
+      requestedModel,
+      autoSelectedModel: true,
+      availableGroqModels: availableList
+    };
+  }
+
+  const listHint =
+    availableList.length > 0
+      ? ` Available chat models on this Groq account: ${availableList.join(', ')}.`
+      : '';
+  return {
+    ...retryRes,
+    requestedModel,
+    autoSelectedModel: true,
+    modelsFetchStatus: modelsInfo.rawStatus,
+    ...(availableList.length > 0 ? { availableGroqModels: availableList } : {}),
+    error: `Requested "${requestedModel}" failed (HTTP ${firstRes.rawHttpStatus || firstRes.httpStatus}); auto-selected "${pickedModel}" also failed: ${retryRes.error}${listHint}`
+  };
+}
+
 async function callGeminiProofread(apiKey, userPrompt, sanitized) {
   const modelName = resolveGeminiProofreadModel();
   const ai = getGeminiClientForKey(apiKey);
+  const supportsThinkingLevel = /^gemini-(?:helium|4-|3\.5-flash-lite)/i.test(modelName);
   let timer;
   try {
     const apiPromise = ai.interactions.create(
@@ -1149,6 +1436,7 @@ async function callGeminiProofread(apiKey, userPrompt, sanitized) {
         model: modelName,
         input: userPrompt,
         system_instruction: PROOFREAD_SYSTEM_INSTRUCTION,
+        ...(supportsThinkingLevel ? { generation_config: { thinking_level: 'low' } } : {}),
         store: false,
         response_format: {
           type: 'text',
@@ -1196,7 +1484,7 @@ async function callGeminiProofread(apiKey, userPrompt, sanitized) {
         httpStatus: 502,
         errorCode: 'INVALID_AI_RESPONSE',
         retryable: true,
-        error: `Gemini (${modelName}) returned invalid JSON: ${redactSecrets(parseErr?.message)}`
+        error: `Gemini (${modelName}) returned invalid JSON: ${redactSecrets(parseErr?.message, apiKey)}`
       };
     }
 
@@ -1209,13 +1497,13 @@ async function callGeminiProofread(apiKey, userPrompt, sanitized) {
         httpStatus: 502,
         errorCode: 'INVALID_AI_RESPONSE',
         retryable: true,
-        error: redactSecrets(validated.error)
+        error: redactSecrets(validated.error, apiKey)
       };
     }
 
     return { ok: true, provider: 'gemini', model: modelName, data: validated.data };
   } catch (err) {
-    const classified = classifyGeminiError(err, modelName, 'GEMINI_PROOFREAD_MODEL');
+    const classified = classifyGeminiError(err, modelName, 'GEMINI_PROOFREAD_MODEL', apiKey);
     return {
       ok: false,
       provider: 'gemini',
@@ -1224,7 +1512,7 @@ async function callGeminiProofread(apiKey, userPrompt, sanitized) {
       errorCode: classified.errorCode,
       ...(classified.configError ? { configError: true, envVar: classified.envVar } : {}),
       retryable: Boolean(classified.retryable),
-      error: redactSecrets(classified.error)
+      error: redactSecrets(classified.error, apiKey, 500)
     };
   } finally {
     if (timer) clearTimeout(timer);
@@ -1342,10 +1630,18 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
   const providerErrors = [];
   let attempts = 0;
 
-  // 1) Primary: Groq (single attempt)
+  // 1) Primary: Groq (single call, plus one auto-discovered fallback model via GET /models on MODEL_NOT_FOUND)
+  let discoveredGroqModels = undefined;
+  let groqModelsFetchStatus = undefined;
   if (groqKey) {
     attempts += 1;
     const groqRes = await callGroqProofread(groqKey, userPrompt, sanitized);
+    if (Array.isArray(groqRes.availableGroqModels) && groqRes.availableGroqModels.length > 0) {
+      discoveredGroqModels = groqRes.availableGroqModels;
+    }
+    if (groqRes.modelsFetchStatus !== undefined) {
+      groqModelsFetchStatus = groqRes.modelsFetchStatus;
+    }
     if (groqRes.ok) {
       return {
         ok: true,
@@ -1357,6 +1653,7 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
           fallbackUsed: false,
           mode: 'proofread',
           model: groqRes.model,
+          ...(groqRes.autoSelectedModel ? { autoSelectedModel: true, requestedModel: groqRes.requestedModel } : {}),
           attempts,
           payloadHash,
           formattedAt: new Date().toISOString(),
@@ -1367,7 +1664,14 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
     providerErrors.push({
       provider: 'groq',
       model: groqRes.model,
+      ...(groqRes.requestedModel && groqRes.requestedModel !== groqRes.model ? { requestedModel: groqRes.requestedModel } : {}),
       httpStatus: groqRes.httpStatus,
+      ...(groqRes.rawHttpStatus ? { rawHttpStatus: groqRes.rawHttpStatus } : {}),
+      ...(groqRes.rawErrorType ? { rawErrorType: groqRes.rawErrorType } : {}),
+      ...(groqRes.rawErrorCode ? { rawErrorCode: groqRes.rawErrorCode } : {}),
+      ...(groqRes.rawErrorBody ? { rawErrorBody: groqRes.rawErrorBody } : {}),
+      ...(groqRes.modelsFetchStatus !== undefined ? { modelsFetchStatus: groqRes.modelsFetchStatus } : {}),
+      ...(discoveredGroqModels ? { availableGroqModels: discoveredGroqModels } : {}),
       errorCode: groqRes.errorCode,
       ...(groqRes.configError ? { configError: true, envVar: groqRes.envVar } : {}),
       retryable: Boolean(groqRes.retryable),
@@ -1375,10 +1679,15 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
     });
     console.warn('[POST /api/proofread] Primary provider (Groq) failed; attempting Gemini fallback if configured:', {
       httpStatus: groqRes.httpStatus,
+      rawHttpStatus: groqRes.rawHttpStatus,
       errorCode: groqRes.errorCode,
       ...(groqRes.configError ? { configError: true, envVar: groqRes.envVar } : {}),
+      requestedModel: groqRes.requestedModel || groqRes.model,
       model: groqRes.model,
-      hasGeminiFallback: Boolean(geminiKey)
+      ...(groqRes.rawErrorBody ? { rawErrorBody: groqRes.rawErrorBody } : {}),
+      ...(discoveredGroqModels ? { availableGroqModels: discoveredGroqModels } : {}),
+      hasGeminiFallback: Boolean(geminiKey),
+      geminiFallbackModel: geminiModel
     });
   } else {
     providerErrors.push({
@@ -1393,7 +1702,7 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
     });
   }
 
-  // 2) Fallback: Gemini (single key, single attempt, no 3-key failover loop)
+  // 2) Fallback: Gemini (single key, single attempt, lightweight default gemini-helium, no 3-key failover loop)
   if (geminiKey) {
     attempts += 1;
     const geminiRes = await callGeminiProofread(geminiKey, userPrompt, sanitized);
@@ -1408,6 +1717,7 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
           fallbackUsed: Boolean(groqKey),
           mode: 'proofread',
           model: geminiRes.model,
+          ...(discoveredGroqModels ? { availableGroqModels: discoveredGroqModels } : {}),
           attempts,
           payloadHash,
           formattedAt: new Date().toISOString(),
@@ -1452,6 +1762,8 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
     httpStatus: isModelConfigFailure ? 500 : (lastRealErr?.httpStatus || 502),
     errorCode: lastRealErr?.errorCode || 'ALL_PROVIDERS_FAILED',
     ...(anyConfigError || isModelConfigFailure ? { configError: true, envVar: lastRealErr?.envVar } : {}),
+    ...(discoveredGroqModels ? { availableGroqModels: discoveredGroqModels } : {}),
+    ...(groqModelsFetchStatus !== undefined ? { modelsFetchStatus: groqModelsFetchStatus } : {}),
     provider: 'none',
     fallbackUsed: Boolean(groqKey && geminiKey),
     model: lastRealErr?.model || geminiModel,

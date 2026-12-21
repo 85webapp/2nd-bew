@@ -230,7 +230,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
     return order.formattedDoc?.proofreadMeta;
   });
   const [isSendingToAi, setIsSendingToAi] = useState(false);
-  const [aiError, setAiError] = useState<{ status?: number; errorCode: string; error: string; configError?: boolean; envVar?: string } | null>(null);
+  const [aiError, setAiError] = useState<{ status?: number; errorCode: string; error: string; configError?: boolean; envVar?: string; availableGroqModels?: string[] } | null>(null);
   const activeProofreadSeqRef = useRef(0);
 
   // Sync saved AI-approved snapshot when order changes (never auto-calls AI!)
@@ -293,6 +293,9 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
           errorCode: String(data?.errorCode || `HTTP_${res.status || 502}`),
           configError: isConfigErr,
           envVar: typeof data?.envVar === 'string' ? data.envVar : undefined,
+          availableGroqModels: Array.isArray(data?.availableGroqModels)
+            ? data.availableGroqModels.filter((m: any) => typeof m === 'string' && m.trim()).slice(0, 15)
+            : undefined,
           error: `${String(data?.error || 'AI proofreading failed. Your raw draft is completely safe.')}${providerDetail}`
         };
         setAiError(errPayload);
@@ -386,6 +389,14 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
                 {aiError.envVar && (
                   <p className="text-[11px] font-semibold text-amber-900 mt-1">
                     Check server env var: <span className="font-mono bg-amber-100 px-1 py-0.5 rounded">{aiError.envVar}</span>
+                  </p>
+                )}
+                {aiError.availableGroqModels && aiError.availableGroqModels.length > 0 && (
+                  <p className="text-[11px] text-amber-900 mt-1 break-words">
+                    <span className="font-semibold">Available Groq models:</span>{' '}
+                    <span className="font-mono bg-amber-100/80 px-1 py-0.5 rounded">
+                      {aiError.availableGroqModels.join(', ')}
+                    </span>
                   </p>
                 )}
               </div>

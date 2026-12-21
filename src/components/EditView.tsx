@@ -275,7 +275,11 @@ export const EditView: React.FC<EditViewProps> = ({
                   if (!res.ok || !data?.success || !isAiFormattedSource(data?.source)) {
                     const isConfigErr = Boolean(data?.configError || data?.errorCode === 'MODEL_NOT_FOUND');
                     const prefix = isConfigErr ? 'Model Configuration Error: ' : '';
-                    throw new Error(`${prefix}${data?.error || `AI proofread failed (HTTP ${res.status})`}`);
+                    const availHint =
+                      Array.isArray(data?.availableGroqModels) && data.availableGroqModels.length > 0
+                        ? ` (Available Groq models: ${data.availableGroqModels.slice(0, 6).join(', ')})`
+                        : '';
+                    throw new Error(`${prefix}${data?.error || `AI proofread failed (HTTP ${res.status})`}${availHint}`);
                   }
                   const rawFormatted = data as FormattedLegalA4Document;
                   const scan = scanAndReconcileFormattedDoc(syncedPreviewOrder, rawFormatted);
