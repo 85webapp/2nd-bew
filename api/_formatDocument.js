@@ -429,13 +429,26 @@ export function validateAndSanitizeFormattedOutput(parsed, input) {
   const submittedStamp = Number(input.metadata?.stampDutyAmount || 0);
   const stampDutyAmount = submittedStamp > 0 ? submittedStamp : 0;
 
-  const sanitizeText = (s) => stripAddOnBadges(s);
+  const collapseDupWords = (s) => {
+    let out = String(s || '');
+    let prev = '';
+    let guard = 0;
+    while (out !== prev && guard < 4) {
+      prev = out;
+      guard += 1;
+      out = out.replace(/\b([A-Za-z]{1,20})\s+\1\b/gi, '$1');
+    }
+    return out.replace(/[ \t]{2,}/g, ' ').replace(/\s+([,.;:!?])/g, '$1').replace(/([,;:])\1+/g, '$1').replace(/,\s*\./g, '.').trim();
+  };
+  const normKey = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const sanitizeText = (s) => collapseDupWords(stripAddOnBadges(s));
 
   const droppedItems = [];
+  const seenClauseNorms = new Set();
   const clauses = parsed.clauses
     .map((c) => ({
-      title: sanitizeText(c?.title).replace(/^(?:\d+\s*[.):\-–—]+\s*)+/, ''),
-      body: sanitizeText(c?.body).replace(/^(?:\d+\s*[.):\-–—]+\s*)+/, '')
+      title: sanitizeText(c?.title).replace(/^(?:clause\s*)?(?:\d+\s*[.):\-–—]+\s*)+/i, ''),
+      body: sanitizeText(c?.body).replace(/^(?:clause\s*)?(?:\d+\s*[.):\-–—]+\s*)+/i, '')
     }))
     .filter((c) => {
       if (!c.body) return false;
@@ -443,12 +456,15 @@ export function validateAndSanitizeFormattedOutput(parsed, input) {
         droppedItems.push({ kind: 'clause', title: c.title });
         return false;
       }
+      const normBody = normKey(c.body);
+      if (seenClauseNorms.has(normBody)) return false;
+      seenClauseNorms.add(normBody);
       return true;
     })
     .map((c, idx) => ({
       number: idx + 1,
       title: c.title || `Clause ${idx + 1}`,
-      body: /[.।]$/.test(c.body) ? c.body : `${c.body}.`
+      body: /[.।?!]$/.test(c.body) ? c.body : `${c.body}.`
     }));
 
   if (clauses.length === 0) {
@@ -459,6 +475,7 @@ export function validateAndSanitizeFormattedOutput(parsed, input) {
   // Only drop unmistakable placeholder strings.
   const EMPTY_PLACEHOLDER_RE = /^(?:not\s*(?:provided|applicable)|n\/?a|tbd|_+)$/i;
 
+  const seenSchedulePairs = new Set();
   const scheduleItems = (Array.isArray(parsed.scheduleItems) ? parsed.scheduleItems : [])
     .map((it) => ({
       label: sanitizeText(it?.label),
@@ -470,6 +487,9 @@ export function validateAndSanitizeFormattedOutput(parsed, input) {
         droppedItems.push({ kind: 'scheduleItem', label: it.label });
         return false;
       }
+      const pairKey = `${normKey(it.label)}::${normKey(it.value)}`;
+      if (seenSchedulePairs.has(pairKey)) return false;
+      seenSchedulePairs.add(pairKey);
       return true;
     });
 
@@ -477,28 +497,48 @@ export function validateAndSanitizeFormattedOutput(parsed, input) {
     console.warn('[POST /api/format-document] Filtered leaked admin/checkout items:', droppedItems);
   }
 
+  const seenPartyKeys = new Set();
   const partyBlocks = parsed.partyBlocks
-    .map((p) => ({
-      roleLabel: stripOuterParens(sanitizeText(p?.roleLabel || 'FIRST PARTY')),
-      shortRole: stripOuterParens(sanitizeText(p?.shortRole || p?.roleLabel || 'FIRST PARTY')),
-      entityType: stripOuterParens(sanitizeText(p?.entityType)),
-      displayName: collapseDuplicateParens(sanitizeText(p?.displayName)),
-      introductionParagraph: collapseDuplicateParens(stripLeadingCurrencyFromAddr(sanitizeText(p?.introductionParagraph)))
-    }))
-    .filter((p) => p.displayName || p.introductionParagraph);
+    .map((p) => {
+      const roleLabel = stripOuterParens(sanitizeText(p?.roleLabel || 'FIRST PARTY'));
+      const shortRole = stripOuterParens(sanitizeText(p?.shortRole || roleLabel));
+      let entityType = stripOuterParens(sanitizeText(p?.entityType));
+      if (entityType && normKey(entityType) === normKey(roleLabel)) entityType = '';
+      const displayName = collapseDuplicateParens(sanitizeText(p?.displayName));
+      const introductionParagraph = collapseDuplicateParens(stripLeadingCurrencyFromAddr(sanitizeText(p?.introductionParagraph)));
+      return { roleLabel, shortRole, entityType, displayName, introductionParagraph };
+    })
+    .filter((p) => {
+      if (!p.displayName && !p.introductionParagraph) return false;
+      const pk = `${normKey(p.roleLabel)}::${normKey(p.displayName)}`;
+      if (p.displayName && seenPartyKeys.has(pk)) return false;
+      seenPartyKeys.add(pk);
+      return true;
+    });
 
   if (partyBlocks.length === 0) {
     return { ok: false, error: 'Gemini returned empty partyBlocks after validation.' };
   }
 
   const execIn = parsed.executionBlocks;
+  const seenSigKeys = new Set();
   const signatories = (Array.isArray(execIn.signatories) ? execIn.signatories : [])
-    .map((s) => ({
-      roleLabel: sanitizeText(s?.roleLabel),
-      displayName: sanitizeText(s?.displayName),
-      subLabel: sanitizeText(s?.subLabel)
-    }))
-    .filter((s) => s.displayName || s.roleLabel);
+    .map((s) => {
+      const roleLabel = stripOuterParens(sanitizeText(s?.roleLabel));
+      const displayName = sanitizeText(s?.displayName);
+      let subLabel = stripOuterParens(sanitizeText(s?.subLabel));
+      if (subLabel && (normKey(subLabel) === normKey(roleLabel) || normKey(subLabel) === normKey(displayName))) {
+        subLabel = '';
+      }
+      return { roleLabel, displayName, subLabel };
+    })
+    .filter((s) => {
+      if (!s.displayName && !s.roleLabel) return false;
+      const sk = `${normKey(s.roleLabel)}::${normKey(s.displayName)}`;
+      if (seenSigKeys.has(sk)) return false;
+      seenSigKeys.add(sk);
+      return true;
+    });
 
   const shouldOmitWitnesses =
     input.witnesses.length === 0 &&
@@ -523,7 +563,7 @@ export function validateAndSanitizeFormattedOutput(parsed, input) {
   }
 
   let verificationClause = sanitizeText(execIn.verificationClause);
-  if (documentCategory === 'affidavit' && verificationClause) {
+  if ((documentCategory === 'affidavit' || documentCategory === 'declaration') && verificationClause) {
     const n = clauses.length;
     verificationClause = verificationClause.replace(
       /\b(paragraphs?|paras?|clauses?)\s*(\d+)\s*(?:to|[-–—])\s*\d+\b/gi,

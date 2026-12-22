@@ -2,30 +2,45 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Deterministic Protected-Fact Scanner & Auto-Restorer (ZERO AI)
- * Compares authoritative Website 1 / Edit+Save order facts against any
- * rendered or AI-proofread legal document.
+ * Deterministic Protected-Fact Scanner & Silent Auto-Healer (ZERO AI)
+ * Compares authoritative Website 1 / Edit+Save order facts (including every
+ * clean View-tab field and witness) against any AI-proofread legal document.
  *
- * - Never alters names, father/husband names, DOB, mobile, email, PAN,
- *   Aadhaar, GSTIN, CIN, addresses, PIN codes, dates, or stamp values.
- * - If AI subtly alters a protected value (e.g., typo in a party name or ID),
- *   auto-restores the exact Website 1 value first so the user gets clean
- *   "Approved by AI" without false alarms.
- * - Only genuinely missing or ambiguously altered facts are surfaced in
- *   Profile -> AI Confirmation Mistakes (Website 1 Green vs AI Yellow).
+ * Rules:
+ * - Core protected fields (Name, Father's/Husband's Name, Mother's Name, DOB,
+ *   Address, PIN Code, Mobile, Email, PAN, Aadhaar, GSTIN/CIN, Stamp Duty,
+ *   Execution Date/Place) are ALWAYS auto-restored / auto-injected directly
+ *   into the ready-to-use document if AI drops, blanks, or alters them.
+ * - Core fields NEVER trigger yellow "AI missed this" warnings.
+ * - Any other real View-tab field or witness dropped by AI is ALSO
+ *   automatically restored into the Schedule / Witness block first so the
+ *   returned document is immediately complete and ready to use.
+ * - Zero UI/checkout/plan/e-sign/indemnity noise is ever injected.
  */
 
 import { AiFactMismatch, Order } from '../types';
 import { extractNestedOrderContext } from './formFieldExtractor';
-import { formatDateDDMMYYYY, isMissingPlaceholderValue } from './legalDocumentHelpers';
-import type { FormattedLegalA4Document } from './formatDocumentTypes';
+import { buildFormatDocumentRequestFromOrder, type FormattedLegalA4Document } from './formatDocumentTypes';
+import { polishFormattedLegalDocument } from './documentQualityGuard';
+import {
+  collapseDuplicateParens,
+  formatDateDDMMYYYY,
+  formatPersonProperName,
+  isBannedNoiseKey,
+  isBannedNoiseText,
+  isMissingPlaceholderValue,
+  isPlatformIndemnityText
+} from './legalDocumentHelpers';
 
 export interface ProtectedFact {
   fieldKey: string;
   label: string;
+  scheduleLabel: string;
   value: string;
-  kind: 'name' | 'id' | 'phone' | 'email' | 'date' | 'amount' | 'text';
+  kind: 'name' | 'id' | 'phone' | 'email' | 'date' | 'amount' | 'address' | 'text';
   strictDigits?: boolean;
+  core: boolean;
+  partyIndex?: number;
 }
 
 export interface FactScanResult {
@@ -35,6 +50,11 @@ export interface FactScanResult {
   autoCorrectedItems: AiFactMismatch[];
   remainingMistakes: AiFactMismatch[];
 }
+
+const NOISE_FIELD_KEY_RE =
+  /^(?:show\s*status(?:\s*box)?|submission\s*(?:kind|type|mode|overview)|selected\s*plan|plan\s*(?:selected|name|type|option)?|chosen\s*plan|pricing\s*plan|checkout\s*plan|billing\s*plan|order\s*plan|notary\s*plan|delivery\s*(?:plan|mode|type)|signing\s*mode|service\s*(?:plan|mode|type)|execution\s*mode|processing\s*mode|e[\s-]*sign\s*(?:mode|type|option)|digital\s*e[\s-]*sign|package\s*name|selected\s*package|total\s*(?:amount\s*)?payable\s*post[\s-]*delivery(?:\s*\(inr\))?|checkout\s*total|order\s*total\s*paid|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|witness\s*add[\s-]*on|with\s*witness\s*sign(?:\s*\([^)]*\))?|consent\s*proof|user[\s-]*agent|record\s*hash|hmac|page\s*number|section\s*title|signature\s*verified|encrypted\s*payload|state\s*\/\s*union\s*territory\s*selected|document\s*category|type\s*of\s*document|is\s*above\s*18)$/i;
+
+const BARE_BOOL_RE = /^(?:yes|no|true|false|checked|ticked|accepted|agreed|confirmed|selected)$/i;
 
 function normAlphaNum(s: string): string {
   return String(s || '')
@@ -62,12 +82,27 @@ function isPlaceholder(val: any): boolean {
   const s = String(val ?? '').trim();
   if (!s) return true;
   if (isMissingPlaceholderValue(s)) return true;
-  return /^(client|customer|not provided|n\/a|none|null|undefined|tbd|-+)$/i.test(s);
+  return /^(client|customer|not provided|n\/a|none|null|undefined|tbd|-+|_+)$/i.test(s);
 }
 
 function cleanStr(val: any): string {
-  const s = String(val ?? '').trim();
+  const s = collapseDuplicateParens(String(val ?? '').trim());
   return isPlaceholder(s) ? '' : s;
+}
+
+function stripLeadingCurrencyFromAddr(raw: string): string {
+  return String(raw || '')
+    .replace(/^(?:(?:₹|rs\.?|inr)\s*\d[\d,.]*(?:\s*\/-)?\s*[,;\-–—]+\s*)+/i, '')
+    .trim();
+}
+
+function isUnsafeNoiseField(label: string, value: string): boolean {
+  if (!label || !value) return true;
+  if (NOISE_FIELD_KEY_RE.test(label.trim())) return true;
+  if (isBannedNoiseKey(label)) return true;
+  if (isBannedNoiseText(`${label}: ${value}`)) return true;
+  if (isPlatformIndemnityText(label) || isPlatformIndemnityText(value)) return true;
+  return false;
 }
 
 function levenshtein(a: string, b: string): number {
@@ -93,132 +128,349 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function contentWordTokens(s: string): string[] {
+  const stop = new Set([
+    'the', 'and', 'for', 'that', 'this', 'with', 'from', 'shall', 'will', 'are', 'was',
+    'were', 'been', 'have', 'has', 'had', 'not', 'any', 'all', 'its', 'their', 'under',
+    'into', 'upon', 'per', 'may', 'can', 'such', 'which', 'who', 'whom', 'than', 'then',
+    'also', 'only', 'both', 'each', 'hereby', 'thereof', 'herein', 'within', 'without'
+  ]);
+  return normTextLoose(s)
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3 && !stop.has(w));
+}
+
+function findMotherNameFromOrder(
+  order: Order,
+  viewFields: Array<{ label: string; value: string }>,
+  partyIdx: 0 | 1
+): string {
+  const ldParty = partyIdx === 0 ? (order.legalData?.party1 as any) : (order.legalData?.party2 as any);
+  const raw: Record<string, any> = order.rawPayload && typeof order.rawPayload === 'object' ? order.rawPayload : {};
+  const rawParty =
+    partyIdx === 0
+      ? (raw.party1 || raw.firstParty || raw.deponent || raw.applicant || {})
+      : (raw.party2 || raw.secondParty || {});
+
+  const directCandidates = [
+    ldParty?.motherName,
+    ldParty?.mothersName,
+    ldParty?.mother_name,
+    rawParty?.motherName,
+    rawParty?.mothersName,
+    rawParty?.mother_name,
+    ...(partyIdx === 0 ? [raw.motherName, raw.mothersName, raw.mother_name, raw.deponentMotherName, raw.applicantMotherName] : [])
+  ];
+  for (const c of directCandidates) {
+    const val = cleanStr(c);
+    if (val && normAlphaNum(val).length >= 2) return formatPersonProperName(val);
+  }
+
+  for (const f of viewFields) {
+    if (!/\bmother'?s?\s*name\b|\bname\s+of\s+(?:the\s+)?mother\b/i.test(f.label)) continue;
+    const isP2 = /\b(?:second\s*party|party\s*2|tenant|lessee|buyer|licensee|receiver)\b/i.test(f.label);
+    if ((partyIdx === 1) !== isP2) continue;
+    const val = cleanStr(f.value);
+    if (val && normAlphaNum(val).length >= 2) return formatPersonProperName(val);
+  }
+  return '';
+}
+
+function findDobFromOrder(
+  order: Order,
+  ctxParty: any,
+  viewFields: Array<{ label: string; value: string }>,
+  partyIdx: 0 | 1
+): string {
+  const ldParty = partyIdx === 0 ? (order.legalData?.party1 as any) : (order.legalData?.party2 as any);
+  const raw: Record<string, any> = order.rawPayload && typeof order.rawPayload === 'object' ? order.rawPayload : {};
+  const rawParty =
+    partyIdx === 0
+      ? (raw.party1 || raw.firstParty || raw.deponent || raw.applicant || {})
+      : (raw.party2 || raw.secondParty || {});
+
+  const directCandidates = [
+    ctxParty?.dob,
+    ldParty?.dob,
+    ldParty?.dateOfBirth,
+    rawParty?.dob,
+    rawParty?.dateOfBirth,
+    ...(partyIdx === 0 ? [raw.dob, raw.dateOfBirth, raw.deponentDob, raw.applicantDob] : [])
+  ];
+  for (const c of directCandidates) {
+    const val = cleanStr(c);
+    if (!val) continue;
+    return formatDateDDMMYYYY(val) || val;
+  }
+
+  for (const f of viewFields) {
+    if (!/\b(?:date\s*of\s*birth|d\.?o\.?b\.?|birth\s*date)\b/i.test(f.label)) continue;
+    const isP2 = /\b(?:second\s*party|party\s*2|tenant|lessee|buyer|licensee|receiver)\b/i.test(f.label);
+    if ((partyIdx === 1) !== isP2) continue;
+    const val = cleanStr(f.value);
+    if (val) return formatDateDDMMYYYY(val) || val;
+  }
+  return '';
+}
+
 /**
- * Extracts authoritative protected facts from the order (Website 1 / latest Edit+Save).
+ * Extracts authoritative core protected facts from the order (Website 1 / latest Edit+Save).
  */
 export function extractProtectedFacts(order: Order): ProtectedFact[] {
   const ctx = extractNestedOrderContext(order);
+  const req = buildFormatDocumentRequestFromOrder(order);
   const facts: ProtectedFact[] = [];
   const seenKeys = new Set<string>();
+
+  const hasTwoParties = Boolean(
+    ctx.hasRealParty2 ||
+      ctx.party2?.fullName ||
+      order.legalData?.party2?.fullName ||
+      req.parties.length >= 2
+  );
+  const prefixFor = (partyIdx: 0 | 1) =>
+    hasTwoParties ? (partyIdx === 0 ? 'First Party ' : 'Second Party ') : '';
 
   const push = (fact: ProtectedFact) => {
     const val = cleanStr(fact.value);
     if (!val || seenKeys.has(fact.fieldKey)) return;
-    // Skip very short ambiguous tokens for free-text matching
     if (fact.kind === 'name' && normAlphaNum(val).length < 2) return;
     if (fact.kind === 'phone' && normDigits(val).length < 7) return;
+    if (fact.kind === 'address' && normAlphaNum(val).length < 6) return;
     seenKeys.add(fact.fieldKey);
     facts.push({ ...fact, value: val });
   };
 
   // Party 1
-  const p1Name = cleanStr(ctx.party1.fullName || order.legalData?.party1?.fullName || order.clientName);
-  push({ fieldKey: 'party1.fullName', label: 'First Party Name', value: p1Name, kind: 'name' });
+  const p1Req = req.parties[0];
+  const p1Prefix = prefixFor(0);
+  const p1Name = cleanStr(p1Req?.fullName || ctx.party1.fullName || order.legalData?.party1?.fullName || order.clientName);
+  push({ fieldKey: 'party1.fullName', label: `${p1Prefix}Name`, scheduleLabel: `${p1Prefix}Name`, value: p1Name, kind: 'name', core: true, partyIndex: 0 });
   push({
     fieldKey: 'party1.relativeName',
-    label: "First Party Father's / Husband's Name",
-    value: cleanStr(ctx.party1.relativeName || order.legalData?.party1?.relativeName),
-    kind: 'name'
+    label: `${p1Prefix}Father's / Husband's Name`,
+    scheduleLabel: `${p1Prefix}Father's / Husband's Name`,
+    value: cleanStr(p1Req?.relativeName || ctx.party1.relativeName || order.legalData?.party1?.relativeName),
+    kind: 'name',
+    core: true,
+    partyIndex: 0
+  });
+  push({
+    fieldKey: 'party1.motherName',
+    label: `${p1Prefix}Mother's Name`,
+    scheduleLabel: `${p1Prefix}Mother's Name`,
+    value: findMotherNameFromOrder(order, req.fields, 0),
+    kind: 'name',
+    core: true,
+    partyIndex: 0
   });
   push({
     fieldKey: 'party1.dob',
-    label: 'First Party Date of Birth',
-    value: cleanStr((ctx.party1 as any).dob || (order.legalData?.party1 as any)?.dob),
-    kind: 'date'
+    label: `${p1Prefix}Date of Birth`,
+    scheduleLabel: `${p1Prefix}Date of Birth`,
+    value: findDobFromOrder(order, ctx.party1, req.fields, 0),
+    kind: 'date',
+    core: true,
+    partyIndex: 0
   });
   push({
-    fieldKey: 'party1.phone',
-    label: 'First Party Mobile Number',
-    value: cleanStr(ctx.party1.phone || ctx.clientPhone || order.legalData?.party1?.phone || order.clientPhone),
-    kind: 'phone',
-    strictDigits: true
-  });
-  push({
-    fieldKey: 'party1.email',
-    label: 'First Party Email Address',
-    value: cleanStr(ctx.party1.email || ctx.clientEmail || order.legalData?.party1?.email || order.clientEmail),
-    kind: 'email'
-  });
-  push({
-    fieldKey: 'party1.pan',
-    label: 'First Party PAN Number',
-    value: cleanStr(ctx.party1.pan || order.legalData?.party1?.pan),
-    kind: 'id'
-  });
-  push({
-    fieldKey: 'party1.aadhaar',
-    label: 'First Party Aadhaar Number',
-    value: cleanStr((ctx.party1 as any).aadhaar || (ctx.party1 as any).aadhaarLast4 || order.legalData?.party1?.aadhaarLast4),
-    kind: 'id',
-    strictDigits: true
+    fieldKey: 'party1.address',
+    label: `${p1Prefix}Address`,
+    scheduleLabel: `${p1Prefix}Residential Address`,
+    value: stripLeadingCurrencyFromAddr(cleanStr(p1Req?.address || ctx.party1.address || order.legalData?.party1?.address)),
+    kind: 'address',
+    core: true,
+    partyIndex: 0
   });
   push({
     fieldKey: 'party1.pincode',
-    label: 'First Party PIN Code',
-    value: cleanStr(ctx.party1.pincode || order.legalData?.party1?.pincode),
+    label: `${p1Prefix}PIN Code`,
+    scheduleLabel: `${p1Prefix}PIN Code`,
+    value: cleanStr(p1Req?.pincode || ctx.party1.pincode || order.legalData?.party1?.pincode),
     kind: 'id',
-    strictDigits: true
+    strictDigits: true,
+    core: true,
+    partyIndex: 0
+  });
+  push({
+    fieldKey: 'party1.phone',
+    label: `${p1Prefix}Mobile Number`,
+    scheduleLabel: `${p1Prefix}Mobile Number`,
+    value: cleanStr(p1Req?.phone || ctx.party1.phone || ctx.clientPhone || order.legalData?.party1?.phone || order.clientPhone),
+    kind: 'phone',
+    strictDigits: true,
+    core: true,
+    partyIndex: 0
+  });
+  push({
+    fieldKey: 'party1.email',
+    label: `${p1Prefix}Email Address`,
+    scheduleLabel: `${p1Prefix}Email Address`,
+    value: cleanStr(p1Req?.email || ctx.party1.email || ctx.clientEmail || order.legalData?.party1?.email || order.clientEmail),
+    kind: 'email',
+    core: true,
+    partyIndex: 0
+  });
+  push({
+    fieldKey: 'party1.pan',
+    label: `${p1Prefix}PAN Number`,
+    scheduleLabel: `${p1Prefix}PAN Card Number`,
+    value: cleanStr(p1Req?.pan || ctx.party1.pan || order.legalData?.party1?.pan).toUpperCase(),
+    kind: 'id',
+    core: true,
+    partyIndex: 0
+  });
+  push({
+    fieldKey: 'party1.aadhaar',
+    label: `${p1Prefix}Aadhaar Number`,
+    scheduleLabel: `${p1Prefix}Aadhaar Card Number`,
+    value: cleanStr(p1Req?.aadhaar || (ctx.party1 as any).aadhaar || (ctx.party1 as any).aadhaarLast4 || order.legalData?.party1?.aadhaarLast4),
+    kind: 'id',
+    strictDigits: true,
+    core: true,
+    partyIndex: 0
+  });
+  push({
+    fieldKey: 'party1.gstin',
+    label: `${p1Prefix}GSTIN`,
+    scheduleLabel: `${p1Prefix}GSTIN`,
+    value: cleanStr(p1Req?.gstin || ctx.party1.gstin || (order.legalData?.party1 as any)?.gstin).toUpperCase(),
+    kind: 'id',
+    core: true,
+    partyIndex: 0
+  });
+  push({
+    fieldKey: 'party1.cin',
+    label: `${p1Prefix}CIN`,
+    scheduleLabel: `${p1Prefix}CIN`,
+    value: cleanStr(p1Req?.cin || ctx.party1.cin || (order.legalData?.party1 as any)?.cin).toUpperCase(),
+    kind: 'id',
+    core: true,
+    partyIndex: 0
   });
 
   // Party 2 (if present)
-  if (ctx.party2?.fullName || order.legalData?.party2?.fullName) {
+  if (hasTwoParties) {
+    const p2Req = req.parties[1];
+    const p2Prefix = prefixFor(1);
     push({
       fieldKey: 'party2.fullName',
-      label: 'Second Party Name',
-      value: cleanStr(ctx.party2?.fullName || order.legalData?.party2?.fullName),
-      kind: 'name'
+      label: `${p2Prefix}Name`,
+      scheduleLabel: `${p2Prefix}Name`,
+      value: cleanStr(p2Req?.fullName || ctx.party2?.fullName || order.legalData?.party2?.fullName),
+      kind: 'name',
+      core: true,
+      partyIndex: 1
     });
     push({
       fieldKey: 'party2.relativeName',
-      label: "Second Party Father's / Husband's Name",
-      value: cleanStr(ctx.party2?.relativeName || order.legalData?.party2?.relativeName),
-      kind: 'name'
+      label: `${p2Prefix}Father's / Husband's Name`,
+      scheduleLabel: `${p2Prefix}Father's / Husband's Name`,
+      value: cleanStr(p2Req?.relativeName || ctx.party2?.relativeName || order.legalData?.party2?.relativeName),
+      kind: 'name',
+      core: true,
+      partyIndex: 1
+    });
+    push({
+      fieldKey: 'party2.motherName',
+      label: `${p2Prefix}Mother's Name`,
+      scheduleLabel: `${p2Prefix}Mother's Name`,
+      value: findMotherNameFromOrder(order, req.fields, 1),
+      kind: 'name',
+      core: true,
+      partyIndex: 1
     });
     push({
       fieldKey: 'party2.dob',
-      label: 'Second Party Date of Birth',
-      value: cleanStr((ctx.party2 as any)?.dob || (order.legalData?.party2 as any)?.dob),
-      kind: 'date'
+      label: `${p2Prefix}Date of Birth`,
+      scheduleLabel: `${p2Prefix}Date of Birth`,
+      value: findDobFromOrder(order, ctx.party2, req.fields, 1),
+      kind: 'date',
+      core: true,
+      partyIndex: 1
     });
     push({
-      fieldKey: 'party2.phone',
-      label: 'Second Party Mobile Number',
-      value: cleanStr(ctx.party2?.phone || order.legalData?.party2?.phone),
-      kind: 'phone',
-      strictDigits: true
-    });
-    push({
-      fieldKey: 'party2.email',
-      label: 'Second Party Email Address',
-      value: cleanStr(ctx.party2?.email || order.legalData?.party2?.email),
-      kind: 'email'
-    });
-    push({
-      fieldKey: 'party2.pan',
-      label: 'Second Party PAN Number',
-      value: cleanStr(ctx.party2?.pan || order.legalData?.party2?.pan),
-      kind: 'id'
-    });
-    push({
-      fieldKey: 'party2.aadhaar',
-      label: 'Second Party Aadhaar Number',
-      value: cleanStr((ctx.party2 as any)?.aadhaar || (ctx.party2 as any)?.aadhaarLast4 || order.legalData?.party2?.aadhaarLast4),
-      kind: 'id',
-      strictDigits: true
+      fieldKey: 'party2.address',
+      label: `${p2Prefix}Address`,
+      scheduleLabel: `${p2Prefix}Residential Address`,
+      value: stripLeadingCurrencyFromAddr(cleanStr(p2Req?.address || ctx.party2?.address || order.legalData?.party2?.address)),
+      kind: 'address',
+      core: true,
+      partyIndex: 1
     });
     push({
       fieldKey: 'party2.pincode',
-      label: 'Second Party PIN Code',
-      value: cleanStr(ctx.party2?.pincode || order.legalData?.party2?.pincode),
+      label: `${p2Prefix}PIN Code`,
+      scheduleLabel: `${p2Prefix}PIN Code`,
+      value: cleanStr(p2Req?.pincode || ctx.party2?.pincode || order.legalData?.party2?.pincode),
       kind: 'id',
-      strictDigits: true
+      strictDigits: true,
+      core: true,
+      partyIndex: 1
+    });
+    push({
+      fieldKey: 'party2.phone',
+      label: `${p2Prefix}Mobile Number`,
+      scheduleLabel: `${p2Prefix}Mobile Number`,
+      value: cleanStr(p2Req?.phone || ctx.party2?.phone || order.legalData?.party2?.phone),
+      kind: 'phone',
+      strictDigits: true,
+      core: true,
+      partyIndex: 1
+    });
+    push({
+      fieldKey: 'party2.email',
+      label: `${p2Prefix}Email Address`,
+      scheduleLabel: `${p2Prefix}Email Address`,
+      value: cleanStr(p2Req?.email || ctx.party2?.email || order.legalData?.party2?.email),
+      kind: 'email',
+      core: true,
+      partyIndex: 1
+    });
+    push({
+      fieldKey: 'party2.pan',
+      label: `${p2Prefix}PAN Number`,
+      scheduleLabel: `${p2Prefix}PAN Card Number`,
+      value: cleanStr(p2Req?.pan || ctx.party2?.pan || order.legalData?.party2?.pan).toUpperCase(),
+      kind: 'id',
+      core: true,
+      partyIndex: 1
+    });
+    push({
+      fieldKey: 'party2.aadhaar',
+      label: `${p2Prefix}Aadhaar Number`,
+      scheduleLabel: `${p2Prefix}Aadhaar Card Number`,
+      value: cleanStr(p2Req?.aadhaar || (ctx.party2 as any)?.aadhaar || (ctx.party2 as any)?.aadhaarLast4 || order.legalData?.party2?.aadhaarLast4),
+      kind: 'id',
+      strictDigits: true,
+      core: true,
+      partyIndex: 1
+    });
+    push({
+      fieldKey: 'party2.gstin',
+      label: `${p2Prefix}GSTIN`,
+      scheduleLabel: `${p2Prefix}GSTIN`,
+      value: cleanStr(p2Req?.gstin || ctx.party2?.gstin || (order.legalData?.party2 as any)?.gstin).toUpperCase(),
+      kind: 'id',
+      core: true,
+      partyIndex: 1
+    });
+    push({
+      fieldKey: 'party2.cin',
+      label: `${p2Prefix}CIN`,
+      scheduleLabel: `${p2Prefix}CIN`,
+      value: cleanStr(p2Req?.cin || ctx.party2?.cin || (order.legalData?.party2 as any)?.cin).toUpperCase(),
+      kind: 'id',
+      core: true,
+      partyIndex: 1
     });
   }
 
   // Stamp Duty Value (only when > 0 in authoritative input)
   const rawStamp = Number(
     String(
-      ctx.stampDutyValue ||
+      req.metadata?.stampDutyAmount ||
+        ctx.stampDutyValue ||
         order.stampDutyValue ||
         order.legalData?.stampDutyAmount ||
         order.stampData?.stampDutyAmount ||
@@ -229,20 +481,24 @@ export function extractProtectedFacts(order: Order): ProtectedFact[] {
     push({
       fieldKey: 'stampDutyAmount',
       label: 'Stamp Duty Value',
-      value: String(Math.round(rawStamp)),
+      scheduleLabel: 'Stamp Duty Value',
+      value: `₹${Math.round(rawStamp)}`,
       kind: 'amount',
-      strictDigits: true
+      strictDigits: true,
+      core: true
     });
   }
 
   // Execution Date
-  const execDate = cleanStr(order.legalData?.executionDate || ctx.executionDate);
+  const execDate = cleanStr(req.metadata?.executionDate || order.legalData?.executionDate || ctx.executionDate);
   if (execDate) {
     push({
       fieldKey: 'executionDate',
       label: 'Execution Date',
+      scheduleLabel: 'Execution Date',
       value: formatDateDDMMYYYY(execDate) || execDate,
-      kind: 'date'
+      kind: 'date',
+      core: true
     });
   }
 
@@ -254,6 +510,7 @@ function collectAllText(doc: FormattedLegalA4Document): string {
     doc.header?.documentTitle || '',
     doc.header?.statutoryArticle || '',
     doc.header?.jurisdictionLine || '',
+    doc.header?.stampDutyAmount ? `₹${doc.header.stampDutyAmount}` : '',
     doc.header?.stampDutyPaidBy || '',
     doc.header?.executionDate || '',
     doc.header?.executionPlace || '',
@@ -290,14 +547,14 @@ function replaceTextInDoc(doc: FormattedLegalA4Document, findStr: string, replac
   let count = 0;
   const sub = (s: string) => {
     if (!s) return s;
-    const next = s.replace(re, () => {
+    return s.replace(re, () => {
       count += 1;
       return replaceStr;
     });
-    return next;
   };
   doc.header.preambleText = sub(doc.header.preambleText);
   doc.header.recitalText = sub(doc.header.recitalText);
+  doc.header.jurisdictionLine = sub(doc.header.jurisdictionLine);
   doc.partyBlocks = (doc.partyBlocks || []).map((p) => ({
     ...p,
     displayName: sub(p.displayName),
@@ -333,7 +590,6 @@ function factExistsInText(fact: ProtectedFact, allText: string): boolean {
   if (fact.kind === 'amount') {
     const target = normDigits(fact.value);
     if (!target) return true;
-    // Allow commas like 10,000 or 10000
     const allNums = (allText.match(/\d[\d,]*/g) || []).map((m) => normDigits(m));
     return allNums.includes(target);
   }
@@ -348,23 +604,29 @@ function factExistsInText(fact: ProtectedFact, allText: string): boolean {
   if (fact.kind === 'id') {
     if (fact.strictDigits) {
       const target = normDigits(fact.value);
-      // Support masked Aadhaar last 4 digits
       const tail = target.length >= 4 ? target.slice(-4) : target;
       return normDigits(allText).includes(target) || (fact.fieldKey.endsWith('aadhaar') && normDigits(allText).includes(tail));
     }
     return normAlphaNum(allText).includes(normAlphaNum(fact.value));
   }
-  // Name matching: case-insensitive, flexible whitespace
+  if (fact.kind === 'address') {
+    const targetNorm = normAlphaNum(fact.value);
+    const textNorm = normAlphaNum(allText);
+    if (textNorm.includes(targetNorm)) return true;
+    // Check if the majority of meaningful address tokens (and PIN if present) appear in the text
+    const pins = fact.value.match(/\b\d{6}\b/g) || [];
+    if (pins.some((pin) => !textNorm.includes(pin))) return false;
+    const tokens = contentWordTokens(fact.value);
+    if (tokens.length === 0) return true;
+    const matched = tokens.filter((tok) => normTextLoose(allText).includes(tok));
+    return matched.length / tokens.length >= 0.75;
+  }
   const looseTarget = normTextLoose(fact.value);
   const looseText = normTextLoose(allText);
   if (looseText.includes(looseTarget)) return true;
-  // Also allow initials/punctuation spacing differences that preserve exact spelling tokens
   return normAlphaNum(allText).includes(normAlphaNum(fact.value));
 }
 
-/**
- * Attempts to locate a slightly misspelled party name in text (edit distance <= 2).
- */
 function findSimilarNameCandidate(targetName: string, doc: FormattedLegalA4Document): string | null {
   const tNorm = normAlphaNum(targetName);
   if (tNorm.length < 4) return null;
@@ -386,7 +648,6 @@ function findSimilarNameCandidate(targetName: string, doc: FormattedLegalA4Docum
     if (dist > 0 && dist <= maxDist) {
       return cand;
     }
-    // Check token-count match for close spelling change
     const candTokens = cand.split(/\s+/).length;
     if (candTokens === targetTokens && dist <= Math.max(2, Math.floor(tNorm.length * 0.25))) {
       return cand;
@@ -395,162 +656,11 @@ function findSimilarNameCandidate(targetName: string, doc: FormattedLegalA4Docum
   return null;
 }
 
-/**
- * Main scanner + auto-restorer executed AFTER AI returns a proofread document.
- * - Restores exact Website 1 values wherever safe (e.g., Party displayName, Signatory name, Stamp Duty Amount, Execution Date).
- * - Flags ONLY genuinely missing / un-restorable mismatches for AI Confirmation Mistakes.
- */
-export function scanAndReconcileFormattedDoc(
-  order: Order,
-  incomingDoc: FormattedLegalA4Document
-): FactScanResult {
-  const doc: FormattedLegalA4Document = JSON.parse(JSON.stringify(incomingDoc));
-  const facts = extractProtectedFacts(order);
-  const autoCorrectedItems: AiFactMismatch[] = [];
-  const remainingMistakes: AiFactMismatch[] = [];
-
-  // 1. Direct structured auto-corrections for Party 1 / Party 2 displayName & signatories
-  const ctx = extractNestedOrderContext(order);
-  const expectedParties: Array<{ idx: number; key: string; label: string; name: string }> = [];
-  const p1Name = cleanStr(ctx.party1.fullName || order.legalData?.party1?.fullName || order.clientName);
-  if (p1Name) expectedParties.push({ idx: 0, key: 'party1.fullName', label: 'First Party Name', name: p1Name });
-  const p2Name = cleanStr(ctx.party2?.fullName || order.legalData?.party2?.fullName);
-  if (p2Name && (doc.partyBlocks || []).length >= 2) {
-    expectedParties.push({ idx: 1, key: 'party2.fullName', label: 'Second Party Name', name: p2Name });
-  }
-
-  for (const ep of expectedParties) {
-    const pb = doc.partyBlocks?.[ep.idx];
-    if (pb && pb.displayName && normAlphaNum(pb.displayName) !== normAlphaNum(ep.name)) {
-      const wrong = pb.displayName;
-      replaceTextInDoc(doc, wrong, ep.name);
-      pb.displayName = ep.name;
-      autoCorrectedItems.push({
-        fieldKey: ep.key,
-        label: ep.label,
-        originalValue: ep.name,
-        aiValue: wrong,
-        reason: 'Auto-restored exact spelling from Website 1.',
-        autoCorrected: true,
-        location: `Party ${ep.idx + 1} / Signatory`
-      });
-    }
-    const sig = doc.executionBlocks?.signatories?.[ep.idx];
-    if (sig && sig.displayName && normAlphaNum(sig.displayName) !== normAlphaNum(ep.name)) {
-      const wrong = sig.displayName;
-      sig.displayName = ep.name;
-      if (!autoCorrectedItems.some((it) => it.fieldKey === ep.key && it.aiValue === wrong)) {
-        autoCorrectedItems.push({
-          fieldKey: ep.key,
-          label: `${ep.label} (Signatory)`,
-          originalValue: ep.name,
-          aiValue: wrong,
-          reason: 'Auto-restored signatory name from Website 1.',
-          autoCorrected: true,
-          location: 'Signatory Block'
-        });
-      }
-    }
-  }
-
-  // 2. Direct structured auto-correction for Stamp Duty Value
-  const expectedStamp = Number(
-    String(
-      ctx.stampDutyValue ||
-        order.stampDutyValue ||
-        order.legalData?.stampDutyAmount ||
-        order.stampData?.stampDutyAmount ||
-        0
-    ).replace(/[^0-9.]/g, '')
-  );
-  if (Number.isFinite(expectedStamp) && expectedStamp > 0) {
-    const aiStamp = Number(doc.header?.stampDutyAmount || 0);
-    if (Math.round(aiStamp) !== Math.round(expectedStamp)) {
-      doc.header.stampDutyAmount = Math.round(expectedStamp);
-      autoCorrectedItems.push({
-        fieldKey: 'stampDutyAmount',
-        label: 'Stamp Duty Value',
-        originalValue: `₹${Math.round(expectedStamp)}`,
-        aiValue: `₹${Math.round(aiStamp)}`,
-        reason: 'Auto-restored exact Stamp Duty amount from Website 1.',
-        autoCorrected: true,
-        location: 'Document Header'
-      });
-    }
-  }
-
-  // 3. Direct structured auto-correction for Execution Date
-  const expectedExecDate = formatDateDDMMYYYY(order.legalData?.executionDate || ctx.executionDate || '');
-  if (expectedExecDate) {
-    const aiExecDate = doc.header?.executionDate || '';
-    if (aiExecDate && normDateComparable(aiExecDate) !== normDateComparable(expectedExecDate)) {
-      doc.header.executionDate = expectedExecDate;
-      autoCorrectedItems.push({
-        fieldKey: 'executionDate',
-        label: 'Execution Date',
-        originalValue: expectedExecDate,
-        aiValue: aiExecDate,
-        reason: 'Auto-restored exact Execution Date from Website 1.',
-        autoCorrected: true,
-        location: 'Document Header'
-      });
-    }
-  }
-
-  // 4. Full-text scan of all protected facts against reconciled document
-  let fullText = collectAllText(doc);
-  for (const fact of facts) {
-    if (factExistsInText(fact, fullText)) continue;
-
-    // Try safe fuzzy name auto-restore if AI made a minor spelling slip inside prose
-    if (fact.kind === 'name') {
-      const similar = findSimilarNameCandidate(fact.value, doc);
-      if (similar) {
-        replaceTextInDoc(doc, similar, fact.value);
-        fullText = collectAllText(doc);
-        if (factExistsInText(fact, fullText)) {
-          autoCorrectedItems.push({
-            fieldKey: fact.fieldKey,
-            label: fact.label,
-            originalValue: fact.value,
-            aiValue: similar,
-            reason: 'Auto-restored exact spelling from Website 1.',
-            autoCorrected: true
-          });
-          continue;
-        }
-      }
-    }
-
-    // Couldn't auto-restore cleanly -> surface in Profile -> AI Confirmation Mistakes
-    const detectedSnippet = findLikelyAiMismatchSnippet(fact, fullText);
-    remainingMistakes.push({
-      fieldKey: fact.fieldKey,
-      label: fact.label,
-      originalValue: fact.value,
-      aiValue: detectedSnippet || '(Missing or altered in AI output)',
-      reason:
-        detectedSnippet
-          ? `AI changed "${fact.label}" compared to Website 1.`
-          : `"${fact.label}" from Website 1 could not be verified in the AI output.`,
-      autoCorrected: false
-    });
-  }
-
-  return {
-    doc,
-    status: remainingMistakes.length === 0 ? 'ready_final' : 'approved_with_warnings',
-    autoCorrectedCount: autoCorrectedItems.length,
-    autoCorrectedItems,
-    remainingMistakes
-  };
-}
-
 function findLikelyAiMismatchSnippet(fact: ProtectedFact, fullText: string): string {
   if (fact.kind === 'email') {
     const emails = fullText.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
     const targetDomain = fact.value.split('@')[1]?.toLowerCase() || '';
-    const close = emails.find((e) => e.toLowerCase().endsWith(targetDomain));
+    const close = emails.find((e) => targetDomain && e.toLowerCase().endsWith(targetDomain));
     return close || '';
   }
   if (fact.kind === 'phone') {
@@ -561,7 +671,429 @@ function findLikelyAiMismatchSnippet(fact: ProtectedFact, fullText: string): str
     const pans = fullText.match(/\b[A-Z]{5}\d{4}[A-Z]\b/g) || [];
     return pans.find((p) => p !== fact.value.toUpperCase()) || '';
   }
+  if (fact.fieldKey.endsWith('.aadhaar')) {
+    const aads = fullText.match(/\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/g) || [];
+    return aads.find((a) => normDigits(a) !== normDigits(fact.value)) || '';
+  }
   return '';
+}
+
+function upsertScheduleItem(
+  doc: FormattedLegalA4Document,
+  label: string,
+  value: string,
+  matchRe?: RegExp
+): boolean {
+  const cleanLbl = collapseDuplicateParens(label.trim());
+  const cleanVal = collapseDuplicateParens(value.trim());
+  if (!cleanLbl || !cleanVal || isUnsafeNoiseField(cleanLbl, cleanVal)) return false;
+  if (!Array.isArray(doc.scheduleItems)) doc.scheduleItems = [];
+
+  const targetNorm = normAlphaNum(cleanLbl);
+  const existingIdx = doc.scheduleItems.findIndex((it) => {
+    const itNorm = normAlphaNum(it.label || '');
+    if (itNorm && itNorm === targetNorm) return true;
+    if (matchRe && matchRe.test(it.label || '')) return true;
+    return false;
+  });
+
+  if (existingIdx !== -1) {
+    const prevVal = String(doc.scheduleItems[existingIdx].value || '').trim();
+    if (normAlphaNum(prevVal) === normAlphaNum(cleanVal)) return false;
+    doc.scheduleItems[existingIdx] = { label: doc.scheduleItems[existingIdx].label || cleanLbl, value: cleanVal };
+    return true;
+  }
+
+  doc.scheduleItems.push({ label: cleanLbl, value: cleanVal });
+  return true;
+}
+
+function buildScheduleLabelMatchRegex(fact: ProtectedFact): RegExp | undefined {
+  const partyGuard = fact.partyIndex === 1
+    ? '(?:second\\s*party|party\\s*2|tenant|lessee|buyer|licensee)'
+    : '(?:first\\s*party|party\\s*1|deponent|landlord|lessor|seller|owner|issuer|declarant)';
+  if (fact.fieldKey.endsWith('.motherName')) return new RegExp(`${partyGuard}.*mother|mother'?s?\\s*name`, 'i');
+  if (fact.fieldKey.endsWith('.relativeName')) return new RegExp(`${partyGuard}.*(?:father|husband|s\\/o|d\\/o|w\\/o)|^(?:father|husband)'?s?\\s*name`, 'i');
+  if (fact.fieldKey.endsWith('.dob')) return new RegExp(`${partyGuard}.*(?:dob|birth)|^(?:date\\s*of\\s*birth|dob)`, 'i');
+  if (fact.fieldKey.endsWith('.address')) return new RegExp(`${partyGuard}.*address|^(?:residential\\s*)?address$`, 'i');
+  if (fact.fieldKey.endsWith('.phone')) return new RegExp(`${partyGuard}.*(?:phone|mobile)|^(?:phone|mobile)(?:\\s*number)?$`, 'i');
+  if (fact.fieldKey.endsWith('.email')) return new RegExp(`${partyGuard}.*email|^email(?:\\s*address)?$`, 'i');
+  if (fact.fieldKey.endsWith('.pan')) return new RegExp(`${partyGuard}.*pan|^pan(?:\\s*card)?(?:\\s*number)?$`, 'i');
+  if (fact.fieldKey.endsWith('.aadhaar')) return new RegExp(`${partyGuard}.*aadhaar|^aadhaar(?:\\s*card)?(?:\\s*number)?$`, 'i');
+  if (fact.fieldKey.endsWith('.pincode')) return new RegExp(`${partyGuard}.*pin|^pin(?:\\s*code)?$`, 'i');
+  if (fact.fieldKey === 'stampDutyAmount') return /stamp\s*duty(?:\s*(?:amount|value))?/i;
+  if (fact.fieldKey === 'executionDate') return /execution\s*date/i;
+  return undefined;
+}
+
+function isFieldValueAlreadyInText(label: string, value: string, allText: string): boolean {
+  const cleanVal = value.trim();
+  if (!cleanVal) return true;
+  if (BARE_BOOL_RE.test(cleanVal)) return true;
+
+  // Date values
+  if (/^\d{1,4}[\/\-]\d{1,2}[\/\-]\d{1,4}$/.test(cleanVal)) {
+    const targetNorm = normDateComparable(cleanVal);
+    const rawMatches = allText.match(/\b\d{1,4}[\/\-]\d{1,2}[\/\-]\d{1,4}\b/g) || [];
+    if (rawMatches.some((m) => normDateComparable(m) === targetNorm)) return true;
+  }
+
+  // Exact normalized substring
+  const valAlpha = normAlphaNum(cleanVal);
+  const textAlpha = normAlphaNum(allText);
+  if (valAlpha.length >= 2 && textAlpha.includes(valAlpha)) return true;
+
+  // Currency / numeric amounts (e.g. "₹10,000" vs "10000")
+  if (/^(?:₹|rs\.?|inr)?\s*[\d,.]+(?:\s*\/-)?$/i.test(cleanVal)) {
+    const targetDigits = normDigits(cleanVal);
+    if (targetDigits) {
+      const allNums = (allText.match(/\d[\d,]*/g) || []).map((m) => normDigits(m));
+      if (allNums.includes(targetDigits)) return true;
+    }
+  }
+
+  // Long prose/declarations: consider covered if >= 45% of meaningful words appear
+  const tokens = contentWordTokens(cleanVal);
+  if (cleanVal.length > 50 && tokens.length >= 4) {
+    const lowerText = normTextLoose(allText);
+    const matched = tokens.filter((t) => lowerText.includes(t));
+    if (matched.length / tokens.length >= 0.45) return true;
+  }
+
+  // Short label-paired field where value is numeric+unit (e.g. "10 Months" vs "10 Month")
+  const numUnit = cleanVal.match(/^(\d+)\s+([a-zA-Z]+)/);
+  if (numUnit) {
+    const re = new RegExp(`\\b${numUnit[1]}\\s+${escapeRegExp(numUnit[2].replace(/s$/i, ''))}s?\\b`, 'i');
+    if (re.test(allText)) return true;
+  }
+
+  // If the field label is a name/DOB/address/phone/email/PAN/Aadhaar already handled as a core fact
+  if (/^(?:first\s*party|second\s*party|deponent|applicant|landlord|tenant|lessor|lessee)?\s*(?:full\s*)?(?:name|father'?s?\s*(?:\/\s*husband'?s?)?\s*name|mother'?s?\s*name|date\s*of\s*birth|dob|mobile|phone|email|pan|aadhaar|pin\s*code)$/i.test(label.trim())) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Main scanner + silent auto-healer executed AFTER AI returns a proofread document
+ * (and safe to run idempotently on any saved snapshot).
+ *
+ * 1. Fixes Party Names, Signatories, Stamp Duty, Execution Date/Place directly.
+ * 2. Restores/injects ANY dropped or altered Core field (Name, Father's Name,
+ *    Mother's Name, DOB, Address, PIN, Mobile, Email, PAN, Aadhaar, GSTIN, CIN,
+ *    Stamp Duty, Execution Date) directly into the document without warning.
+ * 3. Automatically restores ANY other dropped real View-tab field into
+ *    scheduleItems and any dropped submitted witness into executionBlocks.witnesses.
+ */
+export function scanAndReconcileFormattedDoc(
+  order: Order,
+  incomingDoc: FormattedLegalA4Document
+): FactScanResult {
+  const doc: FormattedLegalA4Document = JSON.parse(JSON.stringify(incomingDoc));
+  if (!doc.header) {
+    doc.header = {
+      documentTitle: order.formName || 'LEGAL DOCUMENT',
+      documentCategory: 'agreement',
+      statutoryArticle: '',
+      jurisdictionLine: '',
+      stampDutyAmount: 0,
+      stampDutyPaidBy: '',
+      executionDate: '',
+      executionPlace: '',
+      commencementDate: '',
+      tenure: '',
+      preambleText: '',
+      recitalText: '',
+      operativeHeading: ''
+    };
+  }
+  if (!Array.isArray(doc.partyBlocks)) doc.partyBlocks = [];
+  if (!Array.isArray(doc.clauses)) doc.clauses = [];
+  if (!Array.isArray(doc.scheduleItems)) doc.scheduleItems = [];
+  if (!doc.executionBlocks) {
+    doc.executionBlocks = { verificationClause: '', closingStatement: '', signatories: [], witnesses: [] };
+  }
+
+  const req = buildFormatDocumentRequestFromOrder(order);
+  const ctx = extractNestedOrderContext(order);
+  const facts = extractProtectedFacts(order);
+  const autoCorrectedItems: AiFactMismatch[] = [];
+  const remainingMistakes: AiFactMismatch[] = [];
+
+  const recordFix = (item: Omit<AiFactMismatch, 'autoCorrected'>) => {
+    autoCorrectedItems.push({ ...item, autoCorrected: true });
+  };
+
+  // 1. Direct structured auto-corrections for Party 1 / Party 2 displayName & signatories
+  const expectedParties: Array<{ idx: number; key: string; label: string; name: string }> = [];
+  const p1Name = cleanStr(req.parties[0]?.fullName || ctx.party1.fullName || order.legalData?.party1?.fullName || order.clientName);
+  if (p1Name) expectedParties.push({ idx: 0, key: 'party1.fullName', label: 'First Party Name', name: p1Name });
+  const p2Name = cleanStr(req.parties[1]?.fullName || ctx.party2?.fullName || order.legalData?.party2?.fullName);
+  if (p2Name && doc.partyBlocks.length >= 2) {
+    expectedParties.push({ idx: 1, key: 'party2.fullName', label: 'Second Party Name', name: p2Name });
+  }
+
+  for (const ep of expectedParties) {
+    const pb = doc.partyBlocks[ep.idx];
+    if (pb && (!pb.displayName || normAlphaNum(pb.displayName) !== normAlphaNum(ep.name))) {
+      const wrong = pb.displayName || '';
+      if (wrong) replaceTextInDoc(doc, wrong, ep.name);
+      pb.displayName = ep.name;
+      if (pb.introductionParagraph && !normAlphaNum(pb.introductionParagraph).includes(normAlphaNum(ep.name))) {
+        pb.introductionParagraph = `${ep.name}, ${pb.introductionParagraph}`;
+      }
+      recordFix({
+        fieldKey: ep.key,
+        label: ep.label,
+        originalValue: ep.name,
+        aiValue: wrong || '(blank)',
+        reason: 'Automatically restored exact name.',
+        location: `Party ${ep.idx + 1}`
+      });
+    }
+    const sig = doc.executionBlocks.signatories?.[ep.idx];
+    if (sig && (!sig.displayName || normAlphaNum(sig.displayName) !== normAlphaNum(ep.name))) {
+      const wrong = sig.displayName || '';
+      sig.displayName = ep.name;
+      recordFix({
+        fieldKey: ep.key,
+        label: `${ep.label} (Signatory)`,
+        originalValue: ep.name,
+        aiValue: wrong || '(blank)',
+        reason: 'Automatically restored signatory name.',
+        location: 'Signatory Block'
+      });
+    }
+  }
+
+  // 2. Direct structured auto-correction for Stamp Duty Value & Paid By
+  const expectedStamp = Number(
+    String(
+      req.metadata?.stampDutyAmount ||
+        ctx.stampDutyValue ||
+        order.stampDutyValue ||
+        order.legalData?.stampDutyAmount ||
+        order.stampData?.stampDutyAmount ||
+        0
+    ).replace(/[^0-9.]/g, '')
+  );
+  if (Number.isFinite(expectedStamp) && expectedStamp > 0) {
+    const rounded = Math.round(expectedStamp);
+    const aiStamp = Number(doc.header.stampDutyAmount || 0);
+    if (Math.round(aiStamp) !== rounded) {
+      doc.header.stampDutyAmount = rounded;
+      if (doc.header.jurisdictionLine) {
+        doc.header.jurisdictionLine = doc.header.jurisdictionLine.replace(
+          /(stamp\s*duty\s*[:\-]?\s*(?:of\s*)?(?:₹|rs\.?|inr)\s*)[\d,]+/gi,
+          `$1${rounded}`
+        );
+      }
+      recordFix({
+        fieldKey: 'stampDutyAmount',
+        label: 'Stamp Duty Value',
+        originalValue: `₹${rounded}`,
+        aiValue: `₹${Math.round(aiStamp)}`,
+        reason: 'Automatically restored exact Stamp Duty amount.',
+        location: 'Document Header'
+      });
+    }
+  }
+  const expectedPaidBy = cleanStr(req.metadata?.stampDutyPaidBy || ctx.stampDutyPaidBy || order.stampDutyPaidBy);
+  if (expectedPaidBy && !cleanStr(doc.header.stampDutyPaidBy)) {
+    doc.header.stampDutyPaidBy = expectedPaidBy;
+    recordFix({
+      fieldKey: 'stampDutyPaidBy',
+      label: 'Stamp Duty Paid By',
+      originalValue: expectedPaidBy,
+      aiValue: '(blank)',
+      reason: 'Automatically restored Stamp Duty Paid By.'
+    });
+  }
+
+  // 3. Direct structured auto-correction for Execution Date & Place
+  const expectedExecDate = formatDateDDMMYYYY(req.metadata?.executionDate || order.legalData?.executionDate || ctx.executionDate || '');
+  if (expectedExecDate) {
+    const aiExecDate = doc.header.executionDate || '';
+    if (!aiExecDate || normDateComparable(aiExecDate) !== normDateComparable(expectedExecDate)) {
+      doc.header.executionDate = expectedExecDate;
+      recordFix({
+        fieldKey: 'executionDate',
+        label: 'Execution Date',
+        originalValue: expectedExecDate,
+        aiValue: aiExecDate || '(blank)',
+        reason: 'Automatically restored exact Execution Date.',
+        location: 'Document Header'
+      });
+    }
+  }
+  const expectedExecPlace = cleanStr(req.metadata?.executionPlace || order.legalData?.executionPlace || ctx.executionPlace);
+  if (expectedExecPlace && !cleanStr(doc.header.executionPlace)) {
+    doc.header.executionPlace = expectedExecPlace;
+    recordFix({
+      fieldKey: 'executionPlace',
+      label: 'Execution Place',
+      originalValue: expectedExecPlace,
+      aiValue: '(blank)',
+      reason: 'Automatically restored Execution Place.'
+    });
+  }
+
+  // 4. Auto-heal ALL core protected facts (Name, Father's, Mother's, DOB, Address,
+  //    PIN, Mobile, Email, PAN, Aadhaar, GSTIN, CIN, Stamp Duty, Execution Date)
+  //    — NEVER put core fields into remainingMistakes!
+  let fullText = collectAllText(doc);
+  for (const fact of facts) {
+    if (factExistsInText(fact, fullText)) continue;
+
+    // 4a. Inline replacement when AI slightly altered a known value
+    let replacedInline = false;
+    if (fact.kind === 'name') {
+      const similar = findSimilarNameCandidate(fact.value, doc);
+      if (similar) {
+        replaceTextInDoc(doc, similar, fact.value);
+        fullText = collectAllText(doc);
+        if (factExistsInText(fact, fullText)) {
+          recordFix({
+            fieldKey: fact.fieldKey,
+            label: fact.label,
+            originalValue: fact.value,
+            aiValue: similar,
+            reason: 'Automatically restored exact spelling.'
+          });
+          continue;
+        }
+      }
+    } else {
+      const wrongSnippet = findLikelyAiMismatchSnippet(fact, fullText);
+      if (wrongSnippet) {
+        replaceTextInDoc(doc, wrongSnippet, fact.value);
+        fullText = collectAllText(doc);
+        if (factExistsInText(fact, fullText)) {
+          recordFix({
+            fieldKey: fact.fieldKey,
+            label: fact.label,
+            originalValue: fact.value,
+            aiValue: wrongSnippet,
+            reason: `Automatically restored exact ${fact.label}.`
+          });
+          replacedInline = true;
+        }
+      }
+    }
+    if (replacedInline) continue;
+
+    // 4b. Still missing -> silently inject cleanly into Schedule of Particulars (or party intro for fullName)
+    if (fact.fieldKey === 'party1.fullName' && doc.partyBlocks[0]) {
+      doc.partyBlocks[0].displayName = fact.value;
+      doc.partyBlocks[0].introductionParagraph = doc.partyBlocks[0].introductionParagraph
+        ? `${fact.value}, ${doc.partyBlocks[0].introductionParagraph}`
+        : fact.value;
+      recordFix({ fieldKey: fact.fieldKey, label: fact.label, originalValue: fact.value, aiValue: '(missing)', reason: 'Automatically added.' });
+      fullText = collectAllText(doc);
+      continue;
+    }
+    if (fact.fieldKey === 'party2.fullName' && doc.partyBlocks[1]) {
+      doc.partyBlocks[1].displayName = fact.value;
+      doc.partyBlocks[1].introductionParagraph = doc.partyBlocks[1].introductionParagraph
+        ? `${fact.value}, ${doc.partyBlocks[1].introductionParagraph}`
+        : fact.value;
+      recordFix({ fieldKey: fact.fieldKey, label: fact.label, originalValue: fact.value, aiValue: '(missing)', reason: 'Automatically added.' });
+      fullText = collectAllText(doc);
+      continue;
+    }
+
+    const matchRe = buildScheduleLabelMatchRegex(fact);
+    const updated = upsertScheduleItem(doc, fact.scheduleLabel, fact.value, matchRe);
+    if (updated) {
+      recordFix({
+        fieldKey: fact.fieldKey,
+        label: fact.label,
+        originalValue: fact.value,
+        aiValue: '(missing)',
+        reason: `Automatically added ${fact.label} to Schedule of Particulars.`
+      });
+      fullText = collectAllText(doc);
+    }
+  }
+
+  // 5. Auto-heal submitted witnesses dropped by AI
+  if (Array.isArray(req.witnesses) && req.witnesses.length > 0) {
+    if (!Array.isArray(doc.executionBlocks.witnesses)) doc.executionBlocks.witnesses = [];
+    for (const w of req.witnesses) {
+      const displayName = cleanStr(w.fullName) || `Witness ${w.index}`;
+      const detailParts = [
+        w.fatherName ? `S/o / D/o ${cleanStr(w.fatherName)}` : '',
+        w.address ? stripLeadingCurrencyFromAddr(cleanStr(w.address)) : '',
+        w.phone ? `Mob: ${cleanStr(w.phone)}` : '',
+        w.email ? `Email: ${cleanStr(w.email)}` : '',
+        w.profession ? `Occupation: ${cleanStr(w.profession)}` : ''
+      ].filter(Boolean);
+      const details = detailParts.join(', ');
+      const witnessKeyToken = cleanStr(w.fullName) || cleanStr(w.phone) || cleanStr(w.email) || cleanStr(w.fatherName);
+      if (witnessKeyToken && normAlphaNum(fullText).includes(normAlphaNum(witnessKeyToken))) continue;
+
+      doc.executionBlocks.witnesses.push({
+        label: `Witness ${w.index}`,
+        displayName,
+        details
+      });
+      recordFix({
+        fieldKey: `witness.${w.index}`,
+        label: `Witness ${w.index}`,
+        originalValue: displayName,
+        aiValue: '(missing)',
+        reason: 'Automatically restored submitted witness.'
+      });
+      fullText = collectAllText(doc);
+    }
+  }
+
+  // 6. Auto-heal ANY OTHER dropped real View-tab field into scheduleItems
+  for (const field of req.fields) {
+    const label = cleanStr(field.label);
+    const value = cleanStr(field.value);
+    if (!label || !value || isUnsafeNoiseField(label, value)) continue;
+    if (isFieldValueAlreadyInText(label, value, fullText)) continue;
+
+    // Avoid duplicating a core party detail row with a slightly different raw label
+    if (/\b(?:father|husband|mother|date\s*of\s*birth|dob|mobile|phone|email|pan|aadhaar|pin\s*code|gstin|cin|residential\s*address|permanent\s*address|present\s*address)\b/i.test(label)) {
+      const valAlreadyThere = normAlphaNum(fullText).includes(normAlphaNum(value));
+      if (valAlreadyThere) continue;
+    }
+
+    const inserted = upsertScheduleItem(doc, label, value);
+    if (inserted) {
+      recordFix({
+        fieldKey: `viewField.${normAlphaNum(label)}`,
+        label,
+        originalValue: value,
+        aiValue: '(missing)',
+        reason: `Automatically added "${label}" from View tab data.`
+      });
+      fullText = collectAllText(doc);
+    } else if (!isFieldValueAlreadyInText(label, value, fullText)) {
+      // Only genuinely un-placeable non-core fields would ever remain flagged
+      remainingMistakes.push({
+        fieldKey: `viewField.${normAlphaNum(label)}`,
+        label,
+        originalValue: value,
+        aiValue: '(Missing in AI output)',
+        reason: `"${label}" could not be placed automatically.`,
+        autoCorrected: false
+      });
+    }
+  }
+
+  const polishedDoc = polishFormattedLegalDocument(doc);
+
+  return {
+    doc: polishedDoc,
+    status: remainingMistakes.length === 0 ? 'ready_final' : 'approved_with_warnings',
+    autoCorrectedCount: autoCorrectedItems.length,
+    autoCorrectedItems,
+    remainingMistakes
+  };
 }
 
 /**

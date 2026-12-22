@@ -31,6 +31,7 @@ import {
   toFormattedDocSnapshot
 } from '../utils/formatDocumentTypes';
 import { scanAndReconcileFormattedDoc } from '../utils/factScanner';
+import { polishFormattedLegalDocument } from '../utils/documentQualityGuard';
 import {
   ArrowLeft,
   Printer,
@@ -234,10 +235,33 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
   const activeProofreadSeqRef = useRef(0);
 
   // Sync saved AI-approved snapshot when order changes (never auto-calls AI!)
+  // Auto-heals any stale warnings from older snapshots directly in view state.
   useEffect(() => {
     if (order.formattedDoc && (!order.dataHash || order.formattedDoc.forHash === order.dataHash)) {
-      setFormattedDoc(fromFormattedDocSnapshot(order.formattedDoc));
-      setProofreadMeta(order.formattedDoc.proofreadMeta);
+      const loaded = fromFormattedDocSnapshot(order.formattedDoc);
+      if (loaded) {
+        const needsHeal = (order.formattedDoc.proofreadMeta?.remainingMistakes?.length || 0) > 0;
+        if (needsHeal) {
+          const healed = scanAndReconcileFormattedDoc(order, loaded);
+          setFormattedDoc(healed.doc);
+          setProofreadMeta({
+            ...(order.formattedDoc.proofreadMeta || {
+              approvedAt: new Date().toISOString(),
+              model: healed.doc.model || order.formattedDoc.model || order.formattedDoc.source
+            }),
+            status: healed.status,
+            autoCorrectedCount: healed.autoCorrectedCount,
+            autoCorrectedItems: healed.autoCorrectedItems,
+            remainingMistakes: healed.remainingMistakes
+          });
+        } else {
+          setFormattedDoc(polishFormattedLegalDocument(loaded));
+          setProofreadMeta(order.formattedDoc.proofreadMeta);
+        }
+      } else {
+        setFormattedDoc(null);
+        setProofreadMeta(undefined);
+      }
     } else {
       setFormattedDoc(null);
       setProofreadMeta(undefined);
@@ -419,11 +443,6 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
                 <div className="inline-flex items-center gap-1.5 text-sm font-bold text-emerald-700">
                   <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                   <span>Approved by AI</span>
-                  {(proofreadMeta?.autoCorrectedCount || 0) > 0 && !hasMistakes && (
-                    <span className="text-[11px] font-medium text-emerald-600">
-                      (verified against Website 1)
-                    </span>
-                  )}
                 </div>
                 {hasMistakes && (
                   <div>

@@ -26,6 +26,7 @@ export interface FormatDocumentPartyInput {
   entityType?: string;
   fullName?: string;
   relativeName?: string;
+  motherName?: string;
   relationshipType?: string;
   ageOrDob?: string;
   pan?: string;
@@ -266,6 +267,9 @@ export function buildFormatDocumentRequestFromOrder(order: Order): FormatDocumen
     entityType: stripOuterParens(cleanStr(p1Raw.entityType || nested.party1.entityType)),
     fullName: formatPersonProperName(cleanStr(p1Raw.fullName || nested.party1.fullName || order.clientName)),
     relativeName: formatPersonProperName(cleanStr(p1Raw.relativeName || p1Raw.fatherName || nested.party1.relativeName)),
+    ...(cleanStr(p1Raw.motherName || p1Raw.mothersName || raw.motherName || raw.mothersName)
+      ? { motherName: formatPersonProperName(cleanStr(p1Raw.motherName || p1Raw.mothersName || raw.motherName || raw.mothersName)) }
+      : {}),
     relationshipType: cleanStr(p1Raw.relationshipType || nested.party1.relationshipType),
     ageOrDob: cleanStr(p1Raw.age || p1Raw.dob || nested.party1.age),
     pan: cleanStr(p1Raw.pan || nested.party1.pan).toUpperCase(),
@@ -300,6 +304,9 @@ export function buildFormatDocumentRequestFromOrder(order: Order): FormatDocumen
       entityType: stripOuterParens(cleanStr(p2Raw.entityType || nested.party2?.entityType)),
       fullName: p2Name,
       relativeName: formatPersonProperName(cleanStr(p2Raw.relativeName || p2Raw.fatherName || nested.party2?.relativeName)),
+      ...(cleanStr(p2Raw.motherName || p2Raw.mothersName)
+        ? { motherName: formatPersonProperName(cleanStr(p2Raw.motherName || p2Raw.mothersName)) }
+        : {}),
       relationshipType: cleanStr(p2Raw.relationshipType || nested.party2?.relationshipType),
       ageOrDob: cleanStr(p2Raw.age || p2Raw.dob || nested.party2?.age),
       pan: cleanStr(p2Raw.pan || nested.party2?.pan).toUpperCase(),

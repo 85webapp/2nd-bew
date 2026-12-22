@@ -312,8 +312,8 @@ export const EditView: React.FC<EditViewProps> = ({
                     type: scan.remainingMistakes.length === 0 ? 'success' : 'error',
                     text:
                       scan.remainingMistakes.length === 0
-                        ? `Approved by AI (${scan.doc.clauses?.length || 0} clause(s) verified against Website 1).`
-                        : `Approved by AI with ${scan.remainingMistakes.length} mistake(s) flagged — check Profile > AI Confirmation Mistakes.`
+                        ? `Approved by AI (${scan.doc.clauses?.length || 0} clause(s) ready to use).`
+                        : `Approved by AI with ${scan.remainingMistakes.length} extra item(s) to review.`
                   });
                 } catch (err: any) {
                   setAiDraftFeedback({
