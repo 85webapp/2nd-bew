@@ -15,6 +15,7 @@ import { formatDateStandard } from '../utils/dateTime';
 import { DocumentRenderer } from './DocumentRenderer';
 import { ConsentProofView } from './ConsentProofView';
 import { DeleteDataView } from './DeleteDataView';
+import { DataFolderView } from './DataFolderView';
 import { CompletedDocumentsView, isOrderCompletedEsign } from './CompletedDocumentsView';
 import { downloadPdfSafely } from '../utils/pdfDownload';
 import {
@@ -30,13 +31,15 @@ import {
   Printer,
   Download,
   Inbox,
-  FileText
+  FileText,
+  FolderOpen
 } from 'lucide-react';
 
 export type SettingsSectionPage =
   | 'hub'
   | 'final_documents'
   | 'final_pdf_document'
+  | 'data_folder'
   | 'proof'
   | 'delete';
 
@@ -132,6 +135,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       window.print();
     }
   };
+
+  // ================= 5. DEDICATED DATA FOLDER PAGE =================
+  if (activeSection === 'data_folder') {
+    return (
+      <DataFolderView
+        orders={orders}
+        onBack={() => setActiveSection('hub')}
+        onSelectOrderForView={onSelectOrderForView}
+      />
+    );
+  }
 
   // ================= 4. DEDICATED FINAL PDF DOCUMENT PAGE =================
   if (activeSection === 'final_pdf_document') {
@@ -518,6 +532,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
           <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-emerald-600 group-hover:translate-x-0.5 transition-all shrink-0" />
+        </button>
+
+        {/* 5. Data Folder (Metadata, Hashes, AI Audit & Edit Reports) */}
+        <button
+          type="button"
+          onClick={() => setActiveSection('data_folder')}
+          className="w-full text-left bg-white hover:bg-indigo-50/40 border border-slate-200 hover:border-indigo-400 rounded-2xl p-5 shadow-xs transition-all flex items-center justify-between gap-4 cursor-pointer group"
+        >
+          <div className="flex items-start gap-4 min-w-0">
+            <div className="w-11 h-11 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-600 flex items-center justify-center shrink-0">
+              <FolderOpen className="w-5 h-5" />
+            </div>
+            <div className="min-w-0 space-y-1">
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <h2 className="text-sm sm:text-base font-bold text-slate-900">
+                  Data Folder
+                </h2>
+                <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200">
+                  {orders.length}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                View technical metadata, dataHash, AI model/status/attempts, proofread auto-fixes, and Edit+Save change reports.
+              </p>
+            </div>
+          </div>
+          <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-indigo-600 group-hover:translate-x-0.5 transition-all shrink-0" />
         </button>
       </div>
     </div>

@@ -20,6 +20,7 @@ import {
   stripOuterParens
 } from './legalDocumentHelpers';
 import { extractOrderQaDocument } from './qaPayloadUtils';
+import { isIndividualEntityType, isInternalTechLeakKey } from './documentQualityGuard';
 
 export interface FormatDocumentPartyInput {
   roleHint?: string;
@@ -184,6 +185,7 @@ function isAdminMetaKey(label: string): boolean {
   if (/^(?:total\s*price|sale\s*price|purchase\s*price|consideration(?:\s*amount)?)$/i.test(norm)) {
     return false;
   }
+  if (isInternalTechLeakKey(norm)) return true;
   return ADMIN_META_KEY_RE.test(norm);
 }
 
@@ -262,9 +264,10 @@ export function buildFormatDocumentRequestFromOrder(order: Order): FormatDocumen
   const p2Raw = (ld.party2 && typeof ld.party2 === 'object' ? ld.party2 : {}) as Record<string, any>;
 
   const parties: FormatDocumentPartyInput[] = [];
+  const p1EntityRaw = stripOuterParens(cleanStr(p1Raw.entityType || nested.party1.entityType));
   const p1: FormatDocumentPartyInput = {
     roleHint: 'First Party',
-    entityType: stripOuterParens(cleanStr(p1Raw.entityType || nested.party1.entityType)),
+    entityType: isIndividualEntityType(p1EntityRaw) ? '' : p1EntityRaw,
     fullName: formatPersonProperName(cleanStr(p1Raw.fullName || nested.party1.fullName || order.clientName)),
     relativeName: formatPersonProperName(cleanStr(p1Raw.relativeName || p1Raw.fatherName || nested.party1.relativeName)),
     ...(cleanStr(p1Raw.motherName || p1Raw.mothersName || raw.motherName || raw.mothersName)
@@ -299,9 +302,10 @@ export function buildFormatDocumentRequestFromOrder(order: Order): FormatDocumen
       cleanStr(p2Raw.gstin || nested.party2?.gstin)
   );
   if (p2HasDetails) {
+    const p2EntityRaw = stripOuterParens(cleanStr(p2Raw.entityType || nested.party2?.entityType));
     parties.push({
       roleHint: 'Second Party',
-      entityType: stripOuterParens(cleanStr(p2Raw.entityType || nested.party2?.entityType)),
+      entityType: isIndividualEntityType(p2EntityRaw) ? '' : p2EntityRaw,
       fullName: p2Name,
       relativeName: formatPersonProperName(cleanStr(p2Raw.relativeName || p2Raw.fatherName || nested.party2?.relativeName)),
       ...(cleanStr(p2Raw.motherName || p2Raw.mothersName)

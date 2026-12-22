@@ -841,10 +841,78 @@ export default function App() {
   const handleSaveOrder = (updatedOrder: Order) => {
     const prevOrder = latestOrdersRef.current.find((o) => o.id === updatedOrder.id);
     const { canonicalAttachments, canonicalEsign } = buildCanonicalAttachmentsAndEsign(updatedOrder);
+
+    // Build Edit Report / Change History entry for Settings -> Data Folder (never shown in legal doc)
+    const editChanges: Array<{ field: string; before: string; after: string }> = [];
+    if (prevOrder) {
+      const compareVal = (field: string, beforeVal: unknown, afterVal: unknown) => {
+        const b = String(beforeVal ?? '').trim();
+        const a = String(afterVal ?? '').trim();
+        if (b !== a) {
+          editChanges.push({ field, before: b.slice(0, 180), after: a.slice(0, 180) });
+        }
+      };
+      compareVal('Client Name', prevOrder.clientName, updatedOrder.clientName);
+      compareVal('Client Phone', prevOrder.clientPhone, updatedOrder.clientPhone);
+      compareVal('Client Email', prevOrder.clientEmail, updatedOrder.clientEmail);
+      compareVal('Form Name', prevOrder.formName, updatedOrder.formName);
+      compareVal('State', prevOrder.state, updatedOrder.state);
+      compareVal('Stamp Duty', prevOrder.stampDutyValue, updatedOrder.stampDutyValue);
+      compareVal('Stamp Duty Paid By', prevOrder.stampDutyPaidBy, updatedOrder.stampDutyPaidBy);
+      compareVal('Status', prevOrder.status, updatedOrder.status);
+      compareVal('Execution Date', prevOrder.legalData?.executionDate, updatedOrder.legalData?.executionDate);
+      compareVal('Execution Place', prevOrder.legalData?.executionPlace, updatedOrder.legalData?.executionPlace);
+      compareVal('First Party Name', prevOrder.legalData?.party1?.fullName, updatedOrder.legalData?.party1?.fullName);
+      compareVal('First Party Father/Husband', prevOrder.legalData?.party1?.relativeName, updatedOrder.legalData?.party1?.relativeName);
+      compareVal('First Party Address', prevOrder.legalData?.party1?.address, updatedOrder.legalData?.party1?.address);
+      compareVal('First Party Mobile', prevOrder.legalData?.party1?.phone, updatedOrder.legalData?.party1?.phone);
+      compareVal('First Party Email', prevOrder.legalData?.party1?.email, updatedOrder.legalData?.party1?.email);
+      compareVal('First Party PAN', prevOrder.legalData?.party1?.pan, updatedOrder.legalData?.party1?.pan);
+      compareVal('Second Party Name', prevOrder.legalData?.party2?.fullName, updatedOrder.legalData?.party2?.fullName);
+      compareVal('e-Stamp UIN', prevOrder.stampData?.uin, updatedOrder.stampData?.uin);
+      compareVal('AI Model', prevOrder.formattedDoc?.model, updatedOrder.formattedDoc?.model);
+      compareVal('AI Formatted At', prevOrder.formattedDoc?.formattedAt, updatedOrder.formattedDoc?.formattedAt);
+    }
+
+    const existingHistory = Array.isArray(updatedOrder.editHistory)
+      ? updatedOrder.editHistory
+      : Array.isArray(prevOrder?.editHistory)
+      ? prevOrder!.editHistory!
+      : [];
+
+    const nextHistory =
+      editChanges.length > 0
+        ? [
+            {
+              id: `edit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              timestamp: new Date().toISOString(),
+              source:
+                updatedOrder.formattedDoc?.formattedAt !== prevOrder?.formattedDoc?.formattedAt &&
+                Boolean(updatedOrder.formattedDoc)
+                  ? ('ai_proofread' as const)
+                  : updatedOrder.stampData?.uin !== prevOrder?.stampData?.uin
+                  ? ('stamp_upload' as const)
+                  : updatedOrder.status !== prevOrder?.status && editChanges.length === 1
+                  ? ('status_change' as const)
+                  : ('edit_save' as const),
+              summary:
+                updatedOrder.formattedDoc?.formattedAt !== prevOrder?.formattedDoc?.formattedAt &&
+                Boolean(updatedOrder.formattedDoc)
+                  ? `AI proofread applied (${updatedOrder.formattedDoc?.model || updatedOrder.formattedDoc?.source})`
+                  : updatedOrder.stampData?.uin !== prevOrder?.stampData?.uin
+                  ? `e-Stamp updated (${updatedOrder.stampData?.uin || 'removed'})`
+                  : `Order updated (${editChanges.length} ${editChanges.length === 1 ? 'change' : 'changes'})`,
+              changes: editChanges.slice(0, 20)
+            },
+            ...existingHistory
+          ].slice(0, 30)
+        : existingHistory;
+
     const mergedClean: Order = {
       ...sanitizeOrderForStorage(updatedOrder),
       canonicalAttachments,
-      ...(canonicalEsign ? { canonicalEsign } : {})
+      ...(canonicalEsign ? { canonicalEsign } : {}),
+      ...(nextHistory.length > 0 ? { editHistory: nextHistory } : {})
     };
 
     setOrders(prev => prev.map(o => o.id === mergedClean.id ? mergedClean : o));

@@ -397,13 +397,19 @@ function collectFlatEntries(source, out, seen, depth = 0) {
   }
 }
 
+function isIndividualEntityType(val) {
+  const clean = stripOuterParens(String(val || '')).trim();
+  return Boolean(clean && /^(?:individual|natural\s*person|person|self|single\s*individual|an?\s+individual)$/i.test(clean));
+}
+
 function normalizeParty(rawObj, fallbackName = '') {
   const o = rawObj && typeof rawObj === 'object' ? rawObj : {};
   const rawName = safeStr(o.fullName || o.name || fallbackName);
   const rawPan = safeStr(o.pan || o.panNumber);
+  const rawEnt = stripOuterParens(formatProperName(safeStr(o.entityType)));
   return {
     fullName: formatProperName(rawName),
-    entityType: stripOuterParens(formatProperName(safeStr(o.entityType))),
+    entityType: isIndividualEntityType(rawEnt) ? '' : rawEnt,
     relativeName: formatProperName(safeStr(o.relativeName || o.fatherName || o.fatherHusbandName)),
     relationshipType: cleanPdfText(safeStr(o.relationshipType)) || 'S/o',
     age: formatDateDmy(safeStr(o.age || o.dob || o.dateOfBirth)),
@@ -788,7 +794,7 @@ export async function buildCompleteLegalPdfBuffer(order, options = {}) {
           ensureSpace(48);
           const role = cleanPdfText(pb.roleLabel || 'PARTY').toUpperCase();
           const ent = stripOuterParens(cleanPdfText(pb.entityType || ''));
-          const showEnt = ent && normKey(ent) !== normKey(role);
+          const showEnt = ent && !isIndividualEntityType(ent) && normKey(ent) !== normKey(role);
           doc.font('Times-Bold').fontSize(9.2).fillColor('#0f172a').text(
             showEnt ? `${role} (${ent})` : role,
             activeLeft(),

@@ -18,6 +18,7 @@ import {
   formatTime12Hour,
   formatTimestampIST
 } from './dateTime';
+import { isInternalTechLeakKey } from './documentQualityGuard';
 
 export interface QaItem {
   id: string;
@@ -138,7 +139,38 @@ const STRICT_BUILDER_META_KEYS = new Set([
   'currentstep',
   'stepstatus',
   'showstatus',
-  'showstatusbox'
+  'showstatusbox',
+  'datahash',
+  'forhash',
+  'payloadhash',
+  'formatstatus',
+  'formaterror',
+  'formatattempts',
+  'formatnextretryat',
+  'formatteddoc',
+  'formattedat',
+  'proofreadmeta',
+  'autocorrectedcount',
+  'autocorrecteditems',
+  'remainingmistakes',
+  'aivalue',
+  'originalvalue',
+  'fallbackused',
+  'model',
+  'provider',
+  'source',
+  'sourceproofofidentity',
+  'canonicalattachments',
+  'canonicalesign',
+  'esignstatus',
+  'edithistory',
+  'editreport',
+  'auditlog',
+  'partyblocks',
+  'partyblock',
+  'clausesproof',
+  'scheduleitems',
+  'executionblocks'
 ]);
 
 function isInternalShowStatusToken(val: unknown): boolean {
@@ -146,7 +178,8 @@ function isInternalShowStatusToken(val: unknown): boolean {
   if (!s) return false;
   const nk = normKey(s);
   if (nk === 'showstatus' || nk === 'showstatusbox') return true;
-  return /^show\s*status(?:\s*box)?$/i.test(s);
+  if (/^show\s*status(?:\s*box)?$/i.test(s)) return true;
+  return isInternalTechLeakKey(s);
 }
 
 // Metadata keys suppressed ONLY inside recognized field descriptor / section header objects
@@ -251,7 +284,39 @@ const SYSTEM_TRANSPORT_KEYS = new Set([
   'currentstep',
   'stepstatus',
   'showstatus',
-  'showstatusbox'
+  'showstatusbox',
+  'datahash',
+  'forhash',
+  'payloadhash',
+  'recordhash',
+  'formatstatus',
+  'formaterror',
+  'formatattempts',
+  'formatnextretryat',
+  'formatteddoc',
+  'formattedat',
+  'proofreadmeta',
+  'autocorrectedcount',
+  'autocorrecteditems',
+  'remainingmistakes',
+  'aivalue',
+  'originalvalue',
+  'fallbackused',
+  'model',
+  'provider',
+  'source',
+  'sourceproofofidentity',
+  'canonicalattachments',
+  'canonicalesign',
+  'esignstatus',
+  'edithistory',
+  'editreport',
+  'auditlog',
+  'partyblocks',
+  'partyblock',
+  'clausesproof',
+  'scheduleitems',
+  'executionblocks'
 ]);
 
 const PROOF_CONTAINER_KEYS = new Set([
@@ -1378,7 +1443,38 @@ const QA_RAW_FLAG_KEYS = new Set([
   'aiformatted',
   'aimodel',
   'aiformattedat',
-  'statutoryarticle'
+  'statutoryarticle',
+  'datahash',
+  'forhash',
+  'payloadhash',
+  'formatstatus',
+  'formaterror',
+  'formatattempts',
+  'formatnextretryat',
+  'formatteddoc',
+  'formattedat',
+  'proofreadmeta',
+  'autocorrectedcount',
+  'autocorrecteditems',
+  'remainingmistakes',
+  'aivalue',
+  'originalvalue',
+  'fallbackused',
+  'model',
+  'provider',
+  'source',
+  'sourceproofofidentity',
+  'canonicalattachments',
+  'canonicalesign',
+  'esignstatus',
+  'edithistory',
+  'editreport',
+  'auditlog',
+  'partyblocks',
+  'partyblock',
+  'clausesproof',
+  'scheduleitems',
+  'executionblocks'
 ]);
 
 const QA_EXTRA_CLUTTER_TIME_KEYS = new Set([

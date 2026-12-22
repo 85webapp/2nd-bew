@@ -58,6 +58,7 @@ import {
 } from '../utils/legalDocumentHelpers';
 import { Printer, Download, CheckCircle, Shield, Stamp, FileText, Layers, ArrowLeft, AlertTriangle, Sparkles } from 'lucide-react';
 import { IndianNonJudicialStampBackdrop } from './IndianNonJudicialStampBackdrop';
+import { isIndividualEntityType } from '../utils/documentQualityGuard';
 import type { FormattedLegalA4Document } from '../utils/formatDocumentTypes';
 
 interface DocumentRendererProps {
@@ -405,7 +406,10 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
         phone: pickVal(party1Raw.phone, party1Raw.mobile, nestedCtx.party1.phone, order?.clientPhone),
         email: pickVal(party1Raw.email, nestedCtx.party1.email, order?.clientEmail),
         address: polishAddressLine(rawAddr),
-        entityType: stripOuterParens(formatPersonProperName(pickVal(party1Raw.entityType, nestedCtx.party1.entityType))),
+        entityType: (() => {
+          const ent = stripOuterParens(formatPersonProperName(pickVal(party1Raw.entityType, nestedCtx.party1.entityType)));
+          return isIndividualEntityType(ent) ? '' : ent;
+        })(),
         authorizedSignatory: formatPersonProperName(pickVal(party1Raw.authorizedSignatory, nestedCtx.party1.authorizedSignatory)),
         designation: stripOuterParens(polishUserSubmittedProse(pickVal(party1Raw.designation, nestedCtx.party1.designation))),
         gstin: pickVal(party1Raw.gstin, nestedCtx.party1.gstin).toUpperCase(),
@@ -455,7 +459,10 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
       phone,
       email,
       address,
-      entityType: stripOuterParens(formatPersonProperName(pickVal(p2.entityType, nestedCtx.party2?.entityType))),
+      entityType: (() => {
+        const ent = stripOuterParens(formatPersonProperName(pickVal(p2.entityType, nestedCtx.party2?.entityType)));
+        return isIndividualEntityType(ent) ? '' : ent;
+      })(),
       authorizedSignatory: formatPersonProperName(pickVal(p2.authorizedSignatory, nestedCtx.party2?.authorizedSignatory)),
       designation: stripOuterParens(polishUserSubmittedProse(pickVal(p2.designation, nestedCtx.party2?.designation))),
       gstin: pickVal(p2.gstin, nestedCtx.party2?.gstin).toUpperCase(),
@@ -1133,6 +1140,7 @@ const DocumentRendererInner: React.FC<DocumentRendererProps> = ({
                     const cleanEntity = stripOuterParens(pb.entityType || '');
                     const isDup =
                       !cleanEntity ||
+                      isIndividualEntityType(cleanEntity) ||
                       cleanEntity.replace(/[^a-z0-9]/gi, '').toLowerCase() ===
                         cleanRole.replace(/[^a-z0-9]/gi, '').toLowerCase();
                     return !isDup ? (

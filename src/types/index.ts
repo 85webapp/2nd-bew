@@ -345,9 +345,24 @@ export interface Order {
     completedAt?: string;
   };
 
+  // Audit / Data Folder edit history (stored for Settings -> Data Folder ONLY; never shown in legal documents)
+  editHistory?: OrderEditReportEntry[];
+
   // Webhook / Ingestion metadata
   source: 'Website A' | 'API Direct' | 'URL Parameter' | 'Manual Ingestion' | string;
   signatureVerified: boolean;
+}
+
+export interface OrderEditReportEntry {
+  id: string;
+  timestamp: string;
+  source: 'edit_save' | 'ai_proofread' | 'stamp_upload' | 'status_change';
+  summary: string;
+  changes: Array<{
+    field: string;
+    before: string;
+    after: string;
+  }>;
 }
 
 export interface AuditLog {

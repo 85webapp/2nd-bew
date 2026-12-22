@@ -21,7 +21,7 @@
 import { AiFactMismatch, Order } from '../types';
 import { extractNestedOrderContext } from './formFieldExtractor';
 import { buildFormatDocumentRequestFromOrder, type FormattedLegalA4Document } from './formatDocumentTypes';
-import { polishFormattedLegalDocument } from './documentQualityGuard';
+import { polishFormattedLegalDocument, isIndividualEntityType, isInternalTechLeakKey } from './documentQualityGuard';
 import {
   collapseDuplicateParens,
   formatDateDDMMYYYY,
@@ -99,6 +99,8 @@ function stripLeadingCurrencyFromAddr(raw: string): string {
 function isUnsafeNoiseField(label: string, value: string): boolean {
   if (!label || !value) return true;
   if (NOISE_FIELD_KEY_RE.test(label.trim())) return true;
+  if (isInternalTechLeakKey(label)) return true;
+  if (/^entity\s*type$/i.test(label.trim()) && isIndividualEntityType(value)) return true;
   if (isBannedNoiseKey(label)) return true;
   if (isBannedNoiseText(`${label}: ${value}`)) return true;
   if (isPlatformIndemnityText(label) || isPlatformIndemnityText(value)) return true;

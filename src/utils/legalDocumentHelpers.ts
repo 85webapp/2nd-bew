@@ -179,8 +179,56 @@ export function isBannedNoiseKey(key: string): boolean {
     nk === 'mandatory' ||
     nk === 'optional' ||
     nk === 'cot_har' ||
-    nk.startsWith('cothar')
+    nk.startsWith('cothar') ||
+    nk === 'datahash' ||
+    nk === 'forhash' ||
+    nk === 'payloadhash' ||
+    nk === 'recordhash' ||
+    nk === 'formatstatus' ||
+    nk === 'formaterror' ||
+    nk === 'formatattempts' ||
+    nk === 'formatnextretryat' ||
+    nk === 'formatteddoc' ||
+    nk === 'formattedat' ||
+    nk === 'aiformatted' ||
+    nk === 'aiformattedat' ||
+    nk === 'aimodel' ||
+    nk === 'proofreadmeta' ||
+    nk === 'autocorrectedcount' ||
+    nk === 'autocorrecteditems' ||
+    nk === 'remainingmistakes' ||
+    nk === 'aivalue' ||
+    nk === 'originalvalue' ||
+    nk === 'fallbackused' ||
+    nk === 'model' ||
+    nk === 'provider' ||
+    nk === 'source' ||
+    nk === 'sourceproofofidentity' ||
+    nk === 'canonicalattachments' ||
+    nk === 'canonicalesign' ||
+    nk === 'esignstatus' ||
+    nk === 'signatureverified' ||
+    nk === 'hmacverified' ||
+    nk === 'hmac' ||
+    nk === 'hmacsignature' ||
+    nk === 'isdecrypted' ||
+    nk === 'encryptedpayload' ||
+    nk === 'edithistory' ||
+    nk === 'editreport' ||
+    nk === 'auditlog' ||
+    nk === 'partyblocks' ||
+    nk === 'partyblock' ||
+    nk === 'clausesproof' ||
+    nk === 'clausesproofnumber' ||
+    nk === 'scheduleitems' ||
+    nk === 'executionblocks'
   ) {
+    return true;
+  }
+  if (/^(?:formatteddoc|proofreadmeta|remainingmistakes|autocorrecteditems|canonicalattachments|canonicalesign|edithistory|editreport|auditlog|partyblocks?|executionblocks?|scheduleitems?|clausesproof)/.test(nk)) {
+    return true;
+  }
+  if (/remainingmistakesitem\d*|autocorrecteditemsitem\d*|formatteddocsections|partyblockitem\d*|clausesitem\d*(?:number|title|body)$/.test(nk)) {
     return true;
   }
   return /^covenant\d*$/i.test(nk) || /^checkbox\d+$/i.test(nk);

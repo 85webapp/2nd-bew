@@ -565,6 +565,41 @@ function stripConsentKeysForMainDoc(obj) {
   return stripEncryptedGarbageForDb(obj);
 }
 
+const RAW_PAYLOAD_INTERNAL_META_KEYS = new Set([
+  'formatted_doc',
+  'formattedDoc',
+  'data_hash',
+  'dataHash',
+  'format_status',
+  'formatStatus',
+  'format_error',
+  'formatError',
+  'format_attempts',
+  'formatAttempts',
+  'format_next_retry_at',
+  'formatNextRetryAt',
+  'canonical_attachments',
+  'canonicalAttachments',
+  'canonical_esign',
+  'canonicalEsign',
+  'editHistory',
+  'edit_history',
+  'proofreadMeta',
+  'remainingMistakes',
+  'autoCorrectedItems'
+]);
+
+function stripInternalMetaFromRawPayload(obj) {
+  const cleaned = stripConsentKeysForMainDoc(obj);
+  if (!cleaned || typeof cleaned !== 'object' || Array.isArray(cleaned)) return cleaned;
+  const out = {};
+  for (const [k, v] of Object.entries(cleaned)) {
+    if (RAW_PAYLOAD_INTERNAL_META_KEYS.has(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 function pickNonGenericName(...candidates) {
   for (const cand of candidates) {
     if (typeof cand !== 'string') continue;
@@ -1066,10 +1101,15 @@ export function mapNeonOrderRowToOrder(r) {
     ...(resolvedCanonicalAttachments ? { canonicalAttachments: resolvedCanonicalAttachments } : {}),
     ...(resolvedCanonicalEsign ? { canonicalEsign: resolvedCanonicalEsign } : {}),
     ...(resolvedBlocks ? { structuredBlocks: resolvedBlocks } : {}),
+    ...(Array.isArray(p.editHistory)
+      ? { editHistory: p.editHistory }
+      : Array.isArray(r.edit_history)
+      ? { editHistory: r.edit_history }
+      : {}),
     photoUrl: r.photo_url || p.photoUrl || null,
     mediaUrls: Array.isArray(rMedia) ? rMedia : Array.isArray(pMedia) ? pMedia : [],
     uploadedFiles: Array.isArray(p.uploadedFiles) ? p.uploadedFiles : [],
-    rawPayload: Object.keys(p).length > 0 ? p : stripConsentKeysForMainDoc(r),
+    rawPayload: stripInternalMetaFromRawPayload(Object.keys(p).length > 0 ? p : r),
     createdAt: createdAtIso,
     updatedAt: updatedAtIso,
     source: r.source || p.source || 'Website A',
@@ -1510,16 +1550,14 @@ export async function updateMainDocumentStampInNeon(orderId, orderSnapshot, stam
       ? {
           ...orderSnapshot.rawPayload,
           stampData,
-          canonicalAttachments: nextCanonicalAttachments,
           status: 'confirmed_stamp_attached'
         }
       : {
           ...(orderSnapshot || { id: cleanId }),
           stampData,
-          canonicalAttachments: nextCanonicalAttachments,
           status: 'confirmed_stamp_attached'
         };
-  const cleanPayload = stripConsentKeysForMainDoc(baseRaw);
+  const cleanPayload = stripInternalMetaFromRawPayload(baseRaw);
   const nowIso = new Date().toISOString();
 
   try {

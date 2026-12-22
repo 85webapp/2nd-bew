@@ -136,6 +136,99 @@ function normAlphaNum(s: string): string {
   return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
+const INDIVIDUAL_ENTITY_TYPE_RE =
+  /^(?:individual|natural\s*person|person|self|single\s*individual|an?\s+individual)$/i;
+
+/**
+ * Returns true when an entityType represents a natural person / individual.
+ * On legal instruments, Entity Type should only appear for non-individual entities
+ * (Company, Firm, LLP, Proprietorship, Partnership, OPC, Trust, Society, HUF, etc.).
+ */
+export function isIndividualEntityType(val: string | undefined | null): boolean {
+  const clean = stripOuterParens(String(val || '')).trim();
+  if (!clean) return false;
+  return INDIVIDUAL_ENTITY_TYPE_RE.test(clean);
+}
+
+const INTERNAL_TECH_LEAK_EXACT_NORMS = new Set([
+  'datahash',
+  'forhash',
+  'payloadhash',
+  'recordhash',
+  'formatstatus',
+  'formaterror',
+  'formatattempts',
+  'formatnextretryat',
+  'formatteddoc',
+  'formattedat',
+  'aiformatted',
+  'aiformattedat',
+  'aimodel',
+  'proofreadmeta',
+  'autocorrectedcount',
+  'autocorrecteditems',
+  'remainingmistakes',
+  'aivalue',
+  'originalvalue',
+  'fallbackused',
+  'model',
+  'provider',
+  'source',
+  'sourceproofofidentity',
+  'canonicalattachments',
+  'canonicalesign',
+  'esignstatus',
+  'signatureverified',
+  'hmacverified',
+  'hmac',
+  'hmacsignature',
+  'isdecrypted',
+  'encryptedpayload',
+  'encrypteddata',
+  'ciphertext',
+  'edithistory',
+  'editreport',
+  'auditlog',
+  'partyblocks',
+  'partyblock',
+  'clausesproof',
+  'clausesproofnumber',
+  'scheduleitems',
+  'executionblocks',
+  'consentproof',
+  'proofofdocument',
+  'selectedplan',
+  'showstatus',
+  'showstatusbox',
+  'submissionkind',
+  'submissionoverview'
+]);
+
+const INTERNAL_TECH_LEAK_PATH_RE =
+  /(?:^|[\s._\-\/])(?:data\s*hash|for\s*hash|payload\s*hash|format\s*status|format\s*error|format\s*attempts|format\s*next\s*retry|formatted\s*doc|formatted\s*at|proofread\s*meta|remaining\s*mistakes|auto\s*corrected|fallback\s*used|canonical\s*attachments|canonical\s*esign|esign\s*status|signature\s*verified|hmac\s*verified|encrypted\s*payload|edit\s*history|edit\s*report|audit\s*log|source\s*proof\s*of\s*identity|party\s*blocks?|execution\s*blocks?|schedule\s*items?|clauses\s*proof|consent\s*proof)(?:$|[\s._\-\/\d])/i;
+
+const FLATTENED_INTERNAL_NORM_RE =
+  /^(?:formatteddoc|proofreadmeta|remainingmistakes|autocorrecteditems|canonicalattachments|canonicalesign|edithistory|editreport|auditlog|partyblocks?|executionblocks?|scheduleitems?|clausesproof|consentproof|proofofdocument|ai(?:value|model|formatted))|remainingmistakesitem\d*|autocorrecteditemsitem\d*|formatteddocsections|partyblockitem\d*|clausesitem\d*(?:number|title|body)$|proofreadmeta.*(?:label|aivalue|originalvalue|reason|fieldkey|location)$/;
+
+/**
+ * Returns true for internal technical/AI/order-row metadata keys and flattened JSON paths
+ * that belong strictly in Settings -> Data Folder and NEVER on a customer legal document.
+ */
+export function isInternalTechLeakKey(rawLabel: string | undefined | null): boolean {
+  const s = String(rawLabel || '').trim();
+  if (!s) return false;
+  const nk = normAlphaNum(s);
+  if (!nk) return false;
+  if (INTERNAL_TECH_LEAK_EXACT_NORMS.has(nk)) return true;
+  if (FLATTENED_INTERNAL_NORM_RE.test(nk)) return true;
+  if (INTERNAL_TECH_LEAK_PATH_RE.test(s)) return true;
+  // Catch flattened array/object item labels referencing internal fields like "... Item 1 Label" or "... Item 1 Ai Value"
+  if (/\bitem\s*\d+\s*(?:label|ai\s*value|original\s*value|field\s*key|auto\s*corrected|number)\s*$/i.test(s)) {
+    return true;
+  }
+  return false;
+}
+
 function wordSet(s: string): Set<string> {
   return new Set(
     String(s || '')
@@ -446,8 +539,9 @@ export function polishFormattedLegalDocument(
       const roleLabel = cleanRoleLabel(p.roleLabel || 'FIRST PARTY');
       const shortRole = cleanRoleLabel(p.shortRole || roleLabel);
       let entityType = cleanRoleLabel(p.entityType || '');
-      // Avoid "DEPONENT (DEPONENT)"
-      if (entityType && normAlphaNum(entityType) === normAlphaNum(roleLabel)) {
+      // Hide "Individual" entityType on legal documents; only show non-individual entities
+      // Also avoid "DEPONENT (DEPONENT)"
+      if (entityType && (isIndividualEntityType(entityType) || normAlphaNum(entityType) === normAlphaNum(roleLabel))) {
         entityType = '';
       }
       const displayName = collapseDuplicateParens(String(p.displayName || '').replace(/\s{2,}/g, ' ').trim());
@@ -546,6 +640,9 @@ export function polishFormattedLegalDocument(
         fixAcronyms: !/\bemail\b/i.test(label)
       });
       if (!label || !value || EMPTY_RE.test(value)) continue;
+      // Strip leaked internal technical/AI/order-row metadata & "Entity Type: Individual"
+      if (isInternalTechLeakKey(label)) continue;
+      if (/^entity\s*type$/i.test(label) && isIndividualEntityType(value)) continue;
 
       const pairSig = `${normAlphaNum(label)}::${normAlphaNum(value)}`;
       if (seenExactPair.has(pairSig)) continue;

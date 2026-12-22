@@ -103,7 +103,32 @@ function getGeminiClientForKey(apiKey) {
  * "Consideration", "IP Address" (cyber/NDA), or "Is Above 18" (competency).
  */
 const BANNED_META_KEY_RE =
-  /^(?:show\s*status(?:\s*box)?|submission\s*(?:kind|type|mode|overview)|total\s*(?:amount\s*)?payable\s*post[\s-]*delivery(?:\s*\(inr\))?|checkout\s*total|order\s*total\s*paid|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|witness\s*add[\s-]*on|with\s*witness\s*sign(?:\s*\([^)]*\))?|selected\s*plan|plan\s*selected|plan\s*(?:name|type|option)?|chosen\s*plan|pricing\s*plan|checkout\s*plan|billing\s*plan|order\s*plan|subscription\s*plan|notary\s*plan|delivery\s*(?:plan|mode|type)|signing\s*mode|service\s*(?:mode|type)|execution\s*mode|processing\s*mode|e[\s-]*sign\s*(?:mode|type|option)|digital\s*e[\s-]*sign|package\s*name|selected\s*package|consent\s*proof|user[\s-]*agent|record\s*hash|hmac|page\s*number|section\s*title)$/i;
+  /^(?:show\s*status(?:\s*box)?|submission\s*(?:kind|type|mode|overview)|total\s*(?:amount\s*)?payable\s*post[\s-]*delivery(?:\s*\(inr\))?|checkout\s*total|order\s*total\s*paid|recommended\s*minimum\s*(?:state\s*)?stamp\s*duty|witness\s*add[\s-]*on|with\s*witness\s*sign(?:\s*\([^)]*\))?|selected\s*plan|plan\s*selected|plan\s*(?:name|type|option)?|chosen\s*plan|pricing\s*plan|checkout\s*plan|billing\s*plan|order\s*plan|subscription\s*plan|notary\s*plan|delivery\s*(?:plan|mode|type)|signing\s*mode|service\s*(?:mode|type)|execution\s*mode|processing\s*mode|e[\s-]*sign\s*(?:mode|type|option)|digital\s*e[\s-]*sign|package\s*name|selected\s*package|consent\s*proof|user[\s-]*agent|record\s*hash|data\s*hash|for\s*hash|payload\s*hash|format\s*status|format\s*error|format\s*attempts|format\s*next\s*retry(?:\s*at)?|formatted\s*doc|formatted\s*at|proofread\s*meta|auto\s*corrected(?:\s*(?:count|items))?|remaining\s*mistakes|ai\s*value|original\s*value|fallback\s*used|model|provider|source|source\s*proof\s*of\s*identity|canonical\s*attachments|canonical\s*esign|esign\s*status|edit\s*history|edit\s*report|audit\s*log|party\s*blocks?|clauses\s*proof|schedule\s*items?|execution\s*blocks?|signature\s*verified|hmac(?:\s*(?:verified|signature))?|page\s*number|section\s*title)$/i;
+
+const INDIVIDUAL_ENTITY_TYPE_RE =
+  /^(?:individual|natural\s*person|person|self|single\s*individual|an?\s+individual)$/i;
+
+function isIndividualEntityType(val) {
+  const clean = stripOuterParens(String(val || '')).trim();
+  return Boolean(clean && INDIVIDUAL_ENTITY_TYPE_RE.test(clean));
+}
+
+function isInternalTechLeakKey(label) {
+  const s = String(label || '').trim();
+  if (!s) return false;
+  if (BANNED_META_KEY_RE.test(s)) return true;
+  const nk = s.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (/^(?:formatteddoc|proofreadmeta|remainingmistakes|autocorrecteditems|canonicalattachments|canonicalesign|edithistory|editreport|auditlog|partyblocks?|executionblocks?|scheduleitems?|clausesproof|consentproof|proofofdocument)/.test(nk)) {
+    return true;
+  }
+  if (/remainingmistakesitem\d*|autocorrecteditemsitem\d*|formatteddocsections|partyblockitem\d*|clausesitem\d*(?:number|title|body)$/.test(nk)) {
+    return true;
+  }
+  if (/\bitem\s*\d+\s*(?:label|ai\s*value|original\s*value|field\s*key|auto\s*corrected|number)\s*$/i.test(s)) {
+    return true;
+  }
+  return false;
+}
 
 /**
  * Narrow text leak filter — only matches unmistakable admin/checkout/platform leaks.
@@ -192,6 +217,7 @@ export function sanitizeInputForPrompt(raw) {
         if (v === undefined || v === null) continue;
         const val = k === 'address' ? stripLeadingCurrencyFromAddr(String(v).trim()) : String(v).trim();
         if (!val || BANNED_TEXT_RE.test(val)) continue;
+        if (k === 'entityType' && isIndividualEntityType(val)) continue;
         out[k] = val;
       }
       return out;
@@ -205,7 +231,14 @@ export function sanitizeInputForPrompt(raw) {
       label: stripAddOnBadges(String(f.label || '').trim()),
       value: stripAddOnBadges(String(f.value || '').trim())
     }))
-    .filter((f) => f.label && f.value && !BANNED_META_KEY_RE.test(f.label) && !BANNED_TEXT_RE.test(`${f.label}: ${f.value}`));
+    .filter(
+      (f) =>
+        f.label &&
+        f.value &&
+        !isInternalTechLeakKey(f.label) &&
+        !(/^entity\s*type$/i.test(f.label) && isIndividualEntityType(f.value)) &&
+        !BANNED_TEXT_RE.test(`${f.label}: ${f.value}`)
+    );
 
   const customNotes = (Array.isArray(raw.customNotes) ? raw.customNotes : [])
     .map((n) => stripAddOnBadges(String(n || '').trim()))
@@ -229,7 +262,7 @@ export function sanitizeInputForPrompt(raw) {
   const metadata = {};
   for (const [k, v] of Object.entries(metaIn)) {
     if (v === undefined || v === null || v === '') continue;
-    if (BANNED_META_KEY_RE.test(k)) continue;
+    if (isInternalTechLeakKey(k)) continue;
     if (typeof v === 'string' && BANNED_TEXT_RE.test(v)) continue;
     metadata[k] = v;
   }
@@ -483,7 +516,11 @@ export function validateAndSanitizeFormattedOutput(parsed, input) {
     }))
     .filter((it) => {
       if (!it.label || !it.value || EMPTY_PLACEHOLDER_RE.test(it.value)) return false;
-      if (BANNED_META_KEY_RE.test(it.label) || BANNED_TEXT_RE.test(`${it.label}: ${it.value}`)) {
+      if (
+        isInternalTechLeakKey(it.label) ||
+        (/^entity\s*type$/i.test(it.label) && isIndividualEntityType(it.value)) ||
+        BANNED_TEXT_RE.test(`${it.label}: ${it.value}`)
+      ) {
         droppedItems.push({ kind: 'scheduleItem', label: it.label });
         return false;
       }
@@ -503,7 +540,9 @@ export function validateAndSanitizeFormattedOutput(parsed, input) {
       const roleLabel = stripOuterParens(sanitizeText(p?.roleLabel || 'FIRST PARTY'));
       const shortRole = stripOuterParens(sanitizeText(p?.shortRole || roleLabel));
       let entityType = stripOuterParens(sanitizeText(p?.entityType));
-      if (entityType && normKey(entityType) === normKey(roleLabel)) entityType = '';
+      if (entityType && (isIndividualEntityType(entityType) || normKey(entityType) === normKey(roleLabel))) {
+        entityType = '';
+      }
       const displayName = collapseDuplicateParens(sanitizeText(p?.displayName));
       const introductionParagraph = collapseDuplicateParens(stripLeadingCurrencyFromAddr(sanitizeText(p?.introductionParagraph)));
       return { roleLabel, shortRole, entityType, displayName, introductionParagraph };
