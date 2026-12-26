@@ -32,6 +32,7 @@ import {
 } from '../utils/formatDocumentTypes';
 import { scanAndReconcileFormattedDoc } from '../utils/factScanner';
 import { polishFormattedLegalDocument } from '../utils/documentQualityGuard';
+import { runSecondPassDataVerification } from '../utils/dataVerificationChannel';
 import {
   ArrowLeft,
   Printer,
@@ -231,6 +232,7 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
     return order.formattedDoc?.proofreadMeta;
   });
   const [isSendingToAi, setIsSendingToAi] = useState(false);
+  const [showVerificationPanel, setShowVerificationPanel] = useState(false);
   const [aiError, setAiError] = useState<{ status?: number; errorCode: string; error: string; configError?: boolean; envVar?: string; availableGroqModels?: string[] } | null>(null);
   const activeProofreadSeqRef = useRef(0);
 
@@ -333,6 +335,12 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
         payloadHash: hash
       };
       const scan = scanAndReconcileFormattedDoc(order, rawAiDoc);
+      const serverLeftovers = Array.isArray(data?.dataVerification?.leftoverTokens)
+        ? data.dataVerification.leftoverTokens
+        : [];
+      const maskedTokenCount = Number(data?.maskedTokenCount || data?.dataVerification?.maskedTokenCount || 0);
+      const dataVerification = runSecondPassDataVerification(order, scan.doc, maskedTokenCount, serverLeftovers);
+
       const nextMeta: NonNullable<Order['formattedDoc']>['proofreadMeta'] = {
         status: scan.status,
         approvedAt: new Date().toISOString(),
@@ -341,7 +349,9 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
         remainingMistakes: scan.remainingMistakes,
         model: scan.doc.model || String(data.model || data.source),
         provider: data.provider || data.source,
-        fallbackUsed: Boolean(data.fallbackUsed)
+        fallbackUsed: Boolean(data.fallbackUsed),
+        maskedTokenCount,
+        dataVerification
       };
 
       setCachedFormattedDocument(order.id, scan.doc);
@@ -444,6 +454,34 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
                   <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                   <span>Approved by AI</span>
                 </div>
+                {proofreadMeta?.dataVerification && (
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => setShowVerificationPanel((v) => !v)}
+                      className={`inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-lg border transition-colors cursor-pointer ${
+                        proofreadMeta.dataVerification.status === 'passed'
+                          ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
+                          : proofreadMeta.dataVerification.status === 'warning'
+                          ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300'
+                          : 'bg-red-50 hover:bg-red-100 text-red-800 border-red-300'
+                      }`}
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {proofreadMeta.dataVerification.status === 'passed'
+                          ? `2nd Pass Verified: ${proofreadMeta.dataVerification.matchedCount}/${proofreadMeta.dataVerification.checkedCount} exact`
+                          : proofreadMeta.dataVerification.status === 'warning'
+                          ? `2nd Pass Check: ${proofreadMeta.dataVerification.missingCount} missing`
+                          : `2nd Pass Alert: ${proofreadMeta.dataVerification.mismatchCount} mismatch`}
+                        {proofreadMeta.dataVerification.maskedTokenCount > 0
+                          ? ` • ${proofreadMeta.dataVerification.maskedTokenCount} masked`
+                          : ''}
+                      </span>
+                      <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showVerificationPanel ? 'rotate-180' : ''}`} />
+                    </button>
+                  </div>
+                )}
                 {hasMistakes && (
                   <div>
                     <button
@@ -517,6 +555,67 @@ export const ViewDocumentScreen: React.FC<ViewDocumentScreenProps> = ({
             )}
           </div>
         </div>
+
+        {/* Expandable Second-Pass Verification Report */}
+        {isApprovedByAi && showVerificationPanel && proofreadMeta?.dataVerification && (
+          <div className="bg-white border border-slate-300 rounded-xl p-4 shadow-xs space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-slate-900" />
+                <span className="text-xs font-black text-slate-900 uppercase tracking-wide">
+                  Second Passing Data Verification Channel
+                </span>
+              </div>
+              <span className="text-[11px] font-mono text-slate-500">
+                {proofreadMeta.dataVerification.matchedCount}/{proofreadMeta.dataVerification.checkedCount} matched
+                {proofreadMeta.dataVerification.maskedTokenCount > 0
+                  ? ` • ${proofreadMeta.dataVerification.maskedTokenCount} fields masked via [[...]]`
+                  : ''}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {proofreadMeta.dataVerification.checks.map((item) => (
+                <div
+                  key={item.key}
+                  className={`rounded-lg border px-3 py-2 text-xs flex items-start justify-between gap-2 ${
+                    item.status === 'matched'
+                      ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
+                      : item.status === 'missing'
+                      ? 'bg-amber-50 border-amber-200 text-amber-950'
+                      : 'bg-red-50 border-red-200 text-red-950'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="font-bold truncate">{item.label}</div>
+                    <div className="text-[11px] text-slate-600 break-words">
+                      Expected: <span className="font-mono">{item.expected}</span>
+                    </div>
+                    {item.status === 'mismatch' && item.found && (
+                      <div className="text-[11px] text-red-700 break-words font-semibold">
+                        Found: <span className="font-mono">{item.found}</span>
+                      </div>
+                    )}
+                    {item.note && item.status !== 'matched' && (
+                      <div className="text-[10px] text-slate-500 mt-0.5">{item.note}</div>
+                    )}
+                  </div>
+                  <span
+                    className={`text-[10px] font-black uppercase px-1.5 py-0.5 rounded shrink-0 ${
+                      item.status === 'matched'
+                        ? 'bg-emerald-200/80 text-emerald-900'
+                        : item.status === 'missing'
+                        ? 'bg-amber-200/80 text-amber-900'
+                        : 'bg-red-200/80 text-red-900'
+                    }`}
+                  >
+                    {item.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     );
   };

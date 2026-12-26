@@ -18,6 +18,7 @@ import { formatDateStandard } from '../utils/dateTime';
 import { REQUEST_GROUP_IDS } from '../utils/templates';
 import { extractNestedOrderContext } from '../utils/formFieldExtractor';
 import { classifyOrder, extractShowStatus } from '../utils/orderClassification';
+import { inspectOrderAadhaarStatus } from '../utils/aadhaarHelpers';
 import {
   Search,
   FileText,
@@ -35,12 +36,14 @@ import {
   RefreshCw,
   AlertCircle,
   ClipboardList,
-  MessageSquarePlus
+  MessageSquarePlus,
+  ShieldAlert
 } from 'lucide-react';
 
 interface OrdersViewProps {
   orders: Order[];
   onSelectOrderForView: (order: Order) => void;
+  onCompleteAadhaar?: (order: Order) => void;
   onOpenUnlocker?: () => void;
   onRefreshOrders?: () => void;
   isRefreshing?: boolean;
@@ -57,6 +60,7 @@ const isPresentValue = (val?: string | null): boolean => {
 export const OrdersView: React.FC<OrdersViewProps> = ({
   orders,
   onSelectOrderForView,
+  onCompleteAadhaar,
   onOpenUnlocker,
   onRefreshOrders,
   isRefreshing = false,
@@ -505,15 +509,21 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               `${order.formName || ''} ${order.rawPayload?.requestType || ''} ${order.rawPayload?.deliveryType || ''} ${showStatusHint}`
             );
             const stampDutyAmt = Number(nestedCtx.stampDutyValue || order.stampDutyValue || 0) || 0;
+            const aadhaarInfo = inspectOrderAadhaarStatus(order);
+            const needsAadhaarCompletion = aadhaarInfo.needsCompletion;
 
             return (
               <div
                 key={order.id}
-                className={`bg-white rounded-xl border border-gray-200 p-4 sm:p-5 shadow-xs transition-all hover:shadow-md ${
-                  isGreenTheme ? 'hover:border-emerald-400' : 'hover:border-blue-400'
+                className={`bg-white rounded-xl transition-all hover:shadow-md overflow-hidden ${
+                  needsAadhaarCompletion
+                    ? 'border-[3px] border-black shadow-md'
+                    : `border border-gray-200 shadow-xs ${
+                        isGreenTheme ? 'hover:border-emerald-400' : 'hover:border-blue-400'
+                      }`
                 }`}
               >
-                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-start justify-between gap-4">
                   {/* Left Column */}
                   <div className="space-y-1 flex-1 min-w-0">
                     <h2 className="text-base sm:text-lg font-black text-slate-900 tracking-tight uppercase leading-snug">
@@ -638,6 +648,31 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {/* Complete Aadhaar Card Number bar (shown directly below card when masked Aadhaar / status=yes is present) */}
+                {needsAadhaarCompletion && (
+                  <div className="border-t-2 border-black bg-slate-50 px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <ShieldAlert className="w-4 h-4 text-slate-950 shrink-0" />
+                      <div className="min-w-0">
+                        <span className="text-xs sm:text-sm font-black text-slate-950 block leading-snug">
+                          Complete Aadhaar Card Number
+                        </span>
+                        <span className="text-[11px] font-mono text-slate-600 block">
+                          {aadhaarInfo.pendingEntries.map((e) => e.currentValue).join(' • ')}
+                        </span>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onCompleteAadhaar?.(order)}
+                      className="px-4 py-2 rounded-lg text-xs font-black bg-blue-600 hover:bg-blue-700 text-white shadow-sm transition-all active:scale-95 cursor-pointer shrink-0"
+                    >
+                      Complete
+                    </button>
+                  </div>
+                )}
               </div>
             );
           })

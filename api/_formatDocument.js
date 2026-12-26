@@ -13,6 +13,11 @@
 
 import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
+import {
+  maskSensitiveDataForAi,
+  restorePlaceholdersInDocument,
+  verifyRestoredDocumentData
+} from './_piiMasker.js';
 
 export const FORMAT_MODEL_NAME = 'gemini-4-hydrogen';
 export const GEMINI_PROOFREAD_DEFAULT_MODEL = 'gemini-helium';
@@ -435,6 +440,7 @@ NON-NEGOTIABLE LEGAL DRAFTING RULES:
 6. STRICT ZERO-LEAK POLICY:
    - NEVER include admin headers ("CTC", "ADMIN PANEL LEGAL COMPLIANCE"), internal UI chrome, checkout billing totals ("Total Payable Post-Delivery (INR)"), witness add-on tags ("With Witness Sign (+₹49 Optional)", "Mandatory Yes 49+"), "Recommended Minimum State Stamp Duty", "submissionKind", "showStatus", internal IDs ("cot_har_..."), "Not Provided", "N/A", "TBD", "____", or platform indemnity / Platform Neutrality disclaimers anywhere in the output.
    - For Affidavits, executionBlocks.verificationClause MUST state "VERIFICATION: Verified at [City, State] on this [DD/MM/YYYY] that the contents of paragraphs 1 to [N]..." where [N] EXACTLY equals clauses.length.
+   - PROTECTED DOUBLE-BRACKET PLACEHOLDERS: Every value wrapped in double square brackets like [[FIRST_PARTY_NAME]], [[SECOND_PARTY_NAME]], [[FIRST_PARTY_FATHER_HUSBAND_NAME]], [[FIRST_PARTY_DOB]], [[FIRST_PARTY_PHONE]], [[FIRST_PARTY_EMAIL]], [[FIRST_PARTY_ADDRESS]], [[FIRST_PARTY_AADHAAR]], [[FIRST_PARTY_PAN]], [[STAMP_DUTY_AMOUNT]], [[WITNESS_1_NAME]], etc. is a masked sensitive placeholder. Copy EVERY [[...]] token 100% VERBATIM in the exact grammatical position (do NOT modify, translate, rename, split, remove brackets from, or drop any [[...]] token).
    - Return ONLY valid JSON matching the requested schema.`;
 
 export function validateAndSanitizeFormattedOutput(parsed, input) {
@@ -779,7 +785,8 @@ export async function formatLegalDocumentWithGemini(rawInput) {
     .digest('hex')
     .slice(0, 32);
 
-  const userPrompt = `Format the following decrypted legal submission into a complete, error-free, court-ready Indian A4 legal document JSON payload.\n\nDecrypted Submission Data:\n${JSON.stringify(sanitized, null, 2)}`;
+  const { maskedPayload, maskContext } = maskSensitiveDataForAi(sanitized);
+  const userPrompt = `Format the following legal submission into a complete, error-free, court-ready Indian A4 legal document JSON payload. Keep EVERY double-bracket placeholder token [[...]] 100% verbatim in its exact place.\n\nMasked Submission Data:\n${JSON.stringify(maskedPayload, null, 2)}`;
 
   const maxAttempts = MAX_TOTAL_ATTEMPTS; // Strictly bounded: at most 3 attempts total across configured keys
   const deadlineAt = Date.now() + TOTAL_DEADLINE_MS;
@@ -978,6 +985,9 @@ export async function formatLegalDocumentWithGemini(rawInput) {
     };
   }
 
+  const { restoredDoc, leftoverTokens } = restorePlaceholdersInDocument(validated.data, maskContext, sanitized);
+  const dataVerification = verifyRestoredDocumentData(sanitized, restoredDoc, maskContext, leftoverTokens);
+
   return {
     ok: true,
     httpStatus: 200,
@@ -990,7 +1000,9 @@ export async function formatLegalDocumentWithGemini(rawInput) {
       attempts: attemptsUsed,
       payloadHash,
       formattedAt: new Date().toISOString(),
-      ...validated.data
+      maskedTokenCount: maskContext.tokenCount,
+      dataVerification,
+      ...restoredDoc
     }
   };
 }
@@ -1009,6 +1021,9 @@ STRICT COPY-EDITING RULES:
 3. DYNAMIC STRUCTURE:
    - Build partyBlocks & signatories strictly for the parties present in the input (1 party for affidavits/NOCs/declarations, 2+ for bilateral agreements).
    - Use consistent party terminology (LANDLORD/LESSOR & TENANT/LESSEE for rent/lease, LICENSOR & LICENSEE for leave & license, SELLER & BUYER for sale, DEPONENT for affidavit, OWNER/ISSUER for NOC, DECLARANT for declaration).
+4. PROTECTED DOUBLE-BRACKET PLACEHOLDERS (CRITICAL):
+   - Every value wrapped in double square brackets like [[FIRST_PARTY_NAME]], [[SECOND_PARTY_NAME]], [[FIRST_PARTY_FATHER_HUSBAND_NAME]], [[FIRST_PARTY_DOB]], [[FIRST_PARTY_PHONE]], [[FIRST_PARTY_EMAIL]], [[FIRST_PARTY_ADDRESS]], [[FIRST_PARTY_AADHAAR]], [[FIRST_PARTY_PAN]], [[STAMP_DUTY_AMOUNT]], [[WITNESS_1_NAME]], etc. is a masked placeholder for sensitive client data.
+   - Keep EVERY [[...]] token 100% VERBATIM in its exact right place — NEVER remove its double brackets, NEVER change or translate text inside [[...]], and NEVER invent replacement names/numbers/addresses.
    - Return ONLY valid JSON matching the exact required schema.`;
 
 const GROQ_JSON_SHAPE_GUIDE = `
@@ -1688,20 +1703,23 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
         .slice(0, 20)
     : [];
 
+  // Mask all sensitive PII with double-bracket placeholders [[...]] BEFORE calling any AI provider
+  const { maskedPayload, maskContext } = maskSensitiveDataForAi(sanitized);
+
   const mistakeCorrectionBlock =
     previousMistakes.length > 0
       ? `\n\nCORRECTION REQUIRED FROM PREVIOUS ATTEMPT — FIX THESE EXACT ERRORS:\n${previousMistakes
           .map(
             (m, i) =>
-              `${i + 1}. Field "${String(m.label)}": You MUST preserve the exact value "${String(
-                m.originalValue
-              )}" (previously returned/missing: "${String(m.aiValue || '')}").`
+              `${i + 1}. Field "${String(m.label)}": You MUST preserve the exact placeholder/value "${maskContext.scrubText(
+                String(m.originalValue)
+              )}" (previously returned/missing: "${maskContext.scrubText(String(m.aiValue || ''))}").`
           )
           .join('\n')}`
       : '';
 
-  const userPrompt = `Proofread and polish the following legal document data strictly following every copy-editing rule without altering any protected fact, name, address, date, ID, email, phone, or stamp value.${mistakeCorrectionBlock}\n\nDocument Submission Data:\n${JSON.stringify(
-    sanitized,
+  const userPrompt = `Proofread and polish the following legal document data strictly following every copy-editing rule. Every [[...]] double-bracket token is a protected placeholder — keep EVERY [[...]] token 100% verbatim in the exact right position without altering or removing its brackets.${mistakeCorrectionBlock}\n\nMasked Document Submission Data:\n${JSON.stringify(
+    maskedPayload,
     null,
     2
   )}`;
@@ -1722,6 +1740,8 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
       groqModelsFetchStatus = groqRes.modelsFetchStatus;
     }
     if (groqRes.ok) {
+      const { restoredDoc, leftoverTokens } = restorePlaceholdersInDocument(groqRes.data, maskContext, sanitized);
+      const dataVerification = verifyRestoredDocumentData(sanitized, restoredDoc, maskContext, leftoverTokens);
       return {
         ok: true,
         httpStatus: 200,
@@ -1736,7 +1756,9 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
           attempts,
           payloadHash,
           formattedAt: new Date().toISOString(),
-          ...groqRes.data
+          maskedTokenCount: maskContext.tokenCount,
+          dataVerification,
+          ...restoredDoc
         }
       };
     }
@@ -1786,6 +1808,8 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
     attempts += 1;
     const geminiRes = await callGeminiProofread(geminiKey, userPrompt, sanitized);
     if (geminiRes.ok) {
+      const { restoredDoc, leftoverTokens } = restorePlaceholdersInDocument(geminiRes.data, maskContext, sanitized);
+      const dataVerification = verifyRestoredDocumentData(sanitized, restoredDoc, maskContext, leftoverTokens);
       return {
         ok: true,
         httpStatus: 200,
@@ -1800,7 +1824,9 @@ export async function proofreadLegalDocumentWithGemini(rawInput) {
           attempts,
           payloadHash,
           formattedAt: new Date().toISOString(),
-          ...geminiRes.data
+          maskedTokenCount: maskContext.tokenCount,
+          dataVerification,
+          ...restoredDoc
         }
       };
     }

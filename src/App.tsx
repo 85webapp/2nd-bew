@@ -36,6 +36,7 @@ import { UploadView } from './components/UploadView';
 import { FormatsView } from './components/FormatsView';
 import { DocumentErrorBoundary } from './components/DocumentRenderer';
 import { ViewDocumentScreen } from './components/ViewDocumentScreen';
+import { CompleteAadhaarView } from './components/CompleteAadhaarView';
 import { SettingsView, SettingsSectionPage } from './components/SettingsView';
 import { ProfileDrawerModal, ProfileSection } from './components/ProfileDrawerModal';
 import { InboundPayloadModal } from './components/InboundPayloadModal';
@@ -105,6 +106,7 @@ export default function App() {
 
   // Dedicated Full-Page View Screen Order
   const [viewingOrder, setViewingOrder] = useState<Order | null>(null);
+  const [completingAadhaarOrder, setCompletingAadhaarOrder] = useState<Order | null>(null);
 
   // Modals & dedicated full-page states
   const [isSettingsPageOpen, setIsSettingsPageOpen] = useState(false);
@@ -198,6 +200,10 @@ export default function App() {
   stepBackRef.current = () => {
     if (isUnlockerOpen) {
       setIsUnlockerOpen(false);
+      return true;
+    }
+    if (completingAadhaarOrder) {
+      setCompletingAadhaarOrder(null);
       return true;
     }
     if (viewingOrder) {
@@ -868,7 +874,9 @@ export default function App() {
       compareVal('First Party Mobile', prevOrder.legalData?.party1?.phone, updatedOrder.legalData?.party1?.phone);
       compareVal('First Party Email', prevOrder.legalData?.party1?.email, updatedOrder.legalData?.party1?.email);
       compareVal('First Party PAN', prevOrder.legalData?.party1?.pan, updatedOrder.legalData?.party1?.pan);
+      compareVal('First Party Aadhaar', prevOrder.legalData?.party1?.aadhaar || prevOrder.legalData?.party1?.aadhaarLast4, updatedOrder.legalData?.party1?.aadhaar || updatedOrder.legalData?.party1?.aadhaarLast4);
       compareVal('Second Party Name', prevOrder.legalData?.party2?.fullName, updatedOrder.legalData?.party2?.fullName);
+      compareVal('Second Party Aadhaar', prevOrder.legalData?.party2?.aadhaar || prevOrder.legalData?.party2?.aadhaarLast4, updatedOrder.legalData?.party2?.aadhaar || updatedOrder.legalData?.party2?.aadhaarLast4);
       compareVal('e-Stamp UIN', prevOrder.stampData?.uin, updatedOrder.stampData?.uin);
       compareVal('AI Model', prevOrder.formattedDoc?.model, updatedOrder.formattedDoc?.model);
       compareVal('AI Formatted At', prevOrder.formattedDoc?.formattedAt, updatedOrder.formattedDoc?.formattedAt);
@@ -1199,6 +1207,17 @@ export default function App() {
                 setIsProfileOpen(true);
               }}
             />
+          ) : completingAadhaarOrder ? (
+            <CompleteAadhaarView
+              order={orders.find(o => o.id === completingAadhaarOrder.id) || completingAadhaarOrder}
+              onBack={() => setCompletingAadhaarOrder(null)}
+              onCompleteSubmit={(updatedOrder) => {
+                handleSaveOrder(updatedOrder);
+                setCompletingAadhaarOrder(null);
+                setAutoDecryptNotice(`Aadhaar card number completed and saved for ${updatedOrder.id}.`);
+                setTimeout(() => setAutoDecryptNotice((prev) => (prev?.includes(updatedOrder.id) ? null : prev)), 4500);
+              }}
+            />
           ) : (
             <>
               {/* TAB 1: ORDERS */}
@@ -1209,6 +1228,10 @@ export default function App() {
                     viewReturnTargetRef.current = null;
                     setSelectedOrder(order);
                     setViewingOrder(order);
+                  }}
+                  onCompleteAadhaar={(order) => {
+                    setSelectedOrder(order);
+                    setCompletingAadhaarOrder(order);
                   }}
                   onOpenUnlocker={() => setIsUnlockerOpen(true)}
                   onRefreshOrders={() => refreshOrders(true)}
@@ -1261,7 +1284,7 @@ export default function App() {
       </main>
 
       {/* 3. Bottom Navigation: Exactly 4 Fixed Tabs (Orders, Edit, Upload, Formats) */}
-      {!viewingOrder && !isSettingsPageOpen && !isProfileOpen && (
+      {!viewingOrder && !completingAadhaarOrder && !isSettingsPageOpen && !isProfileOpen && (
         <BottomNav
           activeTab={activeTab}
           onTabChange={setActiveTab}

@@ -25,6 +25,7 @@ import {
   FormattedLegalA4Document
 } from '../utils/formatDocumentTypes';
 import { scanAndReconcileFormattedDoc } from '../utils/factScanner';
+import { runSecondPassDataVerification } from '../utils/dataVerificationChannel';
 import {
   ArrowLeft,
   Check,
@@ -283,6 +284,16 @@ export const EditView: React.FC<EditViewProps> = ({
                   }
                   const rawFormatted = data as FormattedLegalA4Document;
                   const scan = scanAndReconcileFormattedDoc(syncedPreviewOrder, rawFormatted);
+                  const serverLeftovers = Array.isArray(data?.dataVerification?.leftoverTokens)
+                    ? data.dataVerification.leftoverTokens
+                    : [];
+                  const maskedTokenCount = Number(data?.maskedTokenCount || data?.dataVerification?.maskedTokenCount || 0);
+                  const dataVerification = runSecondPassDataVerification(
+                    syncedPreviewOrder,
+                    scan.doc,
+                    maskedTokenCount,
+                    serverLeftovers
+                  );
                   const meta: NonNullable<Order['formattedDoc']>['proofreadMeta'] = {
                     status: scan.status,
                     approvedAt: new Date().toISOString(),
@@ -291,7 +302,9 @@ export const EditView: React.FC<EditViewProps> = ({
                     remainingMistakes: scan.remainingMistakes,
                     model: scan.doc.model || String(data.model || data.source),
                     provider: data.provider || data.source,
-                    fallbackUsed: Boolean(data.fallbackUsed)
+                    fallbackUsed: Boolean(data.fallbackUsed),
+                    maskedTokenCount,
+                    dataVerification
                   };
                   setCachedFormattedDocument(syncedPreviewOrder.id, scan.doc);
                   const snapshot = toFormattedDocSnapshot(scan.doc, meta);

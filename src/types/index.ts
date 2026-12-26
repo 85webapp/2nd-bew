@@ -76,6 +76,8 @@ export interface LegalOrderData {
     relativeName?: string;
     age?: number | string;
     pan?: string;
+    aadhaar?: string;
+    aadhaarNumber?: string;
     aadhaarLast4?: string;
     phone: string;
     email: string;
@@ -90,6 +92,8 @@ export interface LegalOrderData {
     relativeName?: string;
     age?: number | string;
     pan?: string;
+    aadhaar?: string;
+    aadhaarNumber?: string;
     aadhaarLast4?: string;
     phone: string;
     email: string;
@@ -207,6 +211,37 @@ export interface AiFactMismatch {
   reason: string;
   autoCorrected?: boolean;
   location?: string;
+}
+
+export interface AadhaarCompletionRecord {
+  id: string;
+  label: string;
+  last4: string;
+  fullFormatted: string;
+  completedAt: string;
+  sourceSection?: string;
+}
+
+export interface DataVerificationCheckItem {
+  key: string;
+  group: 'party1' | 'party2' | 'stamp' | 'witness' | 'placeholder' | 'other';
+  label: string;
+  expected: string;
+  found?: string;
+  status: 'matched' | 'missing' | 'mismatch';
+  note?: string;
+}
+
+export interface DataVerificationReport {
+  status: 'passed' | 'warning' | 'failed';
+  verifiedAt: string;
+  maskedTokenCount: number;
+  checkedCount: number;
+  matchedCount: number;
+  missingCount: number;
+  mismatchCount: number;
+  leftoverTokens: string[];
+  checks: DataVerificationCheckItem[];
 }
 
 export interface Order {
@@ -327,6 +362,8 @@ export interface Order {
       model: string;
       provider?: 'groq' | 'gemini';
       fallbackUsed?: boolean;
+      maskedTokenCount?: number;
+      dataVerification?: DataVerificationReport;
     };
   } | null;
   canonicalAttachments?: {
@@ -344,6 +381,12 @@ export interface Order {
     referenceId?: string;
     completedAt?: string;
   };
+
+  // Aadhaar completion tracking (preserves incoming Website 1 status fields)
+  aadhaarStatus?: string;
+  aadhaarCardStatus?: string;
+  aadhaarCompleted?: boolean;
+  aadhaarCompletions?: AadhaarCompletionRecord[];
 
   // Audit / Data Folder edit history (stored for Settings -> Data Folder ONLY; never shown in legal documents)
   editHistory?: OrderEditReportEntry[];
